@@ -12,8 +12,8 @@
       "id": "cs-01",
       "corpus_id": "customer_support",
       "category": "answerable",
-      "query": "What is the return policy for products purchased on Meridian Labs' website?",
-      "expected_answer_contains": ["30 days", "return"],
+      "query": "What is Meridian Labs' refund policy for annual subscriptions?",
+      "expected_answer_contains": ["refund", "annual", "prorated"],
       "expect_citations": true
     },
     {
@@ -36,8 +36,8 @@
       "id": "cs-04",
       "corpus_id": "customer_support",
       "category": "answerable",
-      "query": "How long does standard shipping take?",
-      "expected_answer_contains": ["shipping", "days"],
+      "query": "What uptime guarantee does Meridian Labs offer in its SLA?",
+      "expected_answer_contains": ["uptime", "SLA"],
       "expect_citations": true
     },
     {

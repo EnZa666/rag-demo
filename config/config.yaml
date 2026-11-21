@@ -48,7 +48,7 @@ escalation:
   demo_workspace_join_url: "https://join.slack.com/t/meridian-demo/shared_invite/placeholder"
 
 retrieval:
-  confidence_threshold: 0.35
+  confidence_threshold: 0.25
   top_k: 5
 
 rate_limit:
