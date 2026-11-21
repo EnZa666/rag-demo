@@ -16,8 +16,9 @@ def make_retrieve_node(
     top_k = app_config.retrieval.top_k
 
     def retrieve(state: AgentState) -> dict:
-        # similarity_search_with_score takes a raw string — LangChain embeds it.
-        results = vector_store.similarity_search_with_score(
+        # SupabaseVectorStore exposes similarity_search_with_relevance_scores.
+        # Scores are already cosine similarity in [0, 1].
+        results = vector_store.similarity_search_with_relevance_scores(
             state["query"],
             k=top_k,
             filter={"corpus_id": state["corpus_id"]},

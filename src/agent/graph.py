@@ -5,11 +5,10 @@ Conditional edges use pure routing functions from src/agent/routing/.
 """
 from __future__ import annotations
 
-from langchain_core.embeddings import Embeddings
 from langchain_core.language_models import BaseChatModel
 from langchain_core.vectorstores import VectorStore
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, StateGraph
-from langgraph.checkpoint.postgres import PostgresSaver
 
 from src.agent.nodes.escalate import make_escalate_node
 from src.agent.nodes.generate import make_generate_node
@@ -17,6 +16,7 @@ from src.agent.nodes.refuse import refuse_node
 from src.agent.nodes.retrieve import make_retrieve_node
 from src.agent.routing.check_confidence import check_confidence_node, route_confidence
 from src.agent.routing.grade_relevance import make_grade_relevance
+from src.agent.routing.intent_router import route_intent
 from src.agent.state import AgentState
 from src.channels.base import AgentInput
 from src.config import AppConfig
@@ -27,20 +27,18 @@ def build_graph(
     llm: BaseChatModel,
     vector_store: VectorStore,
     escalation_handler: object,
-) -> tuple[object, PostgresSaver]:
+    checkpointer: BaseCheckpointSaver,
+) -> object:
     """Build and compile the LangGraph StateGraph.
 
-    Returns (compiled_graph, checkpointer).
-    The checkpointer must be opened as a context manager by the caller
-    before the graph can be invoked.
+    checkpointer must already be an opened BaseCheckpointSaver instance
+    (not a context manager) — caller is responsible for its lifecycle.
     """
-    # Node factories
     retrieve_node = make_retrieve_node(app_config, vector_store=vector_store)
     generate_node = make_generate_node(app_config, llm=llm)
     escalate_node = make_escalate_node(app_config, escalation_handler=escalation_handler)
     grade_relevance = make_grade_relevance(app_config)
 
-    # Build graph
     builder = StateGraph(AgentState)
 
     builder.add_node("retrieve", retrieve_node)
@@ -49,7 +47,11 @@ def build_graph(
     builder.add_node("refuse", refuse_node)
     builder.add_node("escalate", escalate_node)
 
-    builder.set_entry_point("retrieve")
+    # Entry: detect escalation intent before retrieval
+    builder.set_conditional_entry_point(
+        route_intent,
+        {"retrieve": "retrieve", "escalate": "escalate"},
+    )
 
     builder.add_conditional_edges(
         "retrieve",
@@ -65,11 +67,7 @@ def build_graph(
     builder.add_edge("refuse", END)
     builder.add_edge("escalate", END)
 
-    # PostgreSQL checkpointer — psycopg3 (psycopg[binary]>=3.1.1)
-    checkpointer = PostgresSaver.from_conn_string(app_config.supabase_db_url)
-
-    compiled = builder.compile(checkpointer=checkpointer)
-    return compiled, checkpointer
+    return builder.compile(checkpointer=checkpointer)
 
 
 def invoke_graph(

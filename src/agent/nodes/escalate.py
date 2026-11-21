@@ -18,9 +18,19 @@ def make_escalate_node(
     escalation_handler: object,  # EscalationHandler protocol
 ) -> Callable[[AgentState], dict]:
     def escalate(state: AgentState) -> dict:
+        # state["transcript"] is the history BEFORE this turn.
+        # Ensure the last user query appears even if the widget didn't include it.
+        raw = state.get("transcript", "")
+        last_user_line = f"User: {state['query']}\n"
+        if last_user_line not in raw:
+            raw = raw + last_user_line
+        full_transcript = raw
+        # Cap at last 3000 chars so Slack blocks don't overflow
+        truncated = full_transcript[-3000:] if len(full_transcript) > 3000 else full_transcript
+
         payload: EscalationPayload = {
             "summary": f"User escalated from {state['corpus_id']} corpus.",
-            "transcript": state["transcript"],
+            "transcript": truncated,
             "query": state["query"],
             "session_id": state["session_id"],
             "corpus_id": state["corpus_id"],

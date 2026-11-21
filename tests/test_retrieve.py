@@ -29,7 +29,7 @@ def test_retrieve_node_calls_similarity_search(app_config, mock_vector_store):
     state = _base_state()
     result = node(state)
 
-    mock_vector_store.similarity_search_with_score.assert_called_once_with(
+    mock_vector_store.similarity_search_with_relevance_scores.assert_called_once_with(
         "What is the return policy?",
         k=app_config.retrieval.top_k,
         filter={"corpus_id": "customer_support"},
@@ -51,7 +51,7 @@ def test_retrieve_node_populates_chunk_fields(app_config, mock_vector_store):
 
 def test_retrieve_node_empty_results(app_config):
     store = MagicMock()
-    store.similarity_search_with_score = MagicMock(return_value=[])
+    store.similarity_search_with_relevance_scores = MagicMock(return_value=[])
     node = make_retrieve_node(app_config, vector_store=store)
     state = _base_state()
     result = node(state)

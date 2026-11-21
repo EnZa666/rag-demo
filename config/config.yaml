@@ -7,12 +7,14 @@
 # llm.provider valid values:
 #   "google_genai"  → requires GOOGLE_API_KEY; package: langchain-google-genai
 #   "anthropic"     → requires ANTHROPIC_API_KEY; package: langchain-anthropic
-#   "openai"        → requires OPENAI_API_KEY; package: langchain-openai
+#   "openai"        → requires OPENAI_API_KEY or ARK_API_KEY; package: langchain-openai
+#                     set api_base_url for OpenAI-compatible endpoints (Ark, Azure, etc.)
 #   "ollama"        → no key needed; package: langchain-ollama; server must be running
 #
 # embedder.provider valid values:
-#   "google_genai"  → text-embedding-004, 768 dims; requires GOOGLE_API_KEY
-#   NOTE: changing the provider requires dropping and recreating the chunks table
+#   "google_genai"  → gemini-embedding-001, 768 dims; requires GOOGLE_API_KEY
+#   "openai"        → any OpenAI-compatible embedding model; set api_base_url for custom endpoints
+#   NOTE: changing the provider/model requires dropping and recreating the chunks table
 #         (embeddings are dimension-fixed at construction time)
 #
 # vector_store.provider valid values:
@@ -24,14 +26,17 @@
 # ─────────────────────────────────────────────────────────────
 
 llm:
-  provider: "google_genai"
-  model: "gemini-2.0-flash"
+  provider: "openai"
+  model: "deepseek-v4.1-flash"
   temperature: 0.0
+  api_base_url: "https://ark.ap-southeast.bytepluses.com/api/coding/v3"
 
 embedder:
-  provider: "google_genai"
-  model: "models/text-embedding-004"
-  dimension: 768
+  provider: "openai"
+  model: "skylark-embedding-vision"
+  dimension: 1024
+  output_dimensionality: 1024  # pass dimensions=1024 to the API (default is 2048)
+  api_base_url: "https://ark.ap-southeast.bytepluses.com/api/coding/v3"
 
 vector_store:
   provider: "supabase"
@@ -39,11 +44,11 @@ vector_store:
   top_k: 5
 
 escalation:
-  backend: "stub"   # change to "slack" for live demo
+  backend: "slack"
   demo_workspace_join_url: "https://join.slack.com/t/meridian-demo/shared_invite/placeholder"
 
 retrieval:
-  confidence_threshold: 0.75
+  confidence_threshold: 0.35
   top_k: 5
 
 rate_limit:

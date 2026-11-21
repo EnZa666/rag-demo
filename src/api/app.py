@@ -10,6 +10,7 @@ Routes:
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from contextlib import asynccontextmanager
@@ -25,6 +26,8 @@ from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 from starlette.requests import Request
+
+from langgraph.checkpoint.postgres import PostgresSaver
 
 from src.agent.graph import build_graph, invoke_graph
 from src.channels.base import AgentInput
@@ -55,10 +58,13 @@ async def lifespan(app: FastAPI):
     llm = build_llm(config)
     escalation_handler = build_escalation_handler(config)
 
-    graph, checkpointer = build_graph(config, llm, vector_store, escalation_handler)
-    # Set up checkpointer tables if they don't exist
-    with checkpointer:
-        checkpointer.setup()
+    # Open the PostgreSQL checkpointer for the app's lifetime.
+    # from_conn_string() returns a context manager; __enter__ gives the saver.
+    checkpointer_ctx = PostgresSaver.from_conn_string(config.supabase_db_url)
+    checkpointer = checkpointer_ctx.__enter__()
+    checkpointer.setup()
+
+    graph = build_graph(config, llm, vector_store, escalation_handler, checkpointer=checkpointer)
 
     _app_state.update(
         config=config,
@@ -69,6 +75,7 @@ async def lifespan(app: FastAPI):
     )
     yield
     _app_state.clear()
+    checkpointer_ctx.__exit__(None, None, None)
 
 
 # ── App ───────────────────────────────────────────────────────────────────────
@@ -137,7 +144,7 @@ async def chat(request: Request, body: ChatRequest):
         corpus_id=body.corpus_id,
         raw_transcript=body.transcript,
     )
-    state = invoke_graph(graph, agent_input, app_config=config)
+    state = await asyncio.to_thread(invoke_graph, graph, agent_input, app_config=config)
     return ChatResponse(
         answer=state.get("answer") or "",
         citations=state.get("citations", []),
@@ -158,16 +165,22 @@ async def websocket_chat(websocket: WebSocket, session_id: str):
         while True:
             data = await websocket.receive_json()
             agent_input = adapter.normalise(data)
-            state = invoke_graph(graph, agent_input, app_config=config)
-            await websocket.send_json(
-                {
-                    "answer": state.get("answer") or "",
-                    "citations": state.get("citations", []),
-                    "refusal": bool(state.get("refusal_triggered")),
-                    "escalated": bool(state.get("escalation_flag")),
-                    "request_id": state.get("request_id", ""),
-                }
-            )
+            try:
+                state = await asyncio.to_thread(invoke_graph, graph, agent_input, app_config=config)
+                await websocket.send_json(
+                    {
+                        "answer": state.get("answer") or "",
+                        "citations": state.get("citations", []),
+                        "refusal": bool(state.get("refusal_triggered")),
+                        "escalated": bool(state.get("escalation_flag")),
+                        "request_id": state.get("request_id", ""),
+                    }
+                )
+            except Exception as exc:
+                logger.exception("Graph error: %s", exc)
+                await websocket.send_json(
+                    {"answer": f"Error: {exc}", "citations": [], "refusal": False, "escalated": False, "request_id": ""}
+                )
     except WebSocketDisconnect:
         pass
 

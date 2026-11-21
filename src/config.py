@@ -23,6 +23,7 @@ class LLMConfig:
     provider: str
     model: str
     temperature: float
+    api_base_url: str = ""
 
 
 @dataclass
@@ -30,6 +31,8 @@ class EmbedderConfig:
     provider: str
     model: str
     dimension: int
+    output_dimensionality: int | None = None
+    api_base_url: str = ""
 
 
 @dataclass
@@ -80,14 +83,16 @@ class AppConfig:
     admin: AdminConfig
 
     # Secrets — read from environment, never from config.yaml
-    google_api_key: str = field(repr=False)
     supabase_url: str = field(repr=False)
     supabase_anon_key: str = field(repr=False)
     supabase_db_url: str = field(repr=False)
+    supabase_service_role_key: str = field(repr=False)
+    admin_api_key: str = field(repr=False)
+    google_api_key: str = field(repr=False, default="")
+    ark_api_key: str = field(repr=False, default="")
     slack_webhook_url: str = field(repr=False, default="")
     langsmith_api_key: str = field(repr=False, default="")
     langsmith_tracing: bool = False
-    admin_api_key: str = field(repr=False)
 
 
 def load_config(config_path: Path | None = None) -> AppConfig:
@@ -117,12 +122,14 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         rate_limit=RateLimitConfig(**raw["rate_limit"]),
         corpus=CorpusConfig(**raw["corpus"]),
         admin=AdminConfig(**raw["admin"]),
-        google_api_key=_require("GOOGLE_API_KEY"),
         supabase_url=_require("SUPABASE_URL"),
         supabase_anon_key=_require("SUPABASE_ANON_KEY"),
         supabase_db_url=_require("SUPABASE_DB_URL"),
+        supabase_service_role_key=_require("SUPABASE_SERVICE_ROLE_KEY"),
+        admin_api_key=_require("ADMIN_API_KEY"),
+        google_api_key=os.getenv("GOOGLE_API_KEY", ""),
+        ark_api_key=os.getenv("ARK_API_KEY", ""),
         slack_webhook_url=os.getenv("SLACK_WEBHOOK_URL", ""),
         langsmith_api_key=os.getenv("LANGSMITH_API_KEY", ""),
         langsmith_tracing=os.getenv("LANGSMITH_TRACING", "false").lower() == "true",
-        admin_api_key=_require("ADMIN_API_KEY"),
     )

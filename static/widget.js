@@ -87,6 +87,7 @@
       corpusBtns.forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
       activeCorpus = btn.dataset.corpus;
+      transcript = '';  // reset transcript on corpus switch
     });
   });
 
@@ -111,7 +112,7 @@
         escalated: data.escalated,
       });
       if (data.answer) {
-        transcript += `User: ${input.value}\nAssistant: ${data.answer}\n`;
+        transcript += `Assistant: ${data.answer}\n`;
       }
       setInputEnabled(true);
     };
@@ -129,6 +130,7 @@
     showThinking();
     setInputEnabled(false);
 
+    transcript += `User: ${query}\n`;
     ws.send(JSON.stringify({ query, corpus_id: activeCorpus, transcript }));
     input.value = '';
   });

@@ -69,7 +69,15 @@ def make_generate_node(
             HumanMessage(content=state["query"]),
         ]
         response = llm.invoke(messages)
-        raw = response.content if hasattr(response, "content") else str(response)
+        content = response.content if hasattr(response, "content") else response
+        if isinstance(content, list):
+            # Gemini returns a list of content parts; join text parts
+            raw = "".join(
+                part["text"] if isinstance(part, dict) else str(part)
+                for part in content
+            )
+        else:
+            raw = str(content)
 
         answer, citations = _parse_response(raw)
         return {"answer": answer, "citations": citations}

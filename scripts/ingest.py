@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
 # Allow running as a script from repo root
@@ -73,7 +74,7 @@ def main() -> None:
 
     print("Building embedder and vector store...")
     embedder = build_embedder(config)
-    vs = build_vector_store(config, embedder)
+    vs = build_vector_store(config, embedder, write=True)
 
     if args.drop_and_recreate:
         print("WARNING: --drop-and-recreate is not automated. Run migrations/001_create_chunks_table.sql manually.")
@@ -95,7 +96,7 @@ def main() -> None:
         files = sorted(corpus_dir.glob("*.md"))
 
     print(f"Ingesting {len(files)} file(s) from {corpus_dir}...")
-    for fp in files:
+    for i, fp in enumerate(files):
         try:
             n = ingest_file(fp, vs, md_parser)
             total_docs += 1
@@ -103,6 +104,9 @@ def main() -> None:
         except Exception as exc:
             errors.append(f"{fp.name}: {exc}")
             print(f"  ERROR {fp.name}: {exc}", file=sys.stderr)
+        # Free tier: 100 embed requests/min. Wait between files to avoid 429s.
+        if i < len(files) - 1:
+            time.sleep(30)
 
     print(f"\nDone. {total_docs} documents, {total_chunks} chunks.")
     if errors:
