@@ -40,7 +40,11 @@
     bubble.classList.add('bubble');
     if (opts.refusal) bubble.classList.add('refusal');
     if (opts.escalated) bubble.classList.add('escalated');
-    bubble.textContent = content;
+    if (role === 'assistant' && content) {
+      bubble.innerHTML = DOMPurify.sanitize(marked.parse(content));
+    } else {
+      bubble.textContent = content;
+    }
     wrap.appendChild(bubble);
 
     if (opts.citations && opts.citations.length > 0) {
