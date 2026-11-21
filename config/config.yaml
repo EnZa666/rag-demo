@@ -1,0 +1,65 @@
+# ============================================================
+# RAG Demo — Runtime Configuration
+# Safe to commit. No secrets here — those live in .env.
+# ============================================================
+
+# ── SWAP GUIDE ───────────────────────────────────────────────
+# llm.provider valid values:
+#   "google_genai"  → requires GOOGLE_API_KEY; package: langchain-google-genai
+#   "anthropic"     → requires ANTHROPIC_API_KEY; package: langchain-anthropic
+#   "openai"        → requires OPENAI_API_KEY; package: langchain-openai
+#   "ollama"        → no key needed; package: langchain-ollama; server must be running
+#
+# embedder.provider valid values:
+#   "google_genai"  → text-embedding-004, 768 dims; requires GOOGLE_API_KEY
+#   NOTE: changing the provider requires dropping and recreating the chunks table
+#         (embeddings are dimension-fixed at construction time)
+#
+# vector_store.provider valid values:
+#   "supabase"      → requires SUPABASE_URL + SUPABASE_ANON_KEY + SUPABASE_DB_URL
+#
+# escalation.backend valid values:
+#   "stub"          → logs to stdout; no external calls; use for local dev and tests
+#   "slack"         → requires SLACK_WEBHOOK_URL
+# ─────────────────────────────────────────────────────────────
+
+llm:
+  provider: "google_genai"
+  model: "gemini-2.0-flash"
+  temperature: 0.0
+
+embedder:
+  provider: "google_genai"
+  model: "models/text-embedding-004"
+  dimension: 768
+
+vector_store:
+  provider: "supabase"
+  table_name: "chunks"
+  top_k: 5
+
+escalation:
+  backend: "stub"   # change to "slack" for live demo
+  demo_workspace_join_url: "https://join.slack.com/t/meridian-demo/shared_invite/placeholder"
+
+retrieval:
+  confidence_threshold: 0.75
+  top_k: 5
+
+rate_limit:
+  requests_per_minute: 20
+
+corpus:
+  ids:
+    - "customer_support"
+    - "hr_portal"
+    - "internal_it"
+  paths:
+    customer_support: "data/corpus/customer_support"
+    hr_portal: "data/corpus/hr_portal"
+    internal_it: "data/corpus/internal_it"
+
+admin:
+  max_upload_bytes: 10485760   # 10 MB
+  allowed_extensions:
+    - ".md"

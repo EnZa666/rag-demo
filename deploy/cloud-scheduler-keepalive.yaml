@@ -1,0 +1,20 @@
+# Cloud Scheduler job — fires GET /health every 72 hours to keep Supabase warm.
+# Replace PROJECT_ID and SERVICE_URL before deploying.
+#
+# Deploy:
+#   gcloud scheduler jobs create http rag-demo-keepalive \
+#     --schedule="0 */72 * * *" \
+#     --uri="$SERVICE_URL/health" \
+#     --http-method=GET \
+#     --location=us-central1 \
+#     --time-zone="UTC"
+#
+# Or apply this YAML via Cloud Scheduler API / Terraform.
+
+name: rag-demo-keepalive
+description: Keep Supabase connection warm by calling /health every 72 hours
+schedule: "0 */72 * * *"
+timeZone: UTC
+httpTarget:
+  uri: "https://YOUR_SERVICE_URL/health"
+  httpMethod: GET

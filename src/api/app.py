@@ -1,0 +1,225 @@
+"""FastAPI application.
+
+Routes:
+  GET  /             → static/index.html
+  GET  /static/{*}   → static files
+  POST /chat         → sync HTTP chat (used by eval.py)
+  WS   /ws/{session_id} → WebSocket chat
+  GET  /health       → SELECT 1 (keeps Supabase warm)
+  POST /admin/upload → corpus ingestion (admin key required)
+"""
+from __future__ import annotations
+
+import logging
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import psycopg
+from fastapi import FastAPI, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
+from starlette.requests import Request
+
+from src.agent.graph import build_graph, invoke_graph
+from src.channels.base import AgentInput
+from src.channels.web import WebChannelAdapter
+from src.config import load_config
+from src.escalation.handler import build_escalation_handler
+from src.gateway.router import build_llm
+from src.ingestion.parsers.markdown_parser import MarkdownParser
+from src.ingestion.chunker import chunk_document
+from src.retrieval.embedder import build_embedder
+from src.retrieval.vector_store import build_vector_store
+
+logger = logging.getLogger(__name__)
+
+_ROOT = Path(__file__).parent.parent.parent
+_STATIC = _ROOT / "static"
+
+# ── Startup ──────────────────────────────────────────────────────────────────
+
+_app_state: dict[str, Any] = {}
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    config = load_config()
+    embedder = build_embedder(config)
+    vector_store = build_vector_store(config, embedder)
+    llm = build_llm(config)
+    escalation_handler = build_escalation_handler(config)
+
+    graph, checkpointer = build_graph(config, llm, vector_store, escalation_handler)
+    # Set up checkpointer tables if they don't exist
+    with checkpointer:
+        checkpointer.setup()
+
+    _app_state.update(
+        config=config,
+        graph=graph,
+        checkpointer=checkpointer,
+        embedder=embedder,
+        vector_store=vector_store,
+    )
+    yield
+    _app_state.clear()
+
+
+# ── App ───────────────────────────────────────────────────────────────────────
+
+limiter = Limiter(key_func=get_remote_address)
+app = FastAPI(title="RAG Demo", lifespan=lifespan)
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+if _STATIC.exists():
+    app.mount("/static", StaticFiles(directory=str(_STATIC)), name="static")
+
+
+# ── Chat models ───────────────────────────────────────────────────────────────
+
+class ChatRequest(BaseModel):
+    query: str
+    corpus_id: str = "customer_support"
+    session_id: str = ""
+    transcript: str = ""
+
+
+class ChatResponse(BaseModel):
+    answer: str
+    citations: list[str]
+    refusal: bool
+    escalated: bool
+    request_id: str
+
+
+# ── Routes ────────────────────────────────────────────────────────────────────
+
+@app.get("/")
+async def root():
+    index = _STATIC / "index.html"
+    if index.exists():
+        from fastapi.responses import FileResponse
+        return FileResponse(str(index))
+    return JSONResponse({"status": "RAG Demo API"})
+
+
+@app.get("/health")
+async def health():
+    """Health check — executes SELECT 1 to keep Supabase warm."""
+    config = _app_state["config"]
+    try:
+        with psycopg.connect(config.supabase_db_url) as conn:
+            conn.execute("SELECT 1")
+        return {"status": "ok", "db": "ok"}
+    except Exception as exc:
+        logger.error("Health check DB error: %s", exc)
+        return JSONResponse({"status": "ok", "db": "error", "detail": str(exc)}, status_code=200)
+
+
+@app.post("/chat", response_model=ChatResponse)
+@limiter.limit("{rpm}/minute".format(rpm=20))
+async def chat(request: Request, body: ChatRequest):
+    config = _app_state["config"]
+    graph = _app_state["graph"]
+
+    session_id = body.session_id or str(uuid.uuid4())
+    agent_input = AgentInput(
+        query=body.query,
+        session_id=session_id,
+        channel_id="web",
+        corpus_id=body.corpus_id,
+        raw_transcript=body.transcript,
+    )
+    state = invoke_graph(graph, agent_input, app_config=config)
+    return ChatResponse(
+        answer=state.get("answer") or "",
+        citations=state.get("citations", []),
+        refusal=bool(state.get("refusal_triggered")),
+        escalated=bool(state.get("escalation_flag")),
+        request_id=state.get("request_id", ""),
+    )
+
+
+@app.websocket("/ws/{session_id}")
+async def websocket_chat(websocket: WebSocket, session_id: str):
+    config = _app_state["config"]
+    graph = _app_state["graph"]
+    adapter = WebChannelAdapter(session_id=session_id)
+
+    await websocket.accept()
+    try:
+        while True:
+            data = await websocket.receive_json()
+            agent_input = adapter.normalise(data)
+            state = invoke_graph(graph, agent_input, app_config=config)
+            await websocket.send_json(
+                {
+                    "answer": state.get("answer") or "",
+                    "citations": state.get("citations", []),
+                    "refusal": bool(state.get("refusal_triggered")),
+                    "escalated": bool(state.get("escalation_flag")),
+                    "request_id": state.get("request_id", ""),
+                }
+            )
+    except WebSocketDisconnect:
+        pass
+
+
+@app.post("/admin/upload")
+async def admin_upload(
+    file: UploadFile,
+    corpus_id: str,
+    x_admin_key: str = Header(alias="X-Admin-Key"),
+):
+    config = _app_state["config"]
+    if x_admin_key != config.admin_api_key:
+        raise HTTPException(status_code=403, detail="Invalid admin key.")
+
+    allowed = config.admin.allowed_extensions
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in allowed:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Extension {suffix!r} not allowed. Permitted: {allowed}",
+        )
+
+    content = await file.read()
+    if len(content) > config.admin.max_upload_bytes:
+        raise HTTPException(status_code=413, detail="File exceeds 10 MB limit.")
+
+    dest_dir = _ROOT / "data" / "corpus" / corpus_id
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / (file.filename or "upload.md")
+    dest.write_bytes(content)
+
+    # Ingest the uploaded file immediately
+    parser = MarkdownParser()
+    parsed = parser.parse(dest)
+    chunks = chunk_document(parsed)
+
+    vector_store = _app_state["vector_store"]
+    from langchain_core.documents import Document
+
+    docs = [
+        Document(
+            page_content=chunk.content,
+            metadata={
+                "doc_id": chunk.doc_id,
+                "corpus_id": chunk.corpus_id,
+                "source_filename": chunk.source_filename,
+                "section_title": chunk.section_title,
+                "chunk_index": chunk.chunk_index,
+            },
+        )
+        for chunk in chunks
+    ]
+    vector_store.add_documents(docs)
+
+    return {"filename": file.filename, "chunks_created": len(chunks)}

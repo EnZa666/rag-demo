@@ -1,0 +1,102 @@
+"""generate node — builds answer + citations from retrieved chunks."""
+from __future__ import annotations
+
+import re
+from typing import Callable
+
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import HumanMessage, SystemMessage
+
+from src.agent.state import AgentState
+from src.config import AppConfig
+
+_SYSTEM_TEMPLATES: dict[str, str] = {
+    "customer_support": (
+        "You are a helpful customer support agent for Meridian Labs, a project "
+        "management SaaS platform. Answer the user's question using ONLY the "
+        "document passages provided below. If the passages do not contain the "
+        "answer, say so and do not invent information.\n\n"
+        "{context}\n\n"
+        "After your answer, list each passage you used on a new line in this "
+        "exact format: Sources: [Document Title — Section Name]\n"
+        "If you cannot answer from the passages, respond with: "
+        "Sources:"
+    ),
+    "hr_portal": (
+        "You are an HR assistant for Meridian Labs. Answer questions about "
+        "company policies, benefits, and procedures using ONLY the document "
+        "passages provided below. Do not invent policy details.\n\n"
+        "{context}\n\n"
+        "After your answer, list each passage you used on a new line in this "
+        "exact format: Sources: [Document Title — Section Name]\n"
+        "If you cannot answer from the passages, respond with: "
+        "Sources:"
+    ),
+    "internal_it": (
+        "You are an IT help desk assistant for Meridian Labs. Answer questions "
+        "about IT processes, tools, and security policies using ONLY the "
+        "document passages provided below. Do not invent technical details.\n\n"
+        "{context}\n\n"
+        "After your answer, list each passage you used on a new line in this "
+        "exact format: Sources: [Document Title — Section Name]\n"
+        "If you cannot answer from the passages, respond with: "
+        "Sources:"
+    ),
+}
+_DEFAULT_SYSTEM = _SYSTEM_TEMPLATES["customer_support"]
+
+_CITATION_RE = re.compile(r"\[([^\]]+)\]")
+
+
+def make_generate_node(
+    app_config: AppConfig,
+    llm: BaseChatModel,
+) -> Callable[[AgentState], dict]:
+    def generate(state: AgentState) -> dict:
+        chunks = state["retrieved_chunks"]
+        context_parts = []
+        for chunk in chunks:
+            title = chunk.get("doc_id", "Unknown")
+            section = chunk.get("section_title", "")
+            context_parts.append(f"[{title} — {section}]\n{chunk['text']}")
+        context = "\n\n---\n\n".join(context_parts)
+
+        template = _SYSTEM_TEMPLATES.get(state["corpus_id"], _DEFAULT_SYSTEM)
+        system_prompt = template.format(context=context)
+
+        messages = [
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=state["query"]),
+        ]
+        response = llm.invoke(messages)
+        raw = response.content if hasattr(response, "content") else str(response)
+
+        answer, citations = _parse_response(raw)
+        return {"answer": answer, "citations": citations}
+
+    return generate
+
+
+def _parse_response(raw: str) -> tuple[str, list[str]]:
+    """Split on the LAST 'Sources:' occurrence."""
+    marker = "Sources:"
+    idx = raw.rfind(marker)
+    if idx == -1:
+        return raw.strip(), []
+
+    answer = raw[:idx].strip()
+    sources_block = raw[idx + len(marker):].strip()
+
+    citations = []
+    for line in sources_block.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # Accept both "[Doc — Section]" and "Doc — Section" formats
+        m = _CITATION_RE.search(line)
+        if m:
+            citations.append(m.group(1).strip())
+        elif " — " in line or " - " in line:
+            citations.append(line.lstrip("•- ").strip())
+
+    return answer, citations

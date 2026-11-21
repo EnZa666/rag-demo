@@ -8,3 +8,24 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Secrets — must never be committed
+.env
+.env.*
+secrets/
+*_key*.json
+
+# LangSmith cache
+.langsmith/
+
+# Pytest
+.pytest_cache/
+
+# MyPy
+.mypy_cache/
+
+# Ruff
+.ruff_cache/
+
+# Eval output
+eval_results.json

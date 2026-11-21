@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Meridian Labs — AI Support Demo</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="widget">
+    <header class="widget-header">
+      <div class="header-top">
+        <span class="logo">Meridian Labs Support</span>
+        <span class="status" id="status">Connecting…</span>
+      </div>
+      <div class="corpus-switcher">
+        <button class="corpus-btn active" data-corpus="customer_support">Customer Support</button>
+        <button class="corpus-btn" data-corpus="hr_portal">HR Portal</button>
+        <button class="corpus-btn" data-corpus="internal_it">Internal IT</button>
+      </div>
+    </header>
+
+    <main class="messages" id="messages" aria-live="polite" aria-label="Chat messages">
+      <div class="message assistant">
+        <div class="bubble">
+          Hello! I'm the Meridian Labs support assistant. Ask me anything about our
+          products, HR policies, or IT processes — I'll answer from our official documents
+          and show you exactly where the answer came from.
+        </div>
+      </div>
+    </main>
+
+    <footer class="input-area">
+      <form class="input-form" id="chat-form" autocomplete="off">
+        <input
+          type="text"
+          id="user-input"
+          class="text-input"
+          placeholder="Ask a question…"
+          aria-label="Your question"
+          maxlength="500"
+        >
+        <button type="submit" class="send-btn" id="send-btn" aria-label="Send">Send</button>
+      </form>
+      <p class="footer-note">
+        Watch escalations arrive in real time →
+        <a href="#" id="slack-link" target="_blank" rel="noopener">Join demo Slack workspace</a>
+      </p>
+    </footer>
+  </div>
+
+  <script src="/static/widget.js"></script>
+</body>
+</html>
