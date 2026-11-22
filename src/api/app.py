@@ -209,8 +209,8 @@ async def admin_upload(
 
     dest_dir = _ROOT / "data" / "corpus" / corpus_id
     dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / (file.filename or "upload.md")
-    dest.write_bytes(content)
+    dest = dest_dir / (Path(file.filename or "upload.md").name)
+    await asyncio.to_thread(dest.write_bytes, content)
 
     # Ingest the uploaded file immediately
     parser = MarkdownParser()
@@ -233,6 +233,6 @@ async def admin_upload(
         )
         for chunk in chunks
     ]
-    vector_store.add_documents(docs)
+    await asyncio.to_thread(vector_store.add_documents, docs)
 
     return {"filename": file.filename, "chunks_created": len(chunks)}

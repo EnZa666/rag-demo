@@ -9,13 +9,8 @@ import re
 
 from src.agent.state import AgentState
 
-_ESCALATION_PATTERNS = re.compile(
-    r"\b(yes|yeah|yep|sure|please|connect|agent|human|representative|speak to|talk to|help me)\b",
-    re.IGNORECASE,
-)
-
 _STRONG_ESCALATION = re.compile(
-    r"\b(connect me|speak to|talk to|human agent|support agent|representative)\b",
+    r"\b(connect me|human agent|support agent|representative|speak to (a |an )?(human|agent|person|representative)|talk to (a |an )?(human|agent|person|representative))\b",
     re.IGNORECASE,
 )
 
