@@ -86,25 +86,23 @@ def make_generate_node(
 
 
 def _parse_response(raw: str) -> tuple[str, list[str]]:
-    """Split on the LAST 'Sources:' occurrence."""
+    """Split on the FIRST 'Sources:' occurrence and collect all citations after it."""
     marker = "Sources:"
-    idx = raw.rfind(marker)
+    idx = raw.find(marker)
     if idx == -1:
         return raw.strip(), []
 
     answer = raw[:idx].strip()
-    sources_block = raw[idx + len(marker):].strip()
+    sources_block = raw[idx + len(marker):]
 
-    citations = []
-    for line in sources_block.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        # Accept both "[Doc — Section]" and "Doc — Section" formats
-        m = _CITATION_RE.search(line)
-        if m:
-            citations.append(m.group(1).strip())
-        elif " — " in line or " - " in line:
-            citations.append(line.lstrip("•- ").strip())
+    # Grab every [...] bracketed citation anywhere in the sources block
+    citations = [c.strip() for c in _CITATION_RE.findall(sources_block)]
+
+    # Fallback: unbracketed "Doc — Section" lines
+    if not citations:
+        for line in sources_block.splitlines():
+            line = line.strip()
+            if line and (" — " in line or " - " in line):
+                citations.append(line.lstrip("•- ").strip())
 
     return answer, citations

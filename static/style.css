@@ -61,10 +61,9 @@ body { background: var(--bg); display: flex; justify-content: center;
 .bubble.refusal { background: var(--refusal-bg); border: 1px solid var(--refusal-border); }
 .bubble.escalated { background: var(--escalated-bg); border: 1px solid var(--escalated-border); }
 
-.citations { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; max-width: 80%; }
+.citations { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; max-width: 100%; }
 .citation-chip { background: var(--citation-bg); color: var(--citation-text); border-radius: 20px;
-                 padding: 2px 10px; font-size: .75rem; white-space: nowrap; overflow: hidden;
-                 text-overflow: ellipsis; max-width: 240px; }
+                 padding: 3px 12px; font-size: .75rem; white-space: normal; word-break: break-word; }
 
 /* Markdown rendering inside assistant bubbles */
 .bubble p { margin: 0 0 .6em; }
