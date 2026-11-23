@@ -2,7 +2,7 @@
 
 A production-architected RAG pipeline that powers a multi-corpus support assistant. Built with **LangGraph**, **Supabase pgvector**, and a custom evaluation harness — scoring **28/28** on a hand-curated dataset covering answerable, refusal, escalation, and adversarial cases.
 
-> **Live demo →** *(link)*  
+> **Live demo →** https://rag-demo-933280952264.us-central1.run.app/  
 > **Loom walkthrough →** *(link)*
 
 ---
