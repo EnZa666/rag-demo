@@ -1,0 +1,12 @@
+steps:
+  - name: 'gcr.io/cloud-builders/docker'
+    args:
+      - build
+      - -f
+      - deploy/Dockerfile
+      - -t
+      - us-central1-docker.pkg.dev/$PROJECT_ID/rag-demo/app:latest
+      - .
+
+images:
+  - us-central1-docker.pkg.dev/$PROJECT_ID/rag-demo/app:latest
