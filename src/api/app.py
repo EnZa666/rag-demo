@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any
 
 import psycopg
-from psycopg import AsyncConnection
 from fastapi import FastAPI, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -59,29 +58,24 @@ async def lifespan(app: FastAPI):
     llm = build_llm(config)
     escalation_handler = build_escalation_handler(config)
 
-    # Open a single async Postgres connection for the checkpointer.
-    # autocommit=True and prepare_threshold=0 match LangGraph's recommendation for Supabase.
-    conn = await AsyncConnection.connect(
-        config.supabase_db_url,
-        autocommit=True,
-        prepare_threshold=0,
-    )
-    checkpointer = AsyncPostgresSaver(conn)
-    await checkpointer.setup()
+    # Use a connection pool so dropped connections (Supabase idle timeout) are
+    # recreated transparently. from_conn_string is an async context manager that
+    # opens/closes the pool and sets autocommit=True + prepare_threshold=0.
+    async with AsyncPostgresSaver.from_conn_string(config.supabase_db_url) as checkpointer:
+        await checkpointer.setup()
 
-    graph = build_graph(config, llm, vector_store, escalation_handler, checkpointer=checkpointer)
+        graph = build_graph(config, llm, vector_store, escalation_handler, checkpointer=checkpointer)
 
-    _app_state.update(
-        config=config,
-        graph=graph,
-        embedder=embedder,
-        vector_store=vector_store,
-    )
-    try:
-        yield
-    finally:
-        _app_state.clear()
-        await conn.close()
+        _app_state.update(
+            config=config,
+            graph=graph,
+            embedder=embedder,
+            vector_store=vector_store,
+        )
+        try:
+            yield
+        finally:
+            _app_state.clear()
 
 
 # ── App ───────────────────────────────────────────────────────────────────────
