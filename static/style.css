@@ -122,3 +122,40 @@ body { background: var(--bg); display: flex; justify-content: center;
   .bubble { max-width: 92%; }
   .corpus-btn { padding: 3px 10px; }
 }
+
+/* ── Starter questions ───────────────────────────────────────────────────── */
+.starter-questions {
+  padding: 4px 16px 12px;
+}
+
+.starter-label {
+  font-size: 11px;
+  color: #888;
+  margin: 0 0 8px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.starter-chips {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.starter-chip {
+  background: transparent;
+  border: 1px solid rgba(255,255,255,0.15);
+  border-radius: 8px;
+  color: #ccc;
+  cursor: pointer;
+  font-size: 13px;
+  padding: 8px 12px;
+  text-align: left;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.starter-chip:hover {
+  background: rgba(255,255,255,0.07);
+  border-color: rgba(255,255,255,0.3);
+  color: #fff;
+}

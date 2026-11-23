@@ -13,6 +13,25 @@
   let transcript = '';
   let thinking = null;
 
+  // ── Starter questions per corpus ─────────────────────────────────────────
+  const STARTERS = {
+    customer_support: [
+      'What is the refund policy for annual subscriptions?',
+      'What uptime guarantee does the SLA offer?',
+      'How do I reset my account password?',
+    ],
+    hr_portal: [
+      'How does the performance review cycle work?',
+      'What health insurance options are available?',
+      'How do I request parental leave?',
+    ],
+    internal_it: [
+      'How do I connect to the corporate VPN?',
+      'How do I set up multi-factor authentication?',
+      'How do I report a security incident?',
+    ],
+  };
+
   // ── DOM refs ─────────────────────────────────────────────────────────────
   const messages = document.getElementById('messages');
   const form = document.getElementById('chat-form');
@@ -21,6 +40,31 @@
   const statusEl = document.getElementById('status');
   const corpusBtns = document.querySelectorAll('.corpus-btn');
   const slackLink = document.getElementById('slack-link');
+  const starterSection = document.getElementById('starter-questions');
+  const starterChips = document.getElementById('starter-chips');
+
+  // ── Starter questions ─────────────────────────────────────────────────────
+  function renderStarters(corpus) {
+    starterChips.innerHTML = '';
+    (STARTERS[corpus] || []).forEach(q => {
+      const chip = document.createElement('button');
+      chip.classList.add('starter-chip');
+      chip.type = 'button';
+      chip.textContent = q;
+      chip.addEventListener('click', () => {
+        input.value = q;
+        hideStarters();
+        form.dispatchEvent(new Event('submit'));
+      });
+      starterChips.appendChild(chip);
+    });
+  }
+
+  function hideStarters() {
+    if (starterSection) starterSection.style.display = 'none';
+  }
+
+  renderStarters(activeCorpus);
 
   // ── Helpers ───────────────────────────────────────────────────────────────
   function setStatus(text, ok = true) {
@@ -92,6 +136,8 @@
       btn.classList.add('active');
       activeCorpus = btn.dataset.corpus;
       transcript = '';  // reset transcript on corpus switch
+      renderStarters(activeCorpus);
+      if (starterSection) starterSection.style.display = '';
     });
   });
 
@@ -130,6 +176,7 @@
     const query = input.value.trim();
     if (!query || !ws || ws.readyState !== WebSocket.OPEN) return;
 
+    hideStarters();
     appendMessage('user', query);
     showThinking();
     setInputEnabled(false);

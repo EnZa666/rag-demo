@@ -14,7 +14,7 @@ from src.agent.nodes.escalate import make_escalate_node
 from src.agent.nodes.generate import make_generate_node
 from src.agent.nodes.refuse import refuse_node
 from src.agent.nodes.retrieve import make_retrieve_node
-from src.agent.routing.check_confidence import check_confidence_node, route_confidence
+from src.agent.routing.check_confidence import check_confidence_node, make_route_confidence
 from src.agent.routing.grade_relevance import make_grade_relevance
 from src.agent.routing.intent_router import route_intent
 from src.agent.state import AgentState
@@ -61,7 +61,7 @@ def build_graph(
     builder.add_edge("generate", "check_confidence_node")
     builder.add_conditional_edges(
         "check_confidence_node",
-        route_confidence,
+        make_route_confidence(app_config),
         {"confident": END, "uncertain": "refuse"},
     )
     builder.add_edge("refuse", END)

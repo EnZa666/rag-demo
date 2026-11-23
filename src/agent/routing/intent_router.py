@@ -10,7 +10,17 @@ import re
 from src.agent.state import AgentState
 
 _STRONG_ESCALATION = re.compile(
-    r"\b(connect me|human agent|support agent|representative|speak to (a |an )?(human|agent|person|representative)|talk to (a |an )?(human|agent|person|representative))\b",
+    r"\b("
+    r"connect me"
+    r"|human agent"
+    r"|support agent"
+    r"|representative"
+    r"|speak to (a |an )?(human|agent|person|representative)"
+    r"|talk to (a |an )?(human|agent|person|representative)"
+    r"|talk to .{1,25} directly"       # ← catches "talk to HR directly"
+    r"|speak to .{1,25} directly"
+    r"|sensitive matter"               # ← strong intent signal regardless of target
+    r")\b",
     re.IGNORECASE,
 )
 

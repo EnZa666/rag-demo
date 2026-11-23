@@ -30,7 +30,7 @@ _GENERATION_REFUSAL_RE = re.compile(
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 _ROOT = Path(__file__).parent.parent
-_DATASET_PATH = _ROOT / "data" / "eval" / "eval_dataset.json"
+_DATASET_PATH = _ROOT / "data" / "eval" / "eval_dataset_v2.json"
 
 
 def load_dataset() -> list[dict]:
