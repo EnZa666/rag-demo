@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import psycopg
+from psycopg import AsyncConnection
 from fastapi import FastAPI, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -27,9 +28,9 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 from starlette.requests import Request
 
-from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
-from src.agent.graph import build_graph, invoke_graph
+from src.agent.graph import ainvoke_graph, build_graph, invoke_graph
 from src.channels.base import AgentInput
 from src.channels.web import WebChannelAdapter
 from src.config import load_config
@@ -58,24 +59,29 @@ async def lifespan(app: FastAPI):
     llm = build_llm(config)
     escalation_handler = build_escalation_handler(config)
 
-    # Open the PostgreSQL checkpointer for the app's lifetime.
-    # from_conn_string() returns a context manager; __enter__ gives the saver.
-    checkpointer_ctx = PostgresSaver.from_conn_string(config.supabase_db_url)
-    checkpointer = checkpointer_ctx.__enter__()
-    checkpointer.setup()
+    # Open a single async Postgres connection for the checkpointer.
+    # autocommit=True and prepare_threshold=0 match LangGraph's recommendation for Supabase.
+    conn = await AsyncConnection.connect(
+        config.supabase_db_url,
+        autocommit=True,
+        prepare_threshold=0,
+    )
+    checkpointer = AsyncPostgresSaver(conn)
+    await checkpointer.setup()
 
     graph = build_graph(config, llm, vector_store, escalation_handler, checkpointer=checkpointer)
 
     _app_state.update(
         config=config,
         graph=graph,
-        checkpointer=checkpointer,
         embedder=embedder,
         vector_store=vector_store,
     )
-    yield
-    _app_state.clear()
-    checkpointer_ctx.__exit__(None, None, None)
+    try:
+        yield
+    finally:
+        _app_state.clear()
+        await conn.close()
 
 
 # ── App ───────────────────────────────────────────────────────────────────────
@@ -144,7 +150,7 @@ async def chat(request: Request, body: ChatRequest):
         corpus_id=body.corpus_id,
         raw_transcript=body.transcript,
     )
-    state = await asyncio.to_thread(invoke_graph, graph, agent_input, app_config=config)
+    state = await ainvoke_graph(graph, agent_input, app_config=config)
     return ChatResponse(
         answer=state.get("answer") or "",
         citations=state.get("citations", []),
@@ -166,7 +172,7 @@ async def websocket_chat(websocket: WebSocket, session_id: str):
             data = await websocket.receive_json()
             agent_input = adapter.normalise(data)
             try:
-                state = await asyncio.to_thread(invoke_graph, graph, agent_input, app_config=config)
+                state = await ainvoke_graph(graph, agent_input, app_config=config)
                 await websocket.send_json(
                     {
                         "answer": state.get("answer") or "",

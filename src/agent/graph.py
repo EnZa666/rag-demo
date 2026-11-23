@@ -70,16 +70,9 @@ def build_graph(
     return builder.compile(checkpointer=checkpointer)
 
 
-def invoke_graph(
-    graph: object,
-    agent_input: AgentInput,
-    app_config: AppConfig,  # named app_config to avoid collision with LangGraph's config: RunnableConfig
-) -> AgentState:
-    """Invoke the compiled graph for one chat turn."""
+def _build_initial_state(agent_input: AgentInput) -> AgentState:
     import uuid
-
-    # Build initial state for this turn
-    initial_state: AgentState = {
+    return {
         "query": agent_input.query,
         "channel_id": agent_input.channel_id,
         "corpus_id": agent_input.corpus_id,
@@ -94,8 +87,24 @@ def invoke_graph(
         "transcript": agent_input.raw_transcript,
     }
 
-    # LangGraph checkpointer thread config
-    langgraph_config = {"configurable": {"thread_id": agent_input.session_id}}
 
-    result = graph.invoke(initial_state, config=langgraph_config)  # type: ignore[union-attr]
+def invoke_graph(
+    graph: object,
+    agent_input: AgentInput,
+    app_config: AppConfig,  # named app_config to avoid collision with LangGraph's config: RunnableConfig
+) -> AgentState:
+    """Synchronous graph invocation — used by eval.py via the HTTP /chat endpoint."""
+    langgraph_config = {"configurable": {"thread_id": agent_input.session_id}}
+    result = graph.invoke(_build_initial_state(agent_input), config=langgraph_config)  # type: ignore[union-attr]
+    return result
+
+
+async def ainvoke_graph(
+    graph: object,
+    agent_input: AgentInput,
+    app_config: AppConfig,
+) -> AgentState:
+    """Async graph invocation — used by the WebSocket and HTTP /chat handlers."""
+    langgraph_config = {"configurable": {"thread_id": agent_input.session_id}}
+    result = await graph.ainvoke(_build_initial_state(agent_input), config=langgraph_config)  # type: ignore[union-attr]
     return result
