@@ -27,6 +27,7 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 from starlette.requests import Request
 
+from psycopg_pool import AsyncConnectionPool
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from src.agent.graph import ainvoke_graph, build_graph, invoke_graph
@@ -58,24 +59,31 @@ async def lifespan(app: FastAPI):
     llm = build_llm(config)
     escalation_handler = build_escalation_handler(config)
 
-    # Use a connection pool so dropped connections (Supabase idle timeout) are
-    # recreated transparently. from_conn_string is an async context manager that
-    # opens/closes the pool and sets autocommit=True + prepare_threshold=0.
-    async with AsyncPostgresSaver.from_conn_string(config.supabase_db_url) as checkpointer:
-        await checkpointer.setup()
+    # Explicit pool so dropped connections (Supabase idle timeout / PgBouncer)
+    # are recreated transparently. autocommit + prepare_threshold=0 required for Supabase.
+    pool = AsyncConnectionPool(
+        conninfo=config.supabase_db_url,
+        max_size=5,
+        kwargs={"autocommit": True, "prepare_threshold": 0},
+        open=False,
+    )
+    await pool.open()
+    checkpointer = AsyncPostgresSaver(pool)
+    await checkpointer.setup()
 
-        graph = build_graph(config, llm, vector_store, escalation_handler, checkpointer=checkpointer)
+    graph = build_graph(config, llm, vector_store, escalation_handler, checkpointer=checkpointer)
 
-        _app_state.update(
-            config=config,
-            graph=graph,
-            embedder=embedder,
-            vector_store=vector_store,
-        )
-        try:
-            yield
-        finally:
-            _app_state.clear()
+    _app_state.update(
+        config=config,
+        graph=graph,
+        embedder=embedder,
+        vector_store=vector_store,
+    )
+    try:
+        yield
+    finally:
+        _app_state.clear()
+        await pool.close()
 
 
 # ── App ───────────────────────────────────────────────────────────────────────
