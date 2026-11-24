@@ -64,6 +64,8 @@ async def lifespan(app: FastAPI):
     pool = AsyncConnectionPool(
         conninfo=config.supabase_db_url,
         max_size=5,
+        max_idle=180,  # recycle idle connections every 3 min, before Supabase drops them
+        check=AsyncConnectionPool.check_connection,  # SELECT 1 before use; discards bad connections silently
         kwargs={"autocommit": True, "prepare_threshold": 0},
         open=False,
     )
