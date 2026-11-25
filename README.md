@@ -189,6 +189,24 @@ Swap the LLM or embedding model by editing `config/config.yaml` — no code chan
 
 ---
 
+## Contributing
+
+Contributions are welcome. Please open an issue before submitting a pull request so the change can be discussed first.
+
+1. Fork the repository and create a branch from `master`.
+2. Install dependencies with `uv sync`.
+3. Make your changes and add or update tests as needed.
+4. Run the test suite and eval harness to confirm nothing is broken:
+   ```bash
+   uv run pytest
+   uv run python scripts/eval.py
+   ```
+5. Open a pull request with a clear description of what changed and why.
+
+Please keep pull requests focused — one logical change per PR makes review easier.
+
+---
+
 ## Licence
 
 MIT
