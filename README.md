@@ -7,6 +7,23 @@ A production-architected RAG pipeline that powers a multi-corpus support assista
 
 ---
 
+## About this project
+
+This project is a production-quality reference implementation of a Retrieval-Augmented Generation (RAG) pipeline built for a multi-corpus enterprise support scenario. It demonstrates how to move beyond a simple "embed → retrieve → generate" loop to a system that is reliable enough to deploy.
+
+**What problem it solves.** Large language models hallucinate when asked questions outside their training data. RAG grounds answers in a specific, controlled set of documents — but naive RAG still fails: it leaks answers from the wrong corpus, generates text without citing evidence, and has no safe path for requests that need a human. This project addresses all three failure modes.
+
+**What makes it production-ready.**
+
+- **Corpus routing** — queries are answered only from the knowledge base they belong to; a question about VPN setup will not pull HR policy documents.
+- **Two-gate refusal** — the pipeline refuses before generation (when retrieval scores are too low) *and* after generation (when the LLM produces no citations). An answer that cannot be grounded in the corpus is never returned.
+- **Escalation path** — when a user requests a human, the agent posts a structured JSON payload to Slack rather than fabricating a resolution it cannot deliver.
+- **Deterministic evaluation** — a hand-curated eval dataset with 28 cases covers answerable, refusal, escalation, and adversarial categories. The harness runs without external dependencies and produces a stable score for every configuration change.
+
+**Intended audience.** Engineers who want a working, tested template for a domain-restricted RAG assistant. The corpus, LLM, and embedding provider are all swappable via config — see [Adapting to your use case](#adapting-to-your-use-case).
+
+---
+
 ## What it does
 
 Three knowledge bases, one agent:
