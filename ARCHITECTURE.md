@@ -68,7 +68,7 @@ flowchart TD
 
     subgraph API["FastAPI app (src/api/app.py)"]
         WS["WS /ws/{session_id}"]
-        HTTP["POST /chat<br/>rate limit rate_limit.requests_per_minute (20/min)"]
+        HTTP["POST /chat<br/>Authorization: Bearer CHAT_API_KEY, then<br/>rate limit rate_limit.requests_per_minute (20/min)"]
         ADAPT["WebChannelAdapter / AgentInput"]
         GRAPH["LangGraph StateGraph<br/>route_intent → retrieve → generate → check"]
     end
@@ -243,9 +243,9 @@ Chunk metadata written to `chunks.metadata`: `doc_id`, `corpus_id`, `source_file
 | File | Responsibility | Inputs → outputs | Key dependencies |
 |---|---|---|---|
 | `main.py` | Local dev server. Runs uvicorn on `0.0.0.0:8000` with `reload=True`. | — → HTTP server | `uvicorn` |
-| `src/api/app.py` | FastAPI app. The `lifespan` hook loads config, builds the embedder, vector store, LLM and escalation handler, opens an `AsyncConnectionPool` (max 5, autocommit, `prepare_threshold=0`), stores the pool on `app.state.pool`, runs `AsyncPostgresSaver.setup()` and compiles the graph. Routes: `GET /`, `/static/*`, `GET /health` (`SELECT 1` on the shared pool), `POST /chat` (limited to `rate_limit.requests_per_minute` per client IP), `WS /ws/{session_id}`, `POST /admin/upload` (returns `400 Invalid corpus_id` unless `corpus_id` is in `corpus.ids`, checked before any path is built or the file is read). | JSON / WebSocket / multipart → `{answer, citations, refusal, escalated, request_id}` | `fastapi`, `slowapi`, `psycopg_pool`, `langgraph-checkpoint-postgres` |
+| `src/api/app.py` | FastAPI app. The `lifespan` hook loads config, builds the embedder, vector store, LLM and escalation handler, opens an `AsyncConnectionPool` (max 5, autocommit, `prepare_threshold=0`), stores the pool on `app.state.pool`, runs `AsyncPostgresSaver.setup()` and compiles the graph. Routes: `GET /`, `/static/*`, `GET /health` (`SELECT 1` on the shared pool), `POST /chat` (requires `Authorization: Bearer <CHAT_API_KEY>`, checked with `hmac.compare_digest` by the `require_chat_credential` dependency in `src/api/auth.py`; anything else gets `401 {"detail": "Not authenticated"}` with `WWW-Authenticate: Bearer`. Auth runs before the limit of `rate_limit.requests_per_minute` per client IP is counted, so rejected requests do not use it up), `WS /ws/{session_id}`, `POST /admin/upload` (`X-Admin-Key` compared with `hmac.compare_digest`, `403` on mismatch; returns `400 Invalid corpus_id` unless `corpus_id` is in `corpus.ids`, checked before any path is built or the file is read). | JSON / WebSocket / multipart → `{answer, citations, refusal, escalated, request_id}` | `fastapi`, `slowapi`, `psycopg_pool`, `langgraph-checkpoint-postgres` |
 | `scripts/ingest.py` | CLI that ingests one corpus folder, or one file with `--file`. `--drop-and-recreate` only prints a warning; you must run the migration yourself. | Markdown files → rows in `chunks` | parser, chunker, embedder, vector store |
-| `scripts/eval.py` | Eval harness. Sends each dataset record to `POST /chat` and scores refusal, escalation and citation behaviour. It also detects refusals worded by the LLM itself. Flags: `--base-url`, `--trace`, `--output`. | `data/eval/eval_dataset_v2.json` → console report + optional JSON | `httpx` |
+| `scripts/eval.py` | Eval harness. Sends each dataset record to `POST /chat` and scores refusal, escalation and citation behaviour. It also detects refusals worded by the LLM itself. Sends `Authorization: Bearer <key>` and exits before any request if no key is set. Flags: `--api-key` (default env `CHAT_API_KEY`), `--base-url`, `--trace`, `--output`. | `data/eval/eval_dataset_v2.json` → console report + optional JSON | `httpx` |
 
 ### Agent (`src/agent/`)
 
@@ -292,7 +292,7 @@ Chunk metadata written to `chunks.metadata`: `doc_id`, `corpus_id`, `source_file
 | `static/` | Plain HTML/CSS/JS chat widget. It keeps `session_id` in `sessionStorage`, builds the transcript on the client side, resets it when the corpus changes, and talks over WebSocket. |
 | `deploy/Dockerfile`, `cloudbuild.yaml` | `python:3.12-slim` image running uvicorn on `$PORT` (8080) as a non-root user. Cloud Build pushes it to Artifact Registry for Cloud Run. |
 | `deploy/cloud-scheduler-keepalive.yaml` | Cloud Scheduler job that calls `GET /health` every 72 h so the Supabase project does not pause. |
-| `tests/` | Pytest unit tests for escalation, generation parsing, relevance grading, parsers, retrieval, config loading and the API hardening (`/admin/upload` corpus check, `/health` pool reuse, `/chat` rate limit). |
+| `tests/` | Pytest unit tests for escalation, generation parsing, relevance grading, parsers, retrieval, config loading and the API hardening (`/admin/upload` corpus check, `/health` pool reuse, `/chat` rate limit and API-key auth) and the `eval.py` `--api-key` handling. |
 
 ---
 
@@ -309,6 +309,8 @@ Settings that are not secret live in `config/config.yaml`. Secrets come from the
 | `SUPABASE_SERVICE_ROLE_KEY` | **Yes** | — | Write-path vector store in `ingest.py` (bypasses RLS) |
 | `SUPABASE_DB_URL` | **Yes** | — | psycopg pool for the checkpointer and `/health` (`postgresql://…` URI) |
 | `ADMIN_API_KEY` | **Yes** | — | `X-Admin-Key` check on `POST /admin/upload` |
+| `CHAT_API_KEY` | **Yes** | — | Bearer credential for `POST /chat` (machine clients such as `eval.py`) |
+| `SESSION_TOKEN_SECRET` | **Yes** | — | HMAC key for widget session tokens; at least 32 bytes or `load_config()` fails |
 | `ARK_API_KEY` | When provider is `openai` | `""` (a `"placeholder"` value is sent if empty) | `ChatOpenAI` and `OpenAIEmbeddings` |
 | `GOOGLE_API_KEY` | When provider is `google_genai` | `""` | Gemini chat model and embeddings |
 | `SLACK_WEBHOOK_URL` | When `escalation.backend: slack` | `""` (startup fails if empty) | `SlackEscalationHandler` |
@@ -316,7 +318,7 @@ Settings that are not secret live in `config/config.yaml`. Secrets come from the
 | `LANGSMITH_TRACING` | No | `false` | LangSmith tracing; `eval.py --trace` sets it to `true` |
 | `PORT` | No (container only) | `8080` | Dockerfile `CMD` |
 
-The five required variables are checked by `load_config()`, which raises an error if one is missing. Both the API and the ingestion CLI call it, so both need all five.
+The seven required variables are checked by `load_config()`, which raises an error if one is missing (or if `SESSION_TOKEN_SECRET` is shorter than 32 bytes). Both the API and the ingestion CLI call it, so both need all seven.
 
 ### `config/config.yaml`
 
@@ -336,6 +338,8 @@ The five required variables are checked by `load_config()`, which raises an erro
 | `rate_limit.requests_per_minute` | `20` | Per-IP limit on `POST /chat`, read on each request |
 | `corpus.ids` / `corpus.paths` | three corpora | `ids` is the allow-list for `POST /admin/upload`; `paths` is loaded but not read (the ingest CLI and upload route build `data/corpus/<id>` themselves) |
 | `admin.max_upload_bytes` / `admin.allowed_extensions` | `10485760` / `[".md"]` | Upload limits |
+| `auth.session_token_ttl_seconds` | `1800` | Lifetime of widget session tokens (loaded into `AuthConfig`; not used yet) |
+| `auth.token_requests_per_minute` | `10` | Per-IP limit on the session token endpoint (loaded into `AuthConfig`; not used yet) |
 
 ### External services
 
