@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -117,6 +117,11 @@ app = FastAPI(title="RAG Demo", lifespan=lifespan)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
+# /widget serves the embeddable widget bundle (copyable to any static host);
+# /static serves the sample host page's own assets. Mount the more specific
+# path first.
+if (_STATIC / "widget").exists():
+    app.mount("/widget", StaticFiles(directory=str(_STATIC / "widget")), name="widget")
 if _STATIC.exists():
     app.mount("/static", StaticFiles(directory=str(_STATIC)), name="static")
 
@@ -141,10 +146,10 @@ def _token_rate_limit() -> str:
 
 @app.get("/")
 async def root():
-    index = _STATIC / "index.html"
-    if index.exists():
-        from fastapi.responses import FileResponse
-        return FileResponse(str(index))
+    """Sample "Meridian Labs" host page that embeds the widget with one <script> tag."""
+    sample = _STATIC / "sample.html"
+    if sample.exists():
+        return FileResponse(str(sample))
     return JSONResponse({"status": "RAG Demo API"})
 
 

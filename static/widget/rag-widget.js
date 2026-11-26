@@ -1,0 +1,459 @@
+// Embeddable chat widget (PER-14). Load it on any page with:
+//
+//   <script type="module" src="/widget/rag-widget.js" data-rag-widget></script>
+//
+// It renders a launcher button into an open shadow root on #rag-widget-root,
+// so host page CSS cannot reach the widget and widget CSS cannot reach the
+// page. A closed widget makes no API calls: it connects on first open.
+// See docs/floating-widget/spec.md.
+
+import { marked } from './vendor/marked.esm.js';
+import DOMPurify from './vendor/purify.es.js';
+
+const ROOT_ID = 'rag-widget-root';
+// Constant SVG markup for the launcher, never user data.
+const CHAT_ICON =
+  '<svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false">' +
+  '<path fill="currentColor" d="M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H8l-4 4V6a2 2 0 0 1 2-2z"/>' +
+  '</svg>';
+const TITLE = 'Support';
+const GREETING =
+  "Hello! I'm the Meridian Labs support assistant. Ask me anything about our " +
+  "products, HR policies, or IT processes — I'll answer from our official documents " +
+  'and show you exactly where the answer came from.';
+
+// Module scripts have no document.currentScript, so the tag is found by its
+// marker attribute.
+const scriptTag = document.querySelector('script[data-rag-widget]');
+
+if (!scriptTag) {
+  console.warn('rag-widget: no <script data-rag-widget> tag found; widget not started.');
+} else if (document.getElementById(ROOT_ID)) {
+  console.warn('rag-widget: a widget is already on this page; ignoring this one.');
+} else if (document.body) {
+  start();
+} else {
+  document.addEventListener('DOMContentLoaded', start, { once: true });
+}
+
+function start() {
+  const apiUrl = location.origin;
+
+  // ── Host element and shadow root ─────────────────────────────────────────
+  const host = document.createElement('div');
+  host.id = ROOT_ID;
+  // Inline !important so host page rules (even !important ones on `*` or
+  // `div`) cannot move or hide the widget.
+  for (const [prop, value] of [
+    ['all', 'initial'],
+    ['position', 'fixed'],
+    ['z-index', '2147483000'],
+    ['right', '20px'],
+    ['bottom', '20px'],
+    ['display', 'block'],
+  ]) {
+    host.style.setProperty(prop, value, 'important');
+  }
+  const shadow = host.attachShadow({ mode: 'open' });
+
+  const css = document.createElement('link');
+  css.rel = 'stylesheet';
+  css.href = new URL('./rag-widget.css', import.meta.url).href;
+  shadow.appendChild(css);
+
+  const root = el('div', 'rw');
+  shadow.appendChild(root);
+
+  // ── Panel ────────────────────────────────────────────────────────────────
+  const panel = el('div', 'panel');
+  panel.id = 'rw-panel';
+  panel.hidden = true;
+  panel.setAttribute('role', 'dialog');
+  panel.setAttribute('aria-label', TITLE);
+
+  const header = el('header', 'header');
+  const headerTop = el('div', 'header-top');
+  const titleEl = el('span', 'title');
+  titleEl.textContent = TITLE;
+  const statusEl = el('span', 'status');
+  statusEl.setAttribute('role', 'status');
+  statusEl.textContent = 'Connecting…';
+  headerTop.append(titleEl, statusEl);
+
+  const switcher = el('div', 'corpus-switcher');
+  const CORPORA = [
+    ['customer_support', 'Customer Support'],
+    ['hr_portal', 'HR Portal'],
+    ['internal_it', 'Internal IT'],
+  ];
+  const corpusBtns = CORPORA.map(([id, label], i) => {
+    const b = el('button', 'corpus-btn');
+    b.type = 'button';
+    b.dataset.corpus = id;
+    b.textContent = label;
+    if (i === 0) b.classList.add('active');
+    switcher.appendChild(b);
+    return b;
+  });
+  header.append(headerTop, switcher);
+
+  const messages = el('div', 'messages');
+  messages.setAttribute('aria-live', 'polite');
+  messages.setAttribute('aria-label', 'Chat messages');
+
+  const greeting = el('div', 'message assistant');
+  const greetingBubble = el('div', 'bubble');
+  greetingBubble.textContent = GREETING;
+  greeting.appendChild(greetingBubble);
+
+  const starterSection = el('div', 'starter-questions');
+  const starterLabel = el('p', 'starter-label');
+  starterLabel.textContent = 'Try asking:';
+  const starterChips = el('div', 'starter-chips');
+  starterSection.append(starterLabel, starterChips);
+  messages.append(greeting, starterSection);
+
+  const footer = el('footer', 'input-area');
+  const form = el('form', 'input-form');
+  form.autocomplete = 'off';
+  const input = el('input', 'text-input');
+  input.type = 'text';
+  input.placeholder = 'Ask a question…';
+  input.maxLength = 500;
+  input.setAttribute('aria-label', 'Your question');
+  const sendBtn = el('button', 'send-btn');
+  sendBtn.type = 'submit';
+  sendBtn.textContent = 'Send';
+  sendBtn.setAttribute('aria-label', 'Send');
+  form.append(input, sendBtn);
+  footer.appendChild(form);
+
+  const slackMeta = document.querySelector('meta[name="slack-join-url"]');
+  if (slackMeta && /^https:\/\//.test(slackMeta.content)) {
+    const note = el('p', 'footer-note');
+    note.append('Watch escalations arrive in real time → ');
+    const link = el('a');
+    link.href = slackMeta.content;
+    link.target = '_blank';
+    link.rel = 'noopener';
+    link.textContent = 'Join demo Slack workspace';
+    note.appendChild(link);
+    footer.appendChild(note);
+  }
+
+  panel.append(header, messages, footer);
+
+  // ── Launcher ─────────────────────────────────────────────────────────────
+  const launcher = el('button', 'launcher');
+  launcher.type = 'button';
+  launcher.setAttribute('aria-label', 'Open chat');
+  launcher.setAttribute('aria-expanded', 'false');
+  launcher.setAttribute('aria-controls', panel.id);
+  launcher.innerHTML = CHAT_ICON;  // constant SVG markup, never user data
+
+  root.append(panel, launcher);
+  document.body.appendChild(host);
+
+  let started = false;
+
+  function setOpen(open) {
+    panel.hidden = !open;
+    launcher.setAttribute('aria-expanded', String(open));
+    launcher.setAttribute('aria-label', open ? 'Close chat' : 'Open chat');
+    if (open) {
+      if (!started) {
+        started = true;
+        chat.connect();
+      }
+      input.focus();
+    } else {
+      launcher.focus();
+    }
+  }
+
+  launcher.addEventListener('click', () => setOpen(panel.hidden));
+
+  const chat = createChat({
+    apiUrl, messages, form, input, sendBtn, statusEl, corpusBtns, starterSection, starterChips,
+  });
+}
+
+// ── Chat: token, WebSocket and messages ──────────────────────────────────────
+// The connection logic below is copied from static/widget.js (PER-11) with URLs
+// built from apiUrl; keep the two in step until widget.js is removed.
+function createChat({
+  apiUrl, messages, form, input, sendBtn, statusEl, corpusBtns, starterSection, starterChips,
+}) {
+  // ── State ────────────────────────────────────────────────────────────────
+  const sessionId = crypto.randomUUID();
+
+  let activeCorpus = 'customer_support';
+  let ws = null;
+  let transcript = '';
+  let thinking = null;
+
+  // ── Connection state ─────────────────────────────────────────────────────
+  // Every connect() first asks POST /auth/session for a token (10 per minute
+  // per IP), so failed connects back off: 3 s, 6 s, 12 s … up to 60 s. That
+  // keeps a reconnect loop against a down or rejecting server to about five
+  // token requests in its first minute, and fewer after that.
+  const RETRY_BASE_MS = 3000;
+  const RETRY_MAX_MS = 60000;
+  const STABLE_MS = 60000;      // a socket open this long resets the backoff
+  const CLOSE_TOKEN_EXPIRED = 4401;
+
+  let pending = null;           // message sent but not yet answered
+  let failures = 0;             // consecutive connections that ended badly
+  let expiredResends = 0;       // 4401 closes since the last answer
+  let reconnectTimer = null;
+
+  // ── Starter questions per corpus ─────────────────────────────────────────
+  const STARTERS = {
+    customer_support: [
+      'What is the refund policy for annual subscriptions?',
+      'What uptime guarantee does the SLA offer?',
+      'How do I reset my account password?',
+    ],
+    hr_portal: [
+      'How does the performance review cycle work?',
+      'What health insurance options are available?',
+      'How do I request parental leave?',
+    ],
+    internal_it: [
+      'How do I connect to the corporate VPN?',
+      'How do I set up multi-factor authentication?',
+      'How do I report a security incident?',
+    ],
+  };
+
+  function renderStarters(corpus) {
+    starterChips.replaceChildren();
+    (STARTERS[corpus] || []).forEach(q => {
+      const chip = el('button', 'starter-chip');
+      chip.type = 'button';
+      chip.textContent = q;
+      chip.addEventListener('click', () => {
+        input.value = q;
+        form.requestSubmit();
+      });
+      starterChips.appendChild(chip);
+    });
+  }
+
+  function hideStarters() {
+    starterSection.hidden = true;
+  }
+
+  renderStarters(activeCorpus);
+
+  // ── Helpers ───────────────────────────────────────────────────────────────
+  function setStatus(text, ok = true) {
+    statusEl.textContent = text;
+    statusEl.classList.toggle('error', !ok);
+  }
+
+  function scrollBottom() {
+    messages.scrollTop = messages.scrollHeight;
+  }
+
+  function appendMessage(role, content, opts = {}) {
+    const wrap = el('div', `message ${role}`);
+    const bubble = el('div', 'bubble');
+    if (opts.refusal) bubble.classList.add('refusal');
+    if (opts.escalated) bubble.classList.add('escalated');
+    if (role === 'assistant' && content) {
+      // The only innerHTML of untrusted data: the widget runs on the client's
+      // origin, so every answer goes through DOMPurify.
+      bubble.innerHTML = DOMPurify.sanitize(marked.parse(String(content)));
+    } else {
+      bubble.textContent = content;
+    }
+    wrap.appendChild(bubble);
+
+    if (Array.isArray(opts.citations) && opts.citations.length > 0) {
+      const chips = el('div', 'citations');
+      opts.citations.forEach(c => {
+        const chip = el('span', 'citation-chip');
+        chip.textContent = String(c);
+        chip.title = String(c);
+        chips.appendChild(chip);
+      });
+      wrap.appendChild(chips);
+    }
+
+    messages.appendChild(wrap);
+    scrollBottom();
+    return wrap;
+  }
+
+  function showThinking() {
+    thinking = el('div', 'message assistant');
+    const b = el('div', 'bubble thinking');
+    b.textContent = 'Thinking';
+    thinking.appendChild(b);
+    messages.appendChild(thinking);
+    scrollBottom();
+  }
+
+  function hideThinking() {
+    if (thinking) { thinking.remove(); thinking = null; }
+  }
+
+  function setInputEnabled(enabled) {
+    input.disabled = !enabled;
+    sendBtn.disabled = !enabled;
+  }
+
+  // ── Corpus switcher ───────────────────────────────────────────────────────
+  corpusBtns.forEach(btn => {
+    btn.addEventListener('click', () => {
+      corpusBtns.forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      activeCorpus = btn.dataset.corpus;
+      transcript = '';  // reset transcript on corpus switch
+      renderStarters(activeCorpus);
+      starterSection.hidden = false;
+    });
+  });
+
+  // ── WebSocket ─────────────────────────────────────────────────────────────
+  async function fetchToken() {
+    const resp = await fetch(`${apiUrl}/auth/session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: sessionId }),
+    });
+    if (!resp.ok) throw new Error(`token request failed (${resp.status})`);
+    return (await resp.json()).token;
+  }
+
+  function scheduleConnect(delayMs) {
+    if (reconnectTimer !== null) return;  // never run two reconnects at once
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, delayMs);
+  }
+
+  function retryLater() {
+    setStatus('Disconnected — reconnecting…', false);
+    const delay = Math.min(RETRY_BASE_MS * 2 ** failures, RETRY_MAX_MS);
+    failures += 1;
+    scheduleConnect(delay);
+  }
+
+  // After a close other than 4401 the server may already have answered the
+  // pending message, so it is not resent (that could answer it twice). It goes
+  // back into the input box for the user to send again.
+  function returnPendingToUser() {
+    const userLine = `User: ${pending.query}\n`;
+    if (transcript.endsWith(userLine)) {
+      transcript = transcript.slice(0, -userLine.length);
+    }
+    if (!input.value) input.value = pending.query;
+    pending = null;
+    hideThinking();
+    setInputEnabled(true);
+  }
+
+  async function connect() {
+    let token;
+    try {
+      token = await fetchToken();
+    } catch (err) {
+      retryLater();
+      return;
+    }
+
+    const wsUrl = apiUrl.replace(/^http/, 'ws');
+    // The token travels as a subprotocol, never in the URL: URLs end up in
+    // access logs. The server answers with the "bearer" subprotocol only.
+    const sock = new WebSocket(`${wsUrl}/ws/${sessionId}`, ['bearer', token]);
+    ws = sock;
+    let openedAt = null;
+
+    sock.onopen = () => {
+      if (sock !== ws) return;
+      openedAt = Date.now();
+      setStatus('Connected');
+      // A message is only still pending here after a 4401 close (the server
+      // did not process it), possibly followed by connects that never opened,
+      // so sending it again cannot answer it twice.
+      if (pending) sock.send(JSON.stringify(pending));
+    };
+
+    sock.onclose = (evt) => {
+      if (sock !== ws) return;
+      ws = null;
+      if (openedAt !== null && Date.now() - openedAt >= STABLE_MS) failures = 0;
+
+      if (evt.code === CLOSE_TOKEN_EXPIRED) {
+        expiredResends += 1;
+        if (expiredResends === 1) {
+          // Token expired: get a new one and resend right away.
+          setStatus('Disconnected — reconnecting…', false);
+          scheduleConnect(0);
+          return;
+        }
+        // Repeated 4401 with no answer in between: back off, keep the message.
+      } else if (pending && openedAt !== null) {
+        returnPendingToUser();
+      }
+      // A socket that never opened never carried the pending message, so it
+      // stays pending and is sent once a later connection opens.
+      retryLater();
+    };
+
+    sock.onerror = () => {
+      if (sock === ws) setStatus('Connection error', false);
+    };
+
+    sock.onmessage = (evt) => {
+      if (sock !== ws) return;
+      hideThinking();
+      let data;
+      try {
+        data = JSON.parse(evt.data);
+      } catch {
+        return;
+      }
+      appendMessage('assistant', data.answer || '', {
+        citations: data.citations || [],
+        refusal: data.refusal,
+        escalated: data.escalated,
+      });
+      if (data.answer) {
+        transcript += `Assistant: ${data.answer}\n`;
+      }
+      pending = null;
+      failures = 0;
+      expiredResends = 0;
+      setInputEnabled(true);
+    };
+  }
+
+  // ── Send ─────────────────────────────────────────────────────────────────
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const query = input.value.trim();
+    if (!query || pending || !ws || ws.readyState !== WebSocket.OPEN) return;
+
+    hideStarters();
+    appendMessage('user', query);
+    showThinking();
+    setInputEnabled(false);
+
+    transcript += `User: ${query}\n`;
+    pending = { query, corpus_id: activeCorpus, transcript };
+    ws.send(JSON.stringify(pending));
+    input.value = '';
+  });
+
+  return { connect };
+}
+
+function el(tag, className) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  return node;
+}
