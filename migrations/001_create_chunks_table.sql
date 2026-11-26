@@ -14,7 +14,7 @@ CREATE TABLE chunks (
     id        BIGSERIAL PRIMARY KEY,
     content   TEXT,
     metadata  JSONB,
-    embedding vector(768)
+    embedding vector(1024)
 );
 
 CREATE INDEX ON chunks USING hnsw (embedding vector_cosine_ops);
@@ -23,7 +23,7 @@ CREATE INDEX ON chunks USING gin (metadata);
 -- RPC function used by SupabaseVectorStore for similarity search with metadata filter.
 -- The filter argument matches on metadata->>'corpus_id' when provided.
 CREATE OR REPLACE FUNCTION match_chunks(
-    query_embedding vector(768),
+    query_embedding vector(1024),
     match_count     int,
     filter          jsonb DEFAULT '{}'::jsonb
 )

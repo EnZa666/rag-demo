@@ -10,24 +10,25 @@ from src.config import (
 @pytest.fixture
 def app_config() -> AppConfig:
     return AppConfig(
-        llm=LLMConfig(provider="google_genai", model="gemini-2.0-flash", temperature=0.0, max_tokens=1024),
-        embedder=EmbedderConfig(provider="google_genai", model="models/text-embedding-004"),
-        vector_store=VectorStoreConfig(table_name="chunks", query_name="match_chunks"),
-        escalation=EscalationConfig(backend="stub", slack_webhook_url=None),
+        llm=LLMConfig(provider="google_genai", model="gemini-2.0-flash", temperature=0.0),
+        embedder=EmbedderConfig(
+            provider="google_genai", model="models/text-embedding-004", dimension=1024
+        ),
+        vector_store=VectorStoreConfig(provider="supabase", table_name="chunks"),
+        escalation=EscalationConfig(backend="stub", demo_workspace_join_url=""),
         retrieval=RetrievalConfig(top_k=5, confidence_threshold=0.75),
         rate_limit=RateLimitConfig(requests_per_minute=20),
         corpus=CorpusConfig(
             ids=["customer_support", "hr_portal", "internal_it"],
-            data_dir="data/corpus",
+            paths={},
         ),
-        admin=AdminConfig(api_key="test-admin-key"),
+        admin=AdminConfig(max_upload_bytes=10485760, allowed_extensions=[".md"]),
         google_api_key="test-google-key",
         supabase_url="https://test.supabase.co",
         supabase_anon_key="test-anon-key",
         supabase_db_url="postgresql://test:test@localhost:5432/test",
-        slack_webhook_url=None,
-        langsmith_api_key=None,
-        langsmith_tracing=False,
+        supabase_service_role_key="test-service-role-key",
+        admin_api_key="test-admin-key",
     )
 
 

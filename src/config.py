@@ -39,7 +39,6 @@ class EmbedderConfig:
 class VectorStoreConfig:
     provider: str
     table_name: str
-    top_k: int
 
 
 @dataclass

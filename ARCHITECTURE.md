@@ -46,7 +46,7 @@ flowchart TD
     end
 
     subgraph Admin["Online ingestion"]
-        UPLOAD["POST /admin/upload<br/>X-Admin-Key, .md only, 10 MB max"]
+        UPLOAD["POST /admin/upload<br/>X-Admin-Key, corpus_id in corpus.ids, .md only, 10 MB max"]
     end
 
     subgraph Providers["Model providers (via factories)"]
@@ -68,7 +68,7 @@ flowchart TD
 
     subgraph API["FastAPI app (src/api/app.py)"]
         WS["WS /ws/{session_id}"]
-        HTTP["POST /chat<br/>rate limit 20/min"]
+        HTTP["POST /chat<br/>rate limit rate_limit.requests_per_minute (20/min)"]
         ADAPT["WebChannelAdapter / AgentInput"]
         GRAPH["LangGraph StateGraph<br/>route_intent → retrieve → generate → check"]
     end
@@ -243,7 +243,7 @@ Chunk metadata written to `chunks.metadata`: `doc_id`, `corpus_id`, `source_file
 | File | Responsibility | Inputs → outputs | Key dependencies |
 |---|---|---|---|
 | `main.py` | Local dev server. Runs uvicorn on `0.0.0.0:8000` with `reload=True`. | — → HTTP server | `uvicorn` |
-| `src/api/app.py` | FastAPI app. The `lifespan` hook loads config, builds the embedder, vector store, LLM and escalation handler, opens an `AsyncConnectionPool` (max 5, autocommit, `prepare_threshold=0`), runs `AsyncPostgresSaver.setup()` and compiles the graph. Routes: `GET /`, `/static/*`, `GET /health`, `POST /chat`, `WS /ws/{session_id}`, `POST /admin/upload`. | JSON / WebSocket / multipart → `{answer, citations, refusal, escalated, request_id}` | `fastapi`, `slowapi`, `psycopg`, `psycopg_pool`, `langgraph-checkpoint-postgres` |
+| `src/api/app.py` | FastAPI app. The `lifespan` hook loads config, builds the embedder, vector store, LLM and escalation handler, opens an `AsyncConnectionPool` (max 5, autocommit, `prepare_threshold=0`), stores the pool on `app.state.pool`, runs `AsyncPostgresSaver.setup()` and compiles the graph. Routes: `GET /`, `/static/*`, `GET /health` (`SELECT 1` on the shared pool), `POST /chat` (limited to `rate_limit.requests_per_minute` per client IP), `WS /ws/{session_id}`, `POST /admin/upload` (returns `400 Invalid corpus_id` unless `corpus_id` is in `corpus.ids`, checked before any path is built or the file is read). | JSON / WebSocket / multipart → `{answer, citations, refusal, escalated, request_id}` | `fastapi`, `slowapi`, `psycopg_pool`, `langgraph-checkpoint-postgres` |
 | `scripts/ingest.py` | CLI that ingests one corpus folder, or one file with `--file`. `--drop-and-recreate` only prints a warning; you must run the migration yourself. | Markdown files → rows in `chunks` | parser, chunker, embedder, vector store |
 | `scripts/eval.py` | Eval harness. Sends each dataset record to `POST /chat` and scores refusal, escalation and citation behaviour. It also detects refusals worded by the LLM itself. Flags: `--base-url`, `--trace`, `--output`. | `data/eval/eval_dataset_v2.json` → console report + optional JSON | `httpx` |
 
@@ -287,12 +287,12 @@ Chunk metadata written to `chunks.metadata`: `doc_id`, `corpus_id`, `source_file
 |---|---|
 | `data/corpus/{customer_support,hr_portal,internal_it}/` | 45 synthetic Markdown documents (15 per corpus) with YAML frontmatter. |
 | `data/eval/` | Eval datasets (`eval_dataset.json`, `_v2`, `_v3`, 28 records each) and saved result runs. |
-| `migrations/001_create_chunks_table.sql` | `chunks(id BIGSERIAL, content TEXT, metadata JSONB, embedding vector(768))`, an HNSW cosine index, a GIN index on `metadata`, and the `match_chunks(query_embedding, match_count, filter)` function that returns `1 - (embedding <=> query)` as `similarity`. |
+| `migrations/001_create_chunks_table.sql` | `chunks(id BIGSERIAL, content TEXT, metadata JSONB, embedding vector(1024))`, an HNSW cosine index, a GIN index on `metadata`, and the `match_chunks(query_embedding vector(1024), match_count, filter)` function that returns `1 - (embedding <=> query)` as `similarity`. |
 | `migrations/002_create_checkpointer_tables.sql` | Placeholder only. The app creates the checkpointer tables at startup with `checkpointer.setup()`. |
 | `static/` | Plain HTML/CSS/JS chat widget. It keeps `session_id` in `sessionStorage`, builds the transcript on the client side, resets it when the corpus changes, and talks over WebSocket. |
 | `deploy/Dockerfile`, `cloudbuild.yaml` | `python:3.12-slim` image running uvicorn on `$PORT` (8080) as a non-root user. Cloud Build pushes it to Artifact Registry for Cloud Run. |
 | `deploy/cloud-scheduler-keepalive.yaml` | Cloud Scheduler job that calls `GET /health` every 72 h so the Supabase project does not pause. |
-| `tests/` | Pytest unit tests for escalation, generation parsing, relevance grading, parsers and retrieval. |
+| `tests/` | Pytest unit tests for escalation, generation parsing, relevance grading, parsers, retrieval, config loading and the API hardening (`/admin/upload` corpus check, `/health` pool reuse, `/chat` rate limit). |
 
 ---
 
@@ -329,13 +329,12 @@ The five required variables are checked by `load_config()`, which raises an erro
 | `embedder.dimension` / `embedder.output_dimensionality` | `1024` / `1024` | `output_dimensionality` is passed to the API as `dimensions` |
 | `embedder.api_base_url` | BytePlus Ark endpoint | Custom embeddings endpoint |
 | `vector_store.provider` / `vector_store.table_name` | `supabase` / `chunks` | Vector store factory and table |
-| `vector_store.top_k` | `5` | Loaded but **not read**; retrieval uses `retrieval.top_k` |
-| `retrieval.top_k` | `5` | Chunks per query |
+| `retrieval.top_k` | `5` | Chunks per query (the only `top_k` setting) |
 | `retrieval.confidence_threshold` | `0.25` | Relevance gate; the fallback floor is `0.6 ×` this value (0.15) |
 | `escalation.backend` | `slack` | `stub` or `slack` |
 | `escalation.demo_workspace_join_url` | placeholder URL | Loaded; not used in the server code |
-| `rate_limit.requests_per_minute` | `20` | Loaded, but `/chat` hardcodes `20/minute` |
-| `corpus.ids` / `corpus.paths` | three corpora | Loaded; the ingest CLI and upload route use hardcoded `data/corpus/<id>` paths and choices |
+| `rate_limit.requests_per_minute` | `20` | Per-IP limit on `POST /chat`, read on each request |
+| `corpus.ids` / `corpus.paths` | three corpora | `ids` is the allow-list for `POST /admin/upload`; `paths` is loaded but not read (the ingest CLI and upload route build `data/corpus/<id>` themselves) |
 | `admin.max_upload_bytes` / `admin.allowed_extensions` | `10485760` / `[".md"]` | Upload limits |
 
 ### External services
@@ -355,16 +354,16 @@ The five required variables are checked by `load_config()`, which raises an erro
 
 ### Current limitations
 
-- **Embedding dimension does not match the migration.** `001_create_chunks_table.sql` declares `vector(768)` (the old Gemini setting), but the default config embeds at 1024 dimensions. Before ingesting with the current config, change the column and the `match_chunks` signature to `vector(1024)`. Switching embedders always means dropping and recreating the table and ingesting again.
+- **Embedding dimension is fixed in the migration.** `001_create_chunks_table.sql` declares `vector(1024)` to match `embedder.dimension`. Switching to an embedder with a different dimension means editing the column and the `match_chunks` signature, dropping and recreating the table, and ingesting again.
 - **Relevance thresholds are tuned to one model.** `0.25` and the `0.6 ×` floor were tuned for the current embedder and corpus. A different embedding model gives a different score distribution.
 - **Citation gate depends on output format.** `route_confidence` relies on the LLM following the `Sources: [...]` format. If a model ignores it, grounded answers are refused. The citation text is not checked against the retrieved chunks.
 - **Keyword-based intent routing.** Escalation is detected with a regex, not a classifier. Paraphrases outside the pattern go to retrieval.
 - **The client owns the transcript.** The checkpointer stores state per `session_id`, but each turn starts from the `transcript` the client sends. Server-side history is not used to build prompts, and the LLM sees only the current query.
 - **No streaming.** Responses are sent as one complete JSON message per turn, over both WebSocket and HTTP.
-- **Rate limiting covers HTTP only.** `slowapi` limits `POST /chat`; the WebSocket route has no limit. `/health` opens a new psycopg connection on every call.
+- **Rate limiting covers HTTP only.** `slowapi` limits `POST /chat`; the WebSocket route has no limit.
 - **Ingestion is slow and not idempotent.** `ingest.py` sleeps 30 s between files, and running it again inserts duplicate rows. Nothing upserts by `doc_id`.
-- **The upload route trusts the user's path segment.** `POST /admin/upload` builds `data/corpus/<corpus_id>` from the query parameter without checking it against `corpus.ids`, and the uploaded file is written to the container's ephemeral filesystem.
-- **Unused code and config.** `cost_tracker.track_cost`, `EmailChannelAdapter`, `vector_store.top_k`, `rate_limit.requests_per_minute`, `corpus.paths` and `escalation.demo_workspace_join_url` exist but are not read on the request path. `ragas` and `datasets` are dependencies, but `scripts/eval.py` does its own scoring without them.
+- **Uploads are not persistent.** `POST /admin/upload` writes the file to the container's ephemeral filesystem.
+- **Unused code and config.** `cost_tracker.track_cost`, `EmailChannelAdapter`, `corpus.paths` and `escalation.demo_workspace_join_url` exist but are not read on the request path. `ragas` and `datasets` are dependencies, but `scripts/eval.py` does its own scoring without them.
 
 ### Extension points
 
@@ -380,4 +379,4 @@ The five required variables are checked by `load_config()`, which raises an erro
 | **New document formats** | `src/ingestion/parsers/` (`DocumentParser` protocol) | Add a parser that returns `ParsedDocument`, and select it by file extension in `ingest.py` and `/admin/upload`. |
 | **Chunking strategy** | `src/ingestion/chunker.py` | Change the splitter or its size and overlap, then ingest again. |
 | **New channels** | `src/channels/` (`ChannelAdapter` protocol) | Turn the raw input into `AgentInput` and mount a route in `app.py`. `EmailChannelAdapter` is the template. |
-| **New corpus** | `data/corpus/<id>/`, `config.yaml`, `generate.py`, `ingest.py` | Add the documents with `corpus: <id>` in their frontmatter, add a prompt template, add `<id>` to the `--corpus-id` choices in `ingest.py`, and add a button in `static/index.html`. |
+| **New corpus** | `data/corpus/<id>/`, `config.yaml`, `generate.py`, `ingest.py` | Add the documents with `corpus: <id>` in their frontmatter, add `<id>` to `corpus.ids` in `config.yaml` (`/admin/upload` rejects any other id), add a prompt template, add `<id>` to the `--corpus-id` choices in `ingest.py`, and add a button in `static/index.html`. |
