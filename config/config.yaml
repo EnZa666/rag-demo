@@ -67,3 +67,7 @@ admin:
   max_upload_bytes: 10485760   # 10 MB
   allowed_extensions:
     - ".md"
+
+auth:
+  session_token_ttl_seconds: 1800   # lifetime of widget session tokens (30 min)
+  token_requests_per_minute: 10     # per-IP limit on POST /auth/session

@@ -1,7 +1,8 @@
 """Evaluation script.
 
 Usage:
-  python scripts/eval.py
+  python scripts/eval.py                      # key from env CHAT_API_KEY
+  python scripts/eval.py --api-key <key>
   python scripts/eval.py --base-url http://localhost:8000
   python scripts/eval.py --trace
   python scripts/eval.py --output eval_results.json
@@ -41,6 +42,10 @@ def load_dataset() -> list[dict]:
         raw = json.load(f)
     # Dataset may be a plain list or wrapped in {"items": [...]}
     return raw["items"] if isinstance(raw, dict) else raw
+
+
+def auth_headers(api_key: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {api_key}"}
 
 
 def send_question(client: httpx.Client, base_url: str, record: dict) -> dict:
@@ -133,7 +138,20 @@ def main() -> None:
     parser.add_argument("--base-url", default="http://localhost:8000")
     parser.add_argument("--trace", action="store_true", help="Enable LangSmith tracing.")
     parser.add_argument("--output", default=None, help="Save results to JSON file.")
+    parser.add_argument(
+        "--api-key",
+        default=os.getenv("CHAT_API_KEY", ""),
+        help="API key for POST /chat (default: env CHAT_API_KEY).",
+    )
     args = parser.parse_args()
+
+    if not args.api_key:
+        print(
+            "No API key. Pass --api-key <key> or set CHAT_API_KEY; "
+            "POST /chat returns 401 without it.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
     if args.trace:
         os.environ["LANGSMITH_TRACING"] = "true"
@@ -143,7 +161,7 @@ def main() -> None:
     print(f"Sending to {args.base_url}/chat …\n")
 
     results: list[dict[str, Any]] = []
-    with httpx.Client() as client:
+    with httpx.Client(headers=auth_headers(args.api_key)) as client:
         for i, record in enumerate(dataset, 1):
             print(f"  [{i:2d}/{len(dataset)}] {record['id']}: {record['query'][:55]}…")
             try:

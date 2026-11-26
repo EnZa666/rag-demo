@@ -4,7 +4,11 @@ from unittest.mock import MagicMock, AsyncMock
 from src.config import (
     AppConfig, LLMConfig, EmbedderConfig, VectorStoreConfig,
     EscalationConfig, RetrievalConfig, RateLimitConfig, CorpusConfig, AdminConfig,
+    AuthConfig,
 )
+
+CHAT_API_KEY = "test-chat-api-key-0123456789abcdef"
+SESSION_TOKEN_SECRET = "test-session-token-secret-0123456789abcdef"
 
 
 @pytest.fixture
@@ -23,12 +27,15 @@ def app_config() -> AppConfig:
             paths={},
         ),
         admin=AdminConfig(max_upload_bytes=10485760, allowed_extensions=[".md"]),
+        auth=AuthConfig(session_token_ttl_seconds=1800, token_requests_per_minute=10),
         google_api_key="test-google-key",
         supabase_url="https://test.supabase.co",
         supabase_anon_key="test-anon-key",
         supabase_db_url="postgresql://test:test@localhost:5432/test",
         supabase_service_role_key="test-service-role-key",
         admin_api_key="test-admin-key",
+        chat_api_key=CHAT_API_KEY,
+        session_token_secret=SESSION_TOKEN_SECRET,
     )
 
 

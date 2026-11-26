@@ -3,7 +3,8 @@
 Routes:
   GET  /             → static/index.html
   GET  /static/{*}   → static files
-  POST /chat         → sync HTTP chat (used by eval.py)
+  POST /chat         → sync HTTP chat (used by eval.py); requires
+                       Authorization: Bearer <CHAT_API_KEY>
   WS   /ws/{session_id} → WebSocket chat
   GET  /health       → SELECT 1 via the shared pool (keeps Supabase warm)
   POST /admin/upload → corpus ingestion (admin key required)
@@ -17,7 +18,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -30,6 +31,7 @@ from psycopg_pool import AsyncConnectionPool
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from src.agent.graph import ainvoke_graph, build_graph, invoke_graph
+from src.api.auth import require_chat_credential, secrets_match
 from src.channels.base import AgentInput
 from src.channels.web import WebChannelAdapter
 from src.config import load_config
@@ -148,7 +150,12 @@ async def health(request: Request):
         return JSONResponse({"status": "ok", "db": "error", "detail": str(exc)}, status_code=200)
 
 
-@app.post("/chat", response_model=ChatResponse)
+@app.post(
+    "/chat",
+    response_model=ChatResponse,
+    # Auth is a dependency so it runs before the slowapi wrapper counts the request.
+    dependencies=[Depends(require_chat_credential)],
+)
 @limiter.limit(_chat_rate_limit)
 async def chat(request: Request, body: ChatRequest):
     config = _app_state["config"]
@@ -210,7 +217,7 @@ async def admin_upload(
     x_admin_key: str = Header(alias="X-Admin-Key"),
 ):
     config = _app_state["config"]
-    if x_admin_key != config.admin_api_key:
+    if not secrets_match(x_admin_key, config.admin_api_key):
         raise HTTPException(status_code=403, detail="Invalid admin key.")
 
     # Allow-list check before any path is built or the upload is read, so a

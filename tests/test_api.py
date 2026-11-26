@@ -1,6 +1,9 @@
-"""API hardening: /admin/upload corpus_id allow-list, /health pool reuse, /chat rate limit."""
+"""API hardening: /admin/upload corpus_id allow-list, /health pool reuse, /chat rate limit
+and /chat API-key auth."""
 from __future__ import annotations
 
+import hmac
+import logging
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -11,6 +14,11 @@ from fastapi.testclient import TestClient
 from src.api import app as app_module
 
 ADMIN_KEY = "test-admin-key"
+GRAPH_STATE = {"answer": "a", "citations": [], "request_id": "r"}
+
+
+def bearer(key: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {key}"}
 
 
 @pytest.fixture
@@ -135,7 +143,107 @@ def test_chat_rate_limit_enforced_from_config(client, app_config):
     app_module._app_state["config"] = replace(
         app_config, rate_limit=replace(app_config.rate_limit, requests_per_minute=2)
     )
-    state = {"answer": "a", "citations": [], "request_id": "r"}
-    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=state)):
-        codes = [client.post("/chat", json={"query": "hi"}).status_code for _ in range(3)]
+    headers = bearer(app_config.chat_api_key)
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)):
+        codes = [
+            client.post("/chat", json={"query": "hi"}, headers=headers).status_code
+            for _ in range(3)
+        ]
     assert codes == [200, 200, 429]
+
+
+# ── /chat API-key auth (PER-8) ────────────────────────────────────────────────
+
+@pytest.mark.parametrize("scheme", ["Bearer", "bearer"])
+def test_chat_with_api_key_returns_answer(client, app_config, scheme):
+    """AC-6."""
+    headers = {"Authorization": f"{scheme} {app_config.chat_api_key}"}
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph:
+        resp = client.post("/chat", json={"query": "hi"}, headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["answer"] == "a"
+    graph.assert_awaited_once()
+
+
+def _bad_auth_headers(key: str) -> dict[str, dict[str, str]]:
+    return {
+        "no header": {},
+        "wrong key": bearer("wrong-key"),
+        "empty bearer": {"Authorization": "Bearer "},
+        "key prefix": bearer(key[:-1]),
+        "key with suffix": bearer(key + "x"),
+        "basic scheme": {"Authorization": f"Basic {key}"},
+        "raw key, no scheme": {"Authorization": key},
+        "admin key": bearer(ADMIN_KEY),
+    }
+
+
+@pytest.mark.parametrize("case", list(_bad_auth_headers("k")))
+def test_chat_rejects_missing_or_wrong_key(client, app_config, case):
+    """AC-8 (key cases): 401 + WWW-Authenticate: Bearer, graph never called."""
+    headers = _bad_auth_headers(app_config.chat_api_key)[case]
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph:
+        resp = client.post("/chat", json={"query": "hi"}, headers=headers)
+    assert resp.status_code == 401
+    assert resp.json() == {"detail": "Not authenticated"}
+    assert resp.headers["WWW-Authenticate"] == "Bearer"
+    graph.assert_not_called()
+
+
+def test_chat_auth_runs_before_rate_limit(client, app_config):
+    """Unauthenticated requests do not use up the caller's rate limit."""
+    app_module._app_state["config"] = replace(
+        app_config, rate_limit=replace(app_config.rate_limit, requests_per_minute=2)
+    )
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)):
+        rejected = [
+            client.post("/chat", json={"query": "hi"}, headers=bearer("wrong")).status_code
+            for _ in range(5)
+        ]
+        authed = [
+            client.post(
+                "/chat", json={"query": "hi"}, headers=bearer(app_config.chat_api_key)
+            ).status_code
+            for _ in range(3)
+        ]
+    assert rejected == [401] * 5
+    assert authed == [200, 200, 429]
+
+
+def test_chat_key_compared_in_constant_time(client, app_config):
+    with (
+        patch("hmac.compare_digest", wraps=hmac.compare_digest) as compare,
+        patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)),
+    ):
+        resp = client.post("/chat", json={"query": "hi"}, headers=bearer(app_config.chat_api_key))
+    assert resp.status_code == 200
+    compare.assert_called_once_with(
+        app_config.chat_api_key.encode(), app_config.chat_api_key.encode()
+    )
+
+
+def test_upload_admin_key_compared_in_constant_time(client):
+    """AC-13: a wrong X-Admin-Key is still 403, checked with hmac.compare_digest."""
+    with patch("hmac.compare_digest", wraps=hmac.compare_digest) as compare:
+        resp = client.post(
+            "/admin/upload",
+            params={"corpus_id": "hr_portal"},
+            files={"file": ("doc.md", b"x", "text/markdown")},
+            headers={"X-Admin-Key": "wrong"},
+        )
+    assert resp.status_code == 403
+    compare.assert_called_once_with(b"wrong", ADMIN_KEY.encode())
+
+
+def test_chat_key_never_logged(client, app_config, caplog):
+    """AC-14 (key part): neither the real key nor a rejected one reaches the logs."""
+    wrong = "wrong-key-that-must-not-be-logged"
+    caplog.set_level(logging.DEBUG)
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)):
+        ok = client.post("/chat", json={"query": "hi"}, headers=bearer(app_config.chat_api_key))
+        bad = client.post("/chat", json={"query": "hi"}, headers=bearer(wrong))
+        missing = client.post("/chat", json={"query": "hi"})
+    assert (ok.status_code, bad.status_code, missing.status_code) == (200, 401, 401)
+    assert "POST /chat rejected" in caplog.text  # the rejections were logged...
+    assert app_config.chat_api_key not in caplog.text  # ...without any credential
+    assert wrong not in caplog.text
