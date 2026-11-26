@@ -31,6 +31,15 @@ const DEFAULTS = {
   title: 'Support',
   primaryColor: '#1a1a2e',
 };
+const CORPORA = [
+  ['customer_support', 'Customer Support'],
+  ['hr_portal', 'HR Portal'],
+  ['internal_it', 'Internal IT'],
+];
+const STATES = ['closed', 'compact', 'large'];
+const MAX_STORED_MESSAGES = 50;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const DEFAULT_GREETING =
   "Hello! I'm the Meridian Labs support assistant. Ask me anything about our " +
   "products, HR policies, or IT processes — I'll answer from our official documents " +
@@ -62,6 +71,83 @@ function warnExtraTags(tags) {
     `rag-widget: only one widget per page; ignoring ${extras.length} extra ` +
     '<script data-rag-widget> tag(s).',
   );
+}
+
+// ── State in sessionStorage (PER-19) ─────────────────────────────────────────
+// Keys are namespaced `rag_widget.*` on the host page's origin and last for the
+// browser tab. Every value is checked on read; one that is corrupt or not
+// allowed is removed and its default used. Nothing rendered is ever stored:
+// messages are kept as data and rendered (and sanitised) again on restore.
+// If storage is blocked (e.g. sandboxed iframes), state lives in memory only.
+function createStore() {
+  const PREFIX = 'rag_widget.';
+  let storage = null;
+  try {
+    storage = window.sessionStorage;
+    storage.getItem(PREFIX + 'probe');
+  } catch {
+    storage = null;
+  }
+  const memory = new Map();
+
+  const store = {
+    get(key) {
+      try {
+        return storage ? storage.getItem(PREFIX + key) : (memory.get(key) ?? null);
+      } catch {
+        return null;
+      }
+    },
+    set(key, value) {
+      try {
+        if (storage) storage.setItem(PREFIX + key, value);
+        else memory.set(key, value);
+      } catch { /* quota exceeded or blocked: keep going without saving */ }
+    },
+    remove(key) {
+      try {
+        if (storage) storage.removeItem(PREFIX + key);
+        else memory.delete(key);
+      } catch { /* ignore */ }
+    },
+    // `parse` returns the value, or undefined when the stored text is not valid.
+    read(key, parse, fallback) {
+      const raw = store.get(key);
+      if (raw === null) return fallback;
+      let value;
+      try { value = parse(raw); } catch { value = undefined; }
+      if (value === undefined) {
+        store.remove(key);
+        return fallback;
+      }
+      return value;
+    },
+  };
+  return store;
+}
+
+// Function declarations (hoisted): start() runs before this part of the module.
+function parseState(raw) { return STATES.includes(raw) ? raw : undefined; }
+function parseCorpus(raw) { return CORPORA.some(([id]) => id === raw) ? raw : undefined; }
+function parseBool(raw) { return raw === 'true' ? true : raw === 'false' ? false : undefined; }
+function parseSessionId(raw) { return UUID_RE.test(raw) ? raw : undefined; }
+
+// A JSON list of {role, content, citations, refusal, escalated}. Items that do
+// not have that shape are dropped; anything but a list discards the key.
+function parseMessages(raw) {
+  const list = JSON.parse(raw);
+  if (!Array.isArray(list)) return undefined;
+  return list
+    .filter(m => m && (m.role === 'user' || m.role === 'assistant') &&
+                 typeof m.content === 'string')
+    .map(m => ({
+      role: m.role,
+      content: m.content,
+      citations: Array.isArray(m.citations) ? m.citations.filter(c => typeof c === 'string') : [],
+      refusal: m.refusal === true,
+      escalated: m.escalated === true,
+    }))
+    .slice(-MAX_STORED_MESSAGES);
 }
 
 // ── Settings from data-* attributes ──────────────────────────────────────────
@@ -198,17 +284,11 @@ function start(settings) {
   headerTop.append(titleEl, headerActions);
 
   const switcher = el('div', 'corpus-switcher');
-  const CORPORA = [
-    ['customer_support', 'Customer Support'],
-    ['hr_portal', 'HR Portal'],
-    ['internal_it', 'Internal IT'],
-  ];
-  const corpusBtns = CORPORA.map(([id, label], i) => {
+  const corpusBtns = CORPORA.map(([id, label]) => {
     const b = el('button', 'corpus-btn');
     b.type = 'button';
     b.dataset.corpus = id;
     b.textContent = label;
-    if (i === 0) b.classList.add('active');
     switcher.appendChild(b);
     return b;
   });
@@ -266,21 +346,39 @@ function start(settings) {
   launcher.setAttribute('aria-expanded', 'false');
   launcher.setAttribute('aria-controls', panel.id);
   launcher.innerHTML = CHAT_ICON;  // constant SVG markup, never user data
+  const unreadDot = el('span', 'unread-dot');
+  unreadDot.hidden = true;
+  launcher.appendChild(unreadDot);
 
   root.append(panel, launcher);
   document.body.appendChild(host);
 
   // ── Panel state ──────────────────────────────────────────────────────────
   // One of 'closed', 'compact' or 'large'. Every change goes through
-  // setState(), so it can later be saved and restored (PER-19). Sizes live in
-  // the CSS, keyed on data-state; below 640 px an open panel fills the screen.
+  // setState(), which also saves it for the next page in this tab. Sizes live
+  // in the CSS, keyed on data-state; below 640 px an open panel fills the
+  // screen. The widget connects the first time it is open in a page view.
+  const store = createStore();
   let state = 'closed';
   let started = false;
+  let unread = false;
 
-  function setState(next) {
+  // The unread dot: an answer arrived while the panel was closed.
+  function setUnread(value) {
+    unread = value;
+    store.set('unread', String(value));
+    unreadDot.hidden = !value;
+    launcher.setAttribute('aria-label', value ? 'Open chat (new reply)' : 'Open chat');
+  }
+
+  // `restoring` is set only for the state restored on page load: it must not
+  // move focus away from wherever the host page put it.
+  function setState(next, { restoring = false } = {}) {
     const prev = state;
     state = next;
+    store.set('state', next);
     const open = next !== 'closed';
+    if (open && unread) setUnread(false);
     root.dataset.state = next;
     panel.hidden = !open;
     launcher.setAttribute('aria-expanded', String(open));
@@ -293,6 +391,7 @@ function start(settings) {
       started = true;
       chat.connect();
     }
+    if (restoring) return;
     if (open && prev === 'closed') input.focus();
     if (!open && prev !== 'closed') launcher.focus();
   }
@@ -311,9 +410,13 @@ function start(settings) {
 
   const chat = createChat({
     apiUrl, messages, form, input, sendBtn, statusEl, corpusBtns, starterSection, starterChips,
+    store,
+    onAnswer: () => { if (state === 'closed') setUnread(true); },
   });
 
-  setState('closed');
+  // Restore this tab's panel state; an open panel connects right away.
+  setUnread(store.read('unread', parseBool, false));
+  setState(store.read('state', parseState, 'closed'), { restoring: true });
 }
 
 // ── Chat: token, WebSocket and messages ──────────────────────────────────────
@@ -321,14 +424,40 @@ function start(settings) {
 // 4401, backoff) are covered by tests/widget_browser/test_widget_reconnect.py.
 function createChat({
   apiUrl, messages, form, input, sendBtn, statusEl, corpusBtns, starterSection, starterChips,
+  store, onAnswer,
 }) {
-  // ── State ────────────────────────────────────────────────────────────────
-  const sessionId = crypto.randomUUID();
+  // ── State (restored from this tab's sessionStorage) ──────────────────────
+  let sessionId = store.read('session_id', parseSessionId, null);
+  if (!sessionId) {
+    sessionId = crypto.randomUUID();
+    store.set('session_id', sessionId);
+  }
 
-  let activeCorpus = 'customer_support';
+  let activeCorpus = store.read('corpus', parseCorpus, 'customer_support');
   let ws = null;
-  let transcript = '';
+  let transcript = store.read('transcript', raw => raw, '');
+  let history = store.read('messages', parseMessages, []);
   let thinking = null;
+
+  function saveTranscript() {
+    store.set('transcript', transcript);
+  }
+
+  function saveHistory() {
+    history = history.slice(-MAX_STORED_MESSAGES);
+    store.set('messages', JSON.stringify(history));
+  }
+
+  function recordMessage(role, content, opts = {}) {
+    history.push({
+      role,
+      content,
+      citations: Array.isArray(opts.citations) ? opts.citations.map(String) : [],
+      refusal: opts.refusal === true,
+      escalated: opts.escalated === true,
+    });
+    saveHistory();
+  }
 
   // ── Connection state ─────────────────────────────────────────────────────
   // Every connect() first asks POST /auth/session for a token (10 per minute
@@ -368,6 +497,9 @@ function createChat({
     input.readOnly = !connected;
     input.setAttribute('aria-disabled', String(!connected || !inputEnabled));
     sendBtn.disabled = !connected || !inputEnabled;
+    // No corpus switch while an answer is on its way: it belongs to the
+    // current conversation, which a switch would clear.
+    corpusBtns.forEach(b => { b.disabled = !inputEnabled; });
   }
 
   function setConnected(value) {
@@ -413,6 +545,7 @@ function createChat({
   }
 
   renderStarters(activeCorpus);
+  corpusBtns.forEach(b => b.classList.toggle('active', b.dataset.corpus === activeCorpus));
 
   // ── Helpers ───────────────────────────────────────────────────────────────
   function setStatus(text, ok = true) {
@@ -474,13 +607,40 @@ function createChat({
 
   syncInput();
 
+  // ── Restore the conversation ─────────────────────────────────────────────
+  // A question still unanswered when the last page unloaded never got its
+  // answer here, so (as after a dropped socket) it goes back into the input
+  // instead of being shown as sent.
+  const last = history[history.length - 1];
+  if (last && last.role === 'user') {
+    history.pop();
+    saveHistory();
+    const userLine = `User: ${last.content}\n`;
+    if (transcript.endsWith(userLine)) {
+      transcript = transcript.slice(0, -userLine.length);
+      saveTranscript();
+    }
+    input.value = last.content;
+  }
+  // Rendered again from data: answers go through DOMPurify like new ones.
+  history.forEach(m => appendMessage(m.role, m.content, m));
+  if (history.length > 0) hideStarters();
+
   // ── Corpus switcher ───────────────────────────────────────────────────────
+  // Switching corpus starts a new conversation: messages and transcript go.
   corpusBtns.forEach(btn => {
     btn.addEventListener('click', () => {
+      if (btn.dataset.corpus === activeCorpus || pending) return;
       corpusBtns.forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
       activeCorpus = btn.dataset.corpus;
-      transcript = '';  // reset transcript on corpus switch
+      store.set('corpus', activeCorpus);
+      transcript = '';
+      saveTranscript();
+      history = [];
+      saveHistory();
+      hideThinking();
+      [...messages.querySelectorAll('.message')].slice(1).forEach(m => m.remove());  // keep greeting
       renderStarters(activeCorpus);
       starterSection.hidden = false;
     });
@@ -519,6 +679,7 @@ function createChat({
     const userLine = `User: ${pending.query}\n`;
     if (transcript.endsWith(userLine)) {
       transcript = transcript.slice(0, -userLine.length);
+      saveTranscript();
     }
     if (!input.value) input.value = pending.query;
     pending = null;
@@ -600,14 +761,18 @@ function createChat({
       } catch {
         return;
       }
-      appendMessage('assistant', data.answer || '', {
-        citations: data.citations || [],
+      const opts = {
+        citations: Array.isArray(data.citations) ? data.citations : [],
         refusal: data.refusal,
         escalated: data.escalated,
-      });
+      };
+      appendMessage('assistant', data.answer || '', opts);
+      recordMessage('assistant', String(data.answer || ''), opts);
       if (data.answer) {
         transcript += `Assistant: ${data.answer}\n`;
+        saveTranscript();
       }
+      onAnswer();
       pending = null;
       failures = 0;
       expiredResends = 0;
@@ -623,10 +788,12 @@ function createChat({
 
     hideStarters();
     appendMessage('user', query);
+    recordMessage('user', query);
     showThinking();
     setInputEnabled(false);
 
     transcript += `User: ${query}\n`;
+    saveTranscript();
     pending = { query, corpus_id: activeCorpus, transcript };
     ws.send(JSON.stringify(pending));
     input.value = '';

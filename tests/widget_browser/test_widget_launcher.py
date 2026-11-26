@@ -76,8 +76,10 @@ WIDGET_STYLE_PROBE = """
 def widget_styles(page: Any, url: str) -> list[Any]:
     page.goto(url)
     wait_for_widget(page)
-    # Open the panel so its elements have layout, then measure.
-    page.locator("#rag-widget-root .launcher").click()
+    # Open the panel so its elements have layout, then measure. The second
+    # page in the same tab restores the open panel by itself (PER-19).
+    if shadow_eval(page, "s.querySelector('[role=dialog]').hidden"):
+        page.locator("#rag-widget-root .launcher").click()
     return shadow_eval(page, WIDGET_STYLE_PROBE)
 
 
