@@ -216,13 +216,15 @@ The chat is a floating widget that a site owner adds to any page with one script
 | `data-greeting` | No | Built-in greeting | Plain text, never HTML. |
 | `data-slack-join-url` | No | None (link hidden) | `https` URL for the "Join demo Slack workspace" footer link. |
 
-An invalid value falls back to its default and logs one console warning. The widget makes no network calls until a visitor opens it. The open state, chosen corpus and the last 50 messages are kept for the browser tab (`sessionStorage`), so they survive moving between pages of the site.
+An invalid value falls back to its default and logs one console warning. Until the panel has been opened in a browser tab, the widget makes no network calls; a tab where it was left open reconnects when the next page loads. The open state, chosen corpus and the last 50 messages are kept for the browser tab (`sessionStorage`), so they survive moving between pages of the site.
 
 The backend serves the widget at `/widget/` (the files in `static/widget/`), and you can also copy that folder to any static host or CDN.
 
 ### Hosting setups
 
 **Reverse proxy (recommended).** Route a path on your site, such as `https://www.client.com/api/*`, to the backend and set `data-api-url="https://www.client.com/api"`. The widget and the API are then on the same origin, so no CORS setting is needed and the backend can stay on a private network behind the proxy. Leave `CORS_ALLOWED_ORIGINS` empty.
+
+The proxy must pass the `Host` header through unchanged and set `X-Forwarded-Proto` (`https` for an https site). The backend checks a chat socket's `Origin` against its own origin, which it builds from those two headers; if the proxy rewrites `Host` or drops `X-Forwarded-Proto`, the check fails and the socket is refused with `403`. If your proxy cannot keep `Host`, list the site's own origin in `CORS_ALLOWED_ORIGINS` instead (for example `https://www.client.com`).
 
 **API on a subdomain.** Set `data-api-url="https://api.client.com"` and list every site that embeds the widget in the backend's environment:
 
@@ -242,7 +244,7 @@ If your pages send a `Content-Security-Policy` header, allow the widget's origin
 Content-Security-Policy: script-src 'self' https://api.client.com; style-src 'self' https://api.client.com; connect-src 'self' https://api.client.com wss://api.client.com
 ```
 
-With the reverse-proxy setup, `'self'` already covers the widget and the API; add `wss://www.client.com` to `connect-src` as well, since older browsers do not treat `wss:` as `'self'`. The widget needs no `'unsafe-inline'`: it sets its positioning through the CSSOM, which CSP does not block.
+With the reverse-proxy setup, `'self'` already covers the widget, its stylesheet and the API, including the `wss:` chat socket: CSP Level 3 defines `'self'` to match `ws:`/`wss:` URLs on the page's own host. Both the example policy above and `'self'` alone were checked in Chromium with a real socket. The widget needs no `'unsafe-inline'`: it sets its positioning through the CSSOM, which CSP does not block.
 
 ---
 
