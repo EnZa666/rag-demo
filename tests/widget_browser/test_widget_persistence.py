@@ -385,3 +385,40 @@ def test_persistence_restored_answers_are_sanitised_again(page, server_url):
     assert shadow_eval(page, "s.querySelector('.citation-chip img')") is None
     # Only data is stored, never rendered HTML.
     assert "<p>" not in stored(page)["messages"]
+
+
+def test_persistence_corpus_switch_waits_for_a_pending_answer(page, server_url):
+    """A switch would clear the conversation the pending answer belongs to, so
+    it is refused until the answer has arrived (review finding on PR #19)."""
+    api = Api(page, auto=False)
+    page.goto(server_url + "/")
+    wait_for_widget(page)
+    page.locator("#rag-widget-root .launcher").click()
+    wait_connected(page)
+    page.locator("#rag-widget-root .text-input").fill("q1")
+    page.locator("#rag-widget-root .text-input").press("Enter")
+    page.wait_for_function("() => sessionStorage.getItem('rag_widget.transcript') !== ''")
+
+    hr = "#rag-widget-root .corpus-btn[data-corpus=hr_portal]"
+    assert page.locator(hr).is_disabled()
+    # Even a click that gets past the disabled button changes nothing.
+    shadow_eval(page, "(() => { const b = s.querySelector('[data-corpus=hr_portal]');"
+                      " b.disabled = false; b.click(); return true; })()")
+    assert shadow_eval(page, "s.querySelector('.corpus-btn.active').dataset.corpus") == (
+        "customer_support"
+    )
+
+    api.reply("a1")
+    page.wait_for_function(
+        "() => !document.getElementById('rag-widget-root').shadowRoot"
+        ".querySelector('[data-corpus=hr_portal]').disabled"
+    )
+    assert [m[:2] for m in conversation(page)] == [["user", "q1"], ["assistant", "a1"]]
+    assert stored(page)["corpus"] in (None, "customer_support")
+
+    # Once answered, the switch works and the new conversation starts clean.
+    page.locator(hr).click()
+    assert conversation(page) == []
+    api.auto = True
+    ask(page, "q2")
+    assert api.sent[-1] == {"query": "q2", "corpus_id": "hr_portal", "transcript": "User: q2\n"}

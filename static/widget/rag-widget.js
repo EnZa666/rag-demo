@@ -497,6 +497,9 @@ function createChat({
     input.readOnly = !connected;
     input.setAttribute('aria-disabled', String(!connected || !inputEnabled));
     sendBtn.disabled = !connected || !inputEnabled;
+    // No corpus switch while an answer is on its way: it belongs to the
+    // current conversation, which a switch would clear.
+    corpusBtns.forEach(b => { b.disabled = !inputEnabled; });
   }
 
   function setConnected(value) {
@@ -627,7 +630,7 @@ function createChat({
   // Switching corpus starts a new conversation: messages and transcript go.
   corpusBtns.forEach(btn => {
     btn.addEventListener('click', () => {
-      if (btn.dataset.corpus === activeCorpus) return;
+      if (btn.dataset.corpus === activeCorpus || pending) return;
       corpusBtns.forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
       activeCorpus = btn.dataset.corpus;
