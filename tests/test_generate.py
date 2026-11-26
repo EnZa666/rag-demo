@@ -13,10 +13,13 @@ def _state_with_chunks() -> AgentState:
         "session_id": "sess",
         "request_id": "req",
         "retrieved_chunks": [
+            # AgentState.retrieved_chunks schema, as produced by the retrieve node.
             {
-                "content": "Returns are accepted within 30 days.",
+                "text": "Returns are accepted within 30 days.",
+                "doc_id": "policy",
+                "source_filename": "policy.md",
+                "section_title": "Returns",
                 "similarity_score": 0.92,
-                "metadata": {"section_title": "Returns", "source_filename": "policy.md"},
             }
         ],
         "answer": None,
@@ -57,3 +60,9 @@ def test_generate_node_llm_invoked(app_config, mock_llm):
     state = _state_with_chunks()
     node(state)
     mock_llm.invoke.assert_called_once()
+    # The retrieved chunk must reach the LLM as context.
+    messages = mock_llm.invoke.call_args.args[0]
+    system_prompt = messages[0].content
+    assert "Returns are accepted within 30 days." in system_prompt
+    assert "[policy — Returns]" in system_prompt
+    assert messages[1].content == "What is the return policy?"

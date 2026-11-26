@@ -2,8 +2,8 @@
 
 Returns a LangChain VectorStore backed by Supabase pgvector.
 
-IMPORTANT: similarity_search_with_score(query: str, k: int, filter=...)
-takes a raw query string — LangChain embeds it internally.
+IMPORTANT: similarity_search_with_relevance_scores(query: str, k: int, filter=...)
+(used by the retrieve node) takes a raw query string — LangChain embeds it internally.
 Do NOT pre-compute the embedding before calling it.
 
 IMPORTANT: use add_documents() to insert chunks — not .upsert() which

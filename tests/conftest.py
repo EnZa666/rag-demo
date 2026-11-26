@@ -42,7 +42,8 @@ def app_config() -> AppConfig:
 @pytest.fixture
 def mock_vector_store():
     store = MagicMock()
-    store.similarity_search_with_score = MagicMock(return_value=[
+    # The retrieve node uses similarity_search_with_relevance_scores (cosine similarity in [0, 1]).
+    store.similarity_search_with_relevance_scores = MagicMock(return_value=[
         (
             MagicMock(
                 page_content="Our return policy allows returns within 30 days of purchase.",
