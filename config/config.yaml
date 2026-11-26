@@ -41,7 +41,6 @@ embedder:
 vector_store:
   provider: "supabase"
   table_name: "chunks"
-  top_k: 5
 
 escalation:
   backend: "slack"

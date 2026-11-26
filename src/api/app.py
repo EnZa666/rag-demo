@@ -5,7 +5,7 @@ Routes:
   GET  /static/{*}   → static files
   POST /chat         → sync HTTP chat (used by eval.py)
   WS   /ws/{session_id} → WebSocket chat
-  GET  /health       → SELECT 1 (keeps Supabase warm)
+  GET  /health       → SELECT 1 via the shared pool (keeps Supabase warm)
   POST /admin/upload → corpus ingestion (admin key required)
 """
 from __future__ import annotations
@@ -17,7 +17,6 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-import psycopg
 from fastapi import FastAPI, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -75,6 +74,7 @@ async def lifespan(app: FastAPI):
 
     graph = build_graph(config, llm, vector_store, escalation_handler, checkpointer=checkpointer)
 
+    app.state.pool = pool
     _app_state.update(
         config=config,
         graph=graph,
@@ -116,6 +116,15 @@ class ChatResponse(BaseModel):
     request_id: str
 
 
+def _chat_rate_limit() -> str:
+    """Rate limit for POST /chat, read from config.rate_limit at request time.
+
+    The decorator runs at import time, before lifespan loads config, so slowapi
+    is given a callable that it evaluates on each request.
+    """
+    return f"{_app_state['config'].rate_limit.requests_per_minute}/minute"
+
+
 # ── Routes ────────────────────────────────────────────────────────────────────
 
 @app.get("/")
@@ -128,12 +137,11 @@ async def root():
 
 
 @app.get("/health")
-async def health():
-    """Health check — executes SELECT 1 to keep Supabase warm."""
-    config = _app_state["config"]
+async def health(request: Request):
+    """Health check — executes SELECT 1 on the shared pool to keep Supabase warm."""
     try:
-        with psycopg.connect(config.supabase_db_url) as conn:
-            conn.execute("SELECT 1")
+        async with request.app.state.pool.connection() as conn:
+            await conn.execute("SELECT 1")
         return {"status": "ok", "db": "ok"}
     except Exception as exc:
         logger.error("Health check DB error: %s", exc)
@@ -141,7 +149,7 @@ async def health():
 
 
 @app.post("/chat", response_model=ChatResponse)
-@limiter.limit("{rpm}/minute".format(rpm=20))
+@limiter.limit(_chat_rate_limit)
 async def chat(request: Request, body: ChatRequest):
     config = _app_state["config"]
     graph = _app_state["graph"]
@@ -204,6 +212,11 @@ async def admin_upload(
     config = _app_state["config"]
     if x_admin_key != config.admin_api_key:
         raise HTTPException(status_code=403, detail="Invalid admin key.")
+
+    # Allow-list check before any path is built or the upload is read, so a
+    # value such as "../../etc" can never reach the filesystem.
+    if corpus_id not in config.corpus.ids:
+        raise HTTPException(status_code=400, detail="Invalid corpus_id")
 
     allowed = config.admin.allowed_extensions
     suffix = Path(file.filename or "").suffix.lower()
