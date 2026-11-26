@@ -16,6 +16,10 @@ const CHAT_ICON =
   '<svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true" focusable="false">' +
   '<path fill="currentColor" d="M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H8l-4 4V6a2 2 0 0 1 2-2z"/>' +
   '</svg>';
+// Header icons (constant markup): enlarge, shrink and minimise.
+const ENLARGE_ICON = svgIcon('M4 10V4h6M20 14v6h-6M4 4l6 6M20 20l-6-6');
+const SHRINK_ICON = svgIcon('M10 4v6H4M14 20v-6h6M4 4l6 6M20 20l-6-6');
+const MINIMISE_ICON = svgIcon('M5 12h14');
 const TITLE = 'Support';
 const GREETING =
   "Hello! I'm the Meridian Labs support assistant. Ask me anything about our " +
@@ -78,7 +82,17 @@ function start() {
   const statusEl = el('span', 'status');
   statusEl.setAttribute('role', 'status');
   statusEl.textContent = 'Connecting…';
-  headerTop.append(titleEl, statusEl);
+  // Enlarge/shrink is one button whose label and icon follow the state.
+  const sizeBtn = el('button', 'icon-btn size-btn');
+  sizeBtn.type = 'button';
+  const minimiseBtn = el('button', 'icon-btn minimise-btn');
+  minimiseBtn.type = 'button';
+  minimiseBtn.setAttribute('aria-label', 'Minimise chat');
+  minimiseBtn.title = 'Minimise';
+  minimiseBtn.innerHTML = MINIMISE_ICON;
+  const headerActions = el('div', 'header-actions');
+  headerActions.append(statusEl, sizeBtn, minimiseBtn);
+  headerTop.append(titleEl, headerActions);
 
   const switcher = el('div', 'corpus-switcher');
   const CORPORA = [
@@ -154,28 +168,50 @@ function start() {
   root.append(panel, launcher);
   document.body.appendChild(host);
 
+  // ── Panel state ──────────────────────────────────────────────────────────
+  // One of 'closed', 'compact' or 'large'. Every change goes through
+  // setState(), so it can later be saved and restored (PER-19). Sizes live in
+  // the CSS, keyed on data-state; below 640 px an open panel fills the screen.
+  let state = 'closed';
   let started = false;
 
-  function setOpen(open) {
+  function setState(next) {
+    const prev = state;
+    state = next;
+    const open = next !== 'closed';
+    root.dataset.state = next;
     panel.hidden = !open;
     launcher.setAttribute('aria-expanded', String(open));
-    launcher.setAttribute('aria-label', open ? 'Close chat' : 'Open chat');
-    if (open) {
-      if (!started) {
-        started = true;
-        chat.connect();
-      }
-      input.focus();
-    } else {
-      launcher.focus();
+    const large = next === 'large';
+    sizeBtn.setAttribute('aria-label', large ? 'Shrink chat' : 'Enlarge chat');
+    sizeBtn.title = large ? 'Shrink' : 'Enlarge';
+    sizeBtn.innerHTML = large ? SHRINK_ICON : ENLARGE_ICON;
+
+    if (open && !started) {
+      started = true;
+      chat.connect();
     }
+    if (open && prev === 'closed') input.focus();
+    if (!open && prev !== 'closed') launcher.focus();
   }
 
-  launcher.addEventListener('click', () => setOpen(panel.hidden));
+  launcher.addEventListener('click', () => setState(state === 'closed' ? 'compact' : 'closed'));
+  sizeBtn.addEventListener('click', () => setState(state === 'large' ? 'compact' : 'large'));
+  minimiseBtn.addEventListener('click', () => setState('closed'));
+
+  // Esc steps down one level: large → compact → closed. Only keys pressed
+  // inside the widget count; the host page keeps its own Esc.
+  root.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || state === 'closed') return;
+    e.preventDefault();
+    setState(state === 'large' ? 'compact' : 'closed');
+  });
 
   const chat = createChat({
     apiUrl, messages, form, input, sendBtn, statusEl, corpusBtns, starterSection, starterChips,
   });
+
+  setState('closed');
 }
 
 // ── Chat: token, WebSocket and messages ──────────────────────────────────────
@@ -450,6 +486,12 @@ function createChat({
   });
 
   return { connect };
+}
+
+function svgIcon(path) {
+  return '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false">' +
+    `<path d="${path}" fill="none" stroke="currentColor" stroke-width="2" ` +
+    'stroke-linecap="round" stroke-linejoin="round"/></svg>';
 }
 
 function el(tag, className) {

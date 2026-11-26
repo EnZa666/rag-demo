@@ -25,6 +25,7 @@
   text-transform: none;
   color: #1a1a2e;
   --primary: #1a1a2e;
+  --offset: 20px;  /* gap to the viewport edges; matches :host right/bottom */
   --primary-text: #ffffff;
   --assistant-bubble: #f0f0f0;
   --refusal-bg: #fff3cd;
@@ -50,14 +51,33 @@ button, input { font: inherit; color: inherit; }
 }
 .launcher:focus-visible { outline: 3px solid var(--corpus-active); outline-offset: 2px; }
 
-/* Panel: docked above the launcher, in the same corner. */
+/* Panel: docked above the launcher (56 px + 16 px gap = 72 px), in the same
+   corner. Sizes follow the spec's "Panel states" table. */
 .panel {
   position: absolute; right: 0; bottom: 72px;
-  width: 380px; height: min(600px, calc(100vh - 40px - 72px));
-  max-width: calc(100vw - 40px);
   background: #ffffff; border-radius: 12px; overflow: hidden;
   box-shadow: 0 8px 32px rgba(0, 0, 0, .2);
   display: flex; flex-direction: column;
+}
+.rw[data-state="compact"] .panel {
+  width: 380px; max-width: calc(100vw - 2 * var(--offset));
+  height: min(600px, calc(100vh - 2 * var(--offset) - 72px));
+}
+/* min(85vh, 900px) per the spec, also capped so a short window never pushes
+   the panel's top off screen. */
+.rw[data-state="large"] .panel {
+  width: min(720px, calc(100vw - 2 * var(--offset)));
+  height: min(85vh, 900px, calc(100vh - 2 * var(--offset) - 72px));
+}
+
+/* Phones: an open panel fills the viewport; no enlarge, no launcher. */
+@media (max-width: 639.98px) {
+  .rw[data-state] .panel {
+    position: fixed; inset: 0; width: auto; height: auto; max-width: none;
+    border-radius: 0; box-shadow: none;
+  }
+  .rw .size-btn { display: none; }
+  .rw:not([data-state="closed"]) .launcher { display: none; }
 }
 
 /* Header */
@@ -66,6 +86,15 @@ button, input { font: inherit; color: inherit; }
               margin-bottom: 10px; gap: 8px; }
 .title { font-weight: 700; font-size: 15px; }
 .status { font-size: 12px; color: #8bc34a; }
+.header-actions { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.header-actions .status { margin-right: 6px; white-space: nowrap; overflow: hidden;
+                          text-overflow: ellipsis; }
+.icon-btn { width: 28px; height: 28px; flex: none; border: none; border-radius: 6px;
+            background: transparent; color: var(--primary-text); cursor: pointer;
+            display: flex; align-items: center; justify-content: center; }
+.icon-btn:hover { background: rgba(255, 255, 255, .15); }
+.icon-btn:focus-visible, .corpus-btn:focus-visible, .send-btn:focus-visible,
+.starter-chip:focus-visible { outline: 2px solid #8ab4f8; outline-offset: 2px; }
 .status.error { color: #ff5252; }
 
 .corpus-switcher { display: flex; gap: 6px; flex-wrap: wrap; }
