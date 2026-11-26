@@ -71,6 +71,16 @@ class AdminConfig:
 
 
 @dataclass
+class AuthConfig:
+    session_token_ttl_seconds: int
+    token_requests_per_minute: int
+
+
+# Minimum length of SESSION_TOKEN_SECRET, in bytes (HMAC-SHA256 key).
+MIN_SESSION_TOKEN_SECRET_BYTES = 32
+
+
+@dataclass
 class AppConfig:
     llm: LLMConfig
     embedder: EmbedderConfig
@@ -80,6 +90,7 @@ class AppConfig:
     rate_limit: RateLimitConfig
     corpus: CorpusConfig
     admin: AdminConfig
+    auth: AuthConfig
 
     # Secrets — read from environment, never from config.yaml
     supabase_url: str = field(repr=False)
@@ -87,6 +98,8 @@ class AppConfig:
     supabase_db_url: str = field(repr=False)
     supabase_service_role_key: str = field(repr=False)
     admin_api_key: str = field(repr=False)
+    chat_api_key: str = field(repr=False)
+    session_token_secret: str = field(repr=False)
     google_api_key: str = field(repr=False, default="")
     ark_api_key: str = field(repr=False, default="")
     slack_webhook_url: str = field(repr=False, default="")
@@ -97,7 +110,8 @@ class AppConfig:
 def load_config(config_path: Path | None = None) -> AppConfig:
     """Load config/config.yaml + .env into AppConfig.
 
-    Raises ValueError if any required secret is missing.
+    Raises ValueError if any required secret is missing, or if
+    SESSION_TOKEN_SECRET is shorter than MIN_SESSION_TOKEN_SECRET_BYTES.
     """
     path = config_path or _ROOT / "config" / "config.yaml"
     with open(path) as f:
@@ -112,6 +126,14 @@ def load_config(config_path: Path | None = None) -> AppConfig:
             )
         return value
 
+    session_token_secret = _require("SESSION_TOKEN_SECRET")
+    if len(session_token_secret.encode()) < MIN_SESSION_TOKEN_SECRET_BYTES:
+        raise ValueError(
+            "Environment variable 'SESSION_TOKEN_SECRET' must be at least "
+            f"{MIN_SESSION_TOKEN_SECRET_BYTES} bytes. Generate one with: "
+            'python -c "import secrets; print(secrets.token_urlsafe(32))"'
+        )
+
     return AppConfig(
         llm=LLMConfig(**raw["llm"]),
         embedder=EmbedderConfig(**raw["embedder"]),
@@ -121,11 +143,14 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         rate_limit=RateLimitConfig(**raw["rate_limit"]),
         corpus=CorpusConfig(**raw["corpus"]),
         admin=AdminConfig(**raw["admin"]),
+        auth=AuthConfig(**raw["auth"]),
         supabase_url=_require("SUPABASE_URL"),
         supabase_anon_key=_require("SUPABASE_ANON_KEY"),
         supabase_db_url=_require("SUPABASE_DB_URL"),
         supabase_service_role_key=_require("SUPABASE_SERVICE_ROLE_KEY"),
         admin_api_key=_require("ADMIN_API_KEY"),
+        chat_api_key=_require("CHAT_API_KEY"),
+        session_token_secret=session_token_secret,
         google_api_key=os.getenv("GOOGLE_API_KEY", ""),
         ark_api_key=os.getenv("ARK_API_KEY", ""),
         slack_webhook_url=os.getenv("SLACK_WEBHOOK_URL", ""),

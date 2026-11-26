@@ -1,16 +1,29 @@
-"""API hardening: /admin/upload corpus_id allow-list, /health pool reuse, /chat rate limit."""
+"""API hardening: /admin/upload corpus_id allow-list, /health pool reuse, /chat rate limit,
+/chat API-key auth, session tokens (POST /auth/session, token auth on /chat), and
+credentials and error text on WS /ws (PER-11)."""
 from __future__ import annotations
 
+import base64
+import hmac
+import json
+import logging
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from src.api import app as app_module
+from src.api import session_token
 
 ADMIN_KEY = "test-admin-key"
+GRAPH_STATE = {"answer": "a", "citations": [], "request_id": "r"}
+
+
+def bearer(key: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {key}"}
 
 
 @pytest.fixture
@@ -109,14 +122,21 @@ def test_health_uses_shared_pool(client):
     direct_connect.assert_not_called()
 
 
-def test_health_reports_db_error(client):
+def test_health_reports_db_error(client, caplog):
     conn = MagicMock()
     conn.execute = AsyncMock(side_effect=RuntimeError("boom"))
     client.app.state.pool = _fake_pool(conn)
-    resp = client.get("/health")
+    with caplog.at_level(logging.ERROR, logger=app_module.logger.name):
+        resp = client.get("/health")
     assert resp.status_code == 200
-    assert resp.json()["db"] == "error"
-    assert "boom" in resp.json()["detail"]
+    # AC-11: the DB error text is not returned to the (unauthenticated) caller...
+    assert resp.json() == {"status": "ok", "db": "error"}
+    assert "detail" not in resp.json()
+    assert "boom" not in resp.text
+    # ...but it is logged on the server.
+    assert any(
+        r.levelno == logging.ERROR and "boom" in r.getMessage() for r in caplog.records
+    )
 
 
 # ── /chat rate limit ──────────────────────────────────────────────────────────
@@ -135,7 +155,506 @@ def test_chat_rate_limit_enforced_from_config(client, app_config):
     app_module._app_state["config"] = replace(
         app_config, rate_limit=replace(app_config.rate_limit, requests_per_minute=2)
     )
-    state = {"answer": "a", "citations": [], "request_id": "r"}
-    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=state)):
-        codes = [client.post("/chat", json={"query": "hi"}).status_code for _ in range(3)]
+    headers = bearer(app_config.chat_api_key)
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)):
+        codes = [
+            client.post("/chat", json={"query": "hi"}, headers=headers).status_code
+            for _ in range(3)
+        ]
     assert codes == [200, 200, 429]
+
+
+# ── /chat API-key auth (PER-8) ────────────────────────────────────────────────
+
+@pytest.mark.parametrize("scheme", ["Bearer", "bearer"])
+def test_chat_with_api_key_returns_answer(client, app_config, scheme):
+    """AC-6."""
+    headers = {"Authorization": f"{scheme} {app_config.chat_api_key}"}
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph:
+        resp = client.post("/chat", json={"query": "hi"}, headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["answer"] == "a"
+    graph.assert_awaited_once()
+
+
+def _bad_auth_headers(key: str) -> dict[str, dict[str, str]]:
+    return {
+        "no header": {},
+        "wrong key": bearer("wrong-key"),
+        "empty bearer": {"Authorization": "Bearer "},
+        "key prefix": bearer(key[:-1]),
+        "key with suffix": bearer(key + "x"),
+        "basic scheme": {"Authorization": f"Basic {key}"},
+        "raw key, no scheme": {"Authorization": key},
+        "admin key": bearer(ADMIN_KEY),
+    }
+
+
+@pytest.mark.parametrize("case", list(_bad_auth_headers("k")))
+def test_chat_rejects_missing_or_wrong_key(client, app_config, case):
+    """AC-8 (key cases): 401 + WWW-Authenticate: Bearer, graph never called."""
+    headers = _bad_auth_headers(app_config.chat_api_key)[case]
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph:
+        resp = client.post("/chat", json={"query": "hi"}, headers=headers)
+    assert resp.status_code == 401
+    assert resp.json() == {"detail": "Not authenticated"}
+    assert resp.headers["WWW-Authenticate"] == "Bearer"
+    graph.assert_not_called()
+
+
+def test_chat_auth_runs_before_rate_limit(client, app_config):
+    """Unauthenticated requests do not use up the caller's rate limit."""
+    app_module._app_state["config"] = replace(
+        app_config, rate_limit=replace(app_config.rate_limit, requests_per_minute=2)
+    )
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)):
+        rejected = [
+            client.post("/chat", json={"query": "hi"}, headers=bearer("wrong")).status_code
+            for _ in range(5)
+        ]
+        authed = [
+            client.post(
+                "/chat", json={"query": "hi"}, headers=bearer(app_config.chat_api_key)
+            ).status_code
+            for _ in range(3)
+        ]
+    assert rejected == [401] * 5
+    assert authed == [200, 200, 429]
+
+
+def test_chat_key_compared_in_constant_time(client, app_config):
+    with (
+        patch("hmac.compare_digest", wraps=hmac.compare_digest) as compare,
+        patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)),
+    ):
+        resp = client.post("/chat", json={"query": "hi"}, headers=bearer(app_config.chat_api_key))
+    assert resp.status_code == 200
+    compare.assert_called_once_with(
+        app_config.chat_api_key.encode(), app_config.chat_api_key.encode()
+    )
+
+
+def test_upload_admin_key_compared_in_constant_time(client):
+    """AC-13: a wrong X-Admin-Key is still 403, checked with hmac.compare_digest."""
+    with patch("hmac.compare_digest", wraps=hmac.compare_digest) as compare:
+        resp = client.post(
+            "/admin/upload",
+            params={"corpus_id": "hr_portal"},
+            files={"file": ("doc.md", b"x", "text/markdown")},
+            headers={"X-Admin-Key": "wrong"},
+        )
+    assert resp.status_code == 403
+    compare.assert_called_once_with(b"wrong", ADMIN_KEY.encode())
+
+
+def test_chat_key_never_logged(client, app_config, caplog):
+    """AC-14 (key part): neither the real key nor a rejected one reaches the logs."""
+    wrong = "wrong-key-that-must-not-be-logged"
+    caplog.set_level(logging.DEBUG)
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)):
+        ok = client.post("/chat", json={"query": "hi"}, headers=bearer(app_config.chat_api_key))
+        bad = client.post("/chat", json={"query": "hi"}, headers=bearer(wrong))
+        missing = client.post("/chat", json={"query": "hi"})
+    assert (ok.status_code, bad.status_code, missing.status_code) == (200, 401, 401)
+    assert "POST /chat rejected" in caplog.text  # the rejections were logged...
+    assert app_config.chat_api_key not in caplog.text  # ...without any credential
+    assert wrong not in caplog.text
+
+
+# ── POST /auth/session and session tokens on /chat (PER-10) ───────────────────
+# Sign and verify are never mocked here; only the clock and the graph are.
+
+SID = "widget-session-1"
+T0 = 1_800_000_000
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Injectable clock for the token module: set clock.t to move time."""
+
+    class Clock:
+        t = T0
+
+    monkeypatch.setattr(session_token, "now", lambda: Clock.t)
+    return Clock
+
+
+def _get_token(client, session_id: str = SID) -> dict:
+    resp = client.post("/auth/session", json={"session_id": session_id})
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+@pytest.mark.parametrize("session_id", [SID, "a", "A-z-0-9", "x" * 128])
+def test_session_token_issued(client, app_config, clock, session_id):
+    """AC-1: a token and an expiry ttl seconds ahead, no credential needed."""
+    body = _get_token(client, session_id)
+    assert set(body) == {"token", "expires_at"}
+    assert body["expires_at"] == T0 + app_config.auth.session_token_ttl_seconds == T0 + 1800
+    # The issued token is a real one for that session.
+    session_token.verify_token(body["token"], app_config.session_token_secret, session_id)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"session_id": ""},
+        {"session_id": "x" * 129},
+        {"session_id": "has space"},
+        {"session_id": "under_score"},
+        {"session_id": "../etc"},
+        {"session_id": "a.b"},
+        {"session_id": "café"},
+        {"session_id": "line\nbreak"},
+        {"session_id": "trailing-newline\n"},
+        {"session_id": 123},
+        {},
+    ],
+)
+def test_session_token_rejects_bad_session_id(client, payload):
+    resp = client.post("/auth/session", json=payload)
+    assert resp.status_code == 422
+    assert "token" not in resp.json()
+
+
+def test_session_token_rate_limit_reads_config(app_config):
+    app_module._app_state["config"] = replace(
+        app_config, auth=replace(app_config.auth, token_requests_per_minute=3)
+    )
+    try:
+        assert app_module._token_rate_limit() == "3/minute"
+    finally:
+        app_module._app_state.clear()
+
+
+def test_session_token_rate_limited(client, app_config):
+    """AC-10: with token_requests_per_minute = 2, the third request gets 429."""
+    app_module._app_state["config"] = replace(
+        app_config, auth=replace(app_config.auth, token_requests_per_minute=2)
+    )
+    codes = [
+        client.post("/auth/session", json={"session_id": f"s-{i}"}).status_code
+        for i in range(3)
+    ]
+    assert codes == [200, 200, 429]
+
+
+def test_chat_with_session_token_returns_answer(client, clock):
+    token = _get_token(client)["token"]
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph:
+        resp = client.post(
+            "/chat", json={"query": "hi", "session_id": SID}, headers=bearer(token)
+        )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["answer"] == "a"
+    graph.assert_awaited_once()
+    assert graph.await_args.args[1].session_id == SID
+
+
+def test_chat_with_session_token_just_before_expiry(client, app_config, clock):
+    token = _get_token(client)["token"]
+    clock.t = T0 + app_config.auth.session_token_ttl_seconds - 1
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)):
+        resp = client.post(
+            "/chat", json={"query": "hi", "session_id": SID}, headers=bearer(token)
+        )
+    assert resp.status_code == 200
+
+
+def _tamper_signature(token: str) -> str:
+    payload, sig = token.split(".")
+    return payload + "." + ("A" if sig[0] != "A" else "B") + sig[1:]
+
+
+def _tamper_payload(token: str) -> str:
+    """A payload with a far-off expiry, keeping the original signature."""
+    _, sig = token.split(".")
+    forged = json.dumps({"sid": SID, "exp": T0 + 10**6}, separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(forged).rstrip(b"=").decode() + "." + sig
+
+
+def _bad_token_requests(token: str, ttl: int) -> dict[str, tuple[str, str, int]]:
+    """case → (bearer credential, body session_id, clock time)."""
+    return {
+        "malformed token": ("not-a-token", SID, T0),
+        "malformed token, two dots": (token + ".x", SID, T0),
+        "tampered signature": (_tamper_signature(token), SID, T0),
+        "tampered payload": (_tamper_payload(token), SID, T0),
+        "expired token": (token, SID, T0 + ttl),
+        "long expired token": (token, SID, T0 + ttl + 3600),
+        "token for another session": (token, "widget-session-2", T0),
+        "token with empty session_id": (token, "", T0),
+    }
+
+
+@pytest.mark.parametrize("case", list(_bad_token_requests("a.b", 1)))
+def test_chat_rejects_bad_session_token(client, app_config, clock, case):
+    """AC-8 (token cases): 401 + WWW-Authenticate: Bearer, graph never called."""
+    token = _get_token(client)["token"]
+    credential, session_id, t = _bad_token_requests(
+        token, app_config.auth.session_token_ttl_seconds
+    )[case]
+    clock.t = t
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph:
+        resp = client.post(
+            "/chat", json={"query": "hi", "session_id": session_id}, headers=bearer(credential)
+        )
+    assert resp.status_code == 401
+    assert resp.json() == {"detail": "Not authenticated"}
+    assert resp.headers["WWW-Authenticate"] == "Bearer"
+    graph.assert_not_called()
+
+
+def test_chat_with_api_key_still_creates_session_id(client, app_config):
+    """With the API key, an empty session_id is still replaced by a new one."""
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph:
+        resp = client.post(
+            "/chat", json={"query": "hi", "session_id": ""}, headers=bearer(app_config.chat_api_key)
+        )
+    assert resp.status_code == 200
+    assert graph.await_args.args[1].session_id  # a fresh session_id was created
+
+
+def test_bad_session_token_does_not_use_rate_limit(client, app_config, clock):
+    app_module._app_state["config"] = replace(
+        app_config, rate_limit=replace(app_config.rate_limit, requests_per_minute=2)
+    )
+    token = _get_token(client)["token"]
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)):
+        rejected = [
+            client.post(
+                "/chat", json={"query": "hi", "session_id": "other"}, headers=bearer(token)
+            ).status_code
+            for _ in range(5)
+        ]
+        authed = [
+            client.post(
+                "/chat", json={"query": "hi", "session_id": SID}, headers=bearer(token)
+            ).status_code
+            for _ in range(3)
+        ]
+    assert rejected == [401] * 5
+    assert authed == [200, 200, 429]
+
+
+def test_session_token_never_logged(client, app_config, clock, caplog):
+    """AC-14 (token part): neither issued, rejected nor accepted tokens reach the logs."""
+    caplog.set_level(logging.DEBUG)
+    token = _get_token(client)["token"]
+    tampered = _tamper_signature(token)
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)):
+        ok = client.post("/chat", json={"query": "hi", "session_id": SID}, headers=bearer(token))
+        bad = client.post(
+            "/chat", json={"query": "hi", "session_id": SID}, headers=bearer(tampered)
+        )
+        other = client.post(
+            "/chat", json={"query": "hi", "session_id": "other"}, headers=bearer(token)
+        )
+        clock.t = T0 + app_config.auth.session_token_ttl_seconds
+        expired = client.post(
+            "/chat", json={"query": "hi", "session_id": SID}, headers=bearer(token)
+        )
+    assert [r.status_code for r in (ok, bad, other, expired)] == [200, 401, 401, 401]
+    assert "POST /chat rejected" in caplog.text
+    for secret in (token, tampered, token.split(".")[1], app_config.session_token_secret):
+        assert secret not in caplog.text
+
+
+# ── WS /ws credentials (PER-11) ───────────────────────────────────────────────
+# Real subprotocols and real tokens; only the clock and ainvoke_graph are mocked.
+
+QUESTION = {"query": "hi", "corpus_id": "customer_support", "transcript": "User: hi\n"}
+
+
+def _ws_url(session_id: str = SID) -> str:
+    return f"/ws/{session_id}"
+
+
+def test_ws_with_session_token_answers(client, clock):
+    """AC-2: accepted with subprotocol "bearer" (never the token) and answered."""
+    token = _get_token(client)["token"]
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph:
+        with client.websocket_connect(_ws_url(), subprotocols=["bearer", token]) as ws:
+            assert ws.accepted_subprotocol == "bearer"
+            ws.send_json(QUESTION)
+            assert ws.receive_json()["answer"] == "a"
+            ws.send_json(QUESTION)  # the same connection keeps working
+            assert ws.receive_json()["answer"] == "a"
+    assert graph.await_count == 2
+    agent_input = graph.await_args.args[1]
+    assert agent_input.session_id == SID
+    assert agent_input.query == "hi"
+
+
+def test_ws_with_session_token_just_before_expiry(client, app_config, clock):
+    token = _get_token(client)["token"]
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)):
+        with client.websocket_connect(_ws_url(), subprotocols=["bearer", token]) as ws:
+            clock.t = T0 + app_config.auth.session_token_ttl_seconds - 1
+            ws.send_json(QUESTION)
+            assert ws.receive_json()["answer"] == "a"
+
+
+def test_ws_with_api_key_never_expires(client, app_config, clock):
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph:
+        with client.websocket_connect(
+            _ws_url("any-session"), subprotocols=["bearer", app_config.chat_api_key]
+        ) as ws:
+            assert ws.accepted_subprotocol == "bearer"
+            clock.t = T0 + 10 * app_config.auth.session_token_ttl_seconds
+            ws.send_json(QUESTION)
+            assert ws.receive_json()["answer"] == "a"
+    graph.assert_awaited_once()
+
+
+def _bad_ws_subprotocols(token: str, key: str, ttl: int) -> dict[str, tuple[list[str], int]]:
+    """case → (subprotocols offered, clock time)."""
+    return {
+        "no subprotocol": ([], T0),
+        "bearer without credential": (["bearer"], T0),
+        "token without bearer": ([token], T0),
+        "Bearer, capitalised": (["Bearer", token], T0),
+        "credential first": ([token, "bearer"], T0),
+        "extra subprotocol": (["bearer", token, "chat"], T0),
+        "malformed token": (["bearer", "not-a-token"], T0),
+        "tampered signature": (["bearer", _tamper_signature(token)], T0),
+        "tampered payload": (["bearer", _tamper_payload(token)], T0),
+        "expired token": (["bearer", token], T0 + ttl),
+        "long expired token": (["bearer", token], T0 + ttl + 3600),
+        "wrong key": (["bearer", "wrong-key"], T0),
+        "key prefix": (["bearer", key[:-1]], T0),
+        "admin key": (["bearer", ADMIN_KEY], T0),
+    }
+
+
+@pytest.mark.parametrize("case", list(_bad_ws_subprotocols("a.b", "k", 1)))
+def test_ws_rejects_bad_credential_at_handshake(client, app_config, clock, case):
+    """AC-9: closed before accept (Starlette answers 403), the graph is never called."""
+    token = _get_token(client)["token"]
+    subprotocols, t = _bad_ws_subprotocols(
+        token, app_config.chat_api_key, app_config.auth.session_token_ttl_seconds
+    )[case]
+    clock.t = t
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph:
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with client.websocket_connect(_ws_url(), subprotocols=subprotocols) as ws:
+                ws.send_json(QUESTION)
+                ws.receive_json()
+    assert exc_info.value.code == app_module.WS_CLOSE_POLICY_VIOLATION
+    graph.assert_not_called()
+
+
+def test_ws_rejects_token_for_another_session(client, clock):
+    """AC-9: a valid token only opens the socket for its own session_id."""
+    token = _get_token(client, "widget-session-2")["token"]
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph:
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with client.websocket_connect(_ws_url(SID), subprotocols=["bearer", token]):
+                pass
+    assert exc_info.value.code == app_module.WS_CLOSE_POLICY_VIOLATION
+    graph.assert_not_called()
+
+
+def test_ws_message_after_expiry_closes_4401(client, app_config, clock):
+    """AC-4: the next message after exp closes with 4401 and the graph is not called."""
+    token = _get_token(client)["token"]
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph:
+        with client.websocket_connect(_ws_url(), subprotocols=["bearer", token]) as ws:
+            ws.send_json(QUESTION)
+            assert ws.receive_json()["answer"] == "a"
+            clock.t = T0 + app_config.auth.session_token_ttl_seconds  # exp == now: expired
+            ws.send_json(QUESTION)
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                ws.receive_json()
+    assert exc_info.value.code == 4401
+    assert exc_info.value.reason == "token expired"
+    graph.assert_awaited_once()  # only the message sent before expiry
+
+
+def test_ws_reconnect_after_4401_answers_resent_message_once(client, app_config, clock):
+    """AC-5 (server half): the widget's resend after 4401 is answered exactly once."""
+    first = _get_token(client)["token"]
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph:
+        with client.websocket_connect(_ws_url(), subprotocols=["bearer", first]) as ws:
+            clock.t = T0 + app_config.auth.session_token_ttl_seconds + 5
+            ws.send_json(QUESTION)
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                ws.receive_json()
+        assert exc_info.value.code == 4401
+        graph.assert_not_called()  # so resending it cannot answer it twice
+
+        second = _get_token(client)["token"]
+        assert second != first
+        with client.websocket_connect(_ws_url(), subprotocols=["bearer", second]) as ws:
+            assert ws.accepted_subprotocol == "bearer"
+            ws.send_json(QUESTION)
+            assert ws.receive_json()["answer"] == "a"
+    graph.assert_awaited_once()
+    assert graph.await_args.args[1].query == QUESTION["query"]
+
+
+def test_ws_credentials_never_logged(client, app_config, clock, caplog):
+    """AC-14 (WebSocket part): no token, key or secret in the logs."""
+    caplog.set_level(logging.DEBUG)
+    token = _get_token(client)["token"]
+    tampered = _tamper_signature(token)
+    wrong_key = "wrong-key-that-must-not-be-logged"
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)):
+        with client.websocket_connect(_ws_url(), subprotocols=["bearer", token]) as ws:
+            ws.send_json(QUESTION)
+            ws.receive_json()
+        with client.websocket_connect(
+            _ws_url(), subprotocols=["bearer", app_config.chat_api_key]
+        ) as ws:
+            ws.send_json(QUESTION)
+            ws.receive_json()
+        for bad in (tampered, wrong_key):
+            with pytest.raises(WebSocketDisconnect):
+                with client.websocket_connect(_ws_url(), subprotocols=["bearer", bad]):
+                    pass
+        with client.websocket_connect(_ws_url(), subprotocols=["bearer", token]) as ws:
+            clock.t = T0 + app_config.auth.session_token_ttl_seconds
+            ws.send_json(QUESTION)
+            with pytest.raises(WebSocketDisconnect):
+                ws.receive_json()
+    assert "WS /ws rejected" in caplog.text
+    assert "WS /ws closed: token expired" in caplog.text
+    for secret in (
+        token,
+        tampered,
+        token.split(".")[1],
+        wrong_key,
+        app_config.chat_api_key,
+        app_config.session_token_secret,
+    ):
+        assert secret not in caplog.text
+
+
+# ── WS /ws error text ─────────────────────────────────────────────────────────
+
+def test_ws_graph_error_hides_details_but_is_logged(client, clock, caplog):
+    """The client gets a generic message; the full exception goes to the server log."""
+    token = _get_token(client)["token"]
+    detail = "connection to db-host.internal:5432 failed: password=hunter2"
+    failing = AsyncMock(side_effect=[RuntimeError(detail), GRAPH_STATE])
+    with caplog.at_level(logging.ERROR, logger=app_module.logger.name):
+        with patch.object(app_module, "ainvoke_graph", failing):
+            with client.websocket_connect(_ws_url(), subprotocols=["bearer", token]) as ws:
+                ws.send_json(QUESTION)
+                error = ws.receive_json()
+                ws.send_json(QUESTION)  # the socket stays usable after an error
+                assert ws.receive_json()["answer"] == "a"
+    assert error == {
+        "answer": app_module.WS_ERROR_ANSWER,
+        "citations": [],
+        "refusal": False,
+        "escalated": False,
+        "request_id": "",
+    }
+    for leak in ("hunter2", "db-host", "RuntimeError", "Error:"):
+        assert leak not in json.dumps(error)
+    records = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(records) == 1
+    assert detail in records[0].getMessage()
+    assert records[0].exc_info is not None  # full traceback logged
+    assert records[0].exc_info[0] is RuntimeError

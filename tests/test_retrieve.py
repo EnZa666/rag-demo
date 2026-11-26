@@ -44,8 +44,11 @@ def test_retrieve_node_populates_chunk_fields(app_config, mock_vector_store):
     result = node(state)
 
     chunk = result["retrieved_chunks"][0]
-    assert "content" in chunk
-    assert "similarity_score" in chunk
+    # AgentState.retrieved_chunks schema: {text, doc_id, source_filename, section_title, similarity_score}
+    assert chunk["text"] == "Our return policy allows returns within 30 days of purchase."
+    assert chunk["doc_id"] == "doc1"
+    assert chunk["source_filename"] == "returns.md"
+    assert chunk["section_title"] == "Returns"
     assert chunk["similarity_score"] == pytest.approx(0.92)
 
 

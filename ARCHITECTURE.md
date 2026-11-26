@@ -67,8 +67,9 @@ flowchart TD
     end
 
     subgraph API["FastAPI app (src/api/app.py)"]
-        WS["WS /ws/{session_id}"]
-        HTTP["POST /chat<br/>rate limit rate_limit.requests_per_minute (20/min)"]
+        WS["WS /ws/{session_id}<br/>subprotocols bearer + session token or CHAT_API_KEY<br/>expiry checked per message, close 4401"]
+        TOKEN["POST /auth/session<br/>rate limit auth.token_requests_per_minute (10/min)<br/>→ session token for one session_id, 30 min"]
+        HTTP["POST /chat<br/>Authorization: Bearer CHAT_API_KEY or session token, then<br/>rate limit rate_limit.requests_per_minute (20/min)"]
         ADAPT["WebChannelAdapter / AgentInput"]
         GRAPH["LangGraph StateGraph<br/>route_intent → retrieve → generate → check"]
     end
@@ -80,8 +81,11 @@ flowchart TD
     UPLOAD --> PARSE
     EMB -->|add_documents| CHUNKS
 
+    WIDGET -->|POST session_id, before every connect| TOKEN
     WIDGET <-->|JSON over WebSocket| WS
     EVAL -->|HTTP JSON| HTTP
+    TOKEN -.->|token signed with SESSION_TOKEN_SECRET| HTTP
+    TOKEN -.->|token signed with SESSION_TOKEN_SECRET| WS
     WS --> ADAPT
     HTTP --> GRAPH
     ADAPT --> GRAPH
@@ -133,8 +137,23 @@ sequenceDiagram
     participant L as Chat LLM
     participant S as Escalation handler
 
+    W->>API: POST /auth/session {session_id} (before every connect)
+    API->>API: Per-IP rate limit, sign token {sid: session_id, exp: now + 1800}
+    API-->>W: {token, expires_at}
+    W->>API: Open /ws/{session_id}, subprotocols ["bearer", token] (never in the URL)
+    API->>API: authenticate_websocket: API key, or verify signature, expiry, sid == session_id
+    alt invalid credential
+        API-->>W: Close before accept (handshake fails with 403), graph not called
+        W->>W: Back off (3 s, 6 s … 60 s), new token, reconnect
+    end
+    API-->>W: Accept with subprotocol "bearer"
     User->>W: Type question, choose corpus
     W->>API: {query, corpus_id, transcript}
+    API->>API: Session token expired (exp <= now)?
+    alt expired
+        API-->>W: Close 4401 "token expired", graph not called
+        W->>API: New token, reconnect, resend the same message once
+    end
     API->>API: WebChannelAdapter.normalise() → AgentInput
     API->>G: ainvoke(initial state, thread_id=session_id)
     G->>G: route_intent(query, transcript)
@@ -170,7 +189,11 @@ sequenceDiagram
     W-->>User: Render answer and sources
 ```
 
-`POST /chat` follows the same path. The only difference is that it builds `AgentInput` directly from the request body (`channel_id="web"`) and creates a `session_id` when none is supplied.
+If the graph raises, `/ws` logs the full exception on the server (`logger.exception`) and sends the client a generic answer ("Sorry, something went wrong. Please try again.") with no exception text; the socket stays open. API-key connections never expire.
+
+The widget keeps the message it sent until an answer arrives. After a `4401` close it gets a new token, reconnects at once and resends that message; the server did not run the graph for it, so it cannot be answered twice. After any other close the server may already have processed the message, so the widget does not resend it: it puts the question back in the input box and reconnects with a new token after the usual 3 seconds. Failed connects and token requests back off (3 s, doubling, up to 60 s; reset after an answer or a connection that stayed open for a minute), which keeps a reconnect loop to about five `POST /auth/session` calls in its first minute, under the 10/min limit.
+
+`POST /chat` follows the same path after its credential check (API key, or a session token whose `sid` equals `body.session_id`; otherwise `401` and the graph is not called). It builds `AgentInput` directly from the request body (`channel_id="web"`). With the API key it creates a `session_id` when none is supplied; with a session token an empty `session_id` is a `401`.
 
 ### 3.2 Graph state machine
 
@@ -243,9 +266,9 @@ Chunk metadata written to `chunks.metadata`: `doc_id`, `corpus_id`, `source_file
 | File | Responsibility | Inputs → outputs | Key dependencies |
 |---|---|---|---|
 | `main.py` | Local dev server. Runs uvicorn on `0.0.0.0:8000` with `reload=True`. | — → HTTP server | `uvicorn` |
-| `src/api/app.py` | FastAPI app. The `lifespan` hook loads config, builds the embedder, vector store, LLM and escalation handler, opens an `AsyncConnectionPool` (max 5, autocommit, `prepare_threshold=0`), stores the pool on `app.state.pool`, runs `AsyncPostgresSaver.setup()` and compiles the graph. Routes: `GET /`, `/static/*`, `GET /health` (`SELECT 1` on the shared pool), `POST /chat` (limited to `rate_limit.requests_per_minute` per client IP), `WS /ws/{session_id}`, `POST /admin/upload` (returns `400 Invalid corpus_id` unless `corpus_id` is in `corpus.ids`, checked before any path is built or the file is read). | JSON / WebSocket / multipart → `{answer, citations, refusal, escalated, request_id}` | `fastapi`, `slowapi`, `psycopg_pool`, `langgraph-checkpoint-postgres` |
+| `src/api/app.py` | FastAPI app. The `lifespan` hook loads config, builds the embedder, vector store, LLM and escalation handler, opens an `AsyncConnectionPool` (max 5, autocommit, `prepare_threshold=0`), stores the pool on `app.state.pool`, runs `AsyncPostgresSaver.setup()` and compiles the graph. Routes: `GET /`, `/static/*`, `GET /health` (`SELECT 1` on the shared pool), `POST /auth/session` (no credential; body `{"session_id"}` of 1–128 chars from `[A-Za-z0-9-]`, else `422`; returns `{"token", "expires_at"}`, a session token valid for that `session_id` only for `auth.session_token_ttl_seconds`; limited to `auth.token_requests_per_minute` per client IP, read on each request), `POST /chat` (requires `Authorization: Bearer <credential>`, checked by the `require_chat_credential` dependency in `src/api/auth.py`. The credential is either `CHAT_API_KEY`, compared with `hmac.compare_digest`, which keeps the old behaviour of creating a `session_id` when the body has none; or a session token from `POST /auth/session`, which is accepted only when `body.session_id` is set and equals the token's `sid`. Anything else gets `401 {"detail": "Not authenticated"}` with `WWW-Authenticate: Bearer`; the reason is logged at `INFO` without the credential. Auth runs before the limit of `rate_limit.requests_per_minute` per client IP is counted, so rejected requests do not use it up), `WS /ws/{session_id}` (the credential is the second of two subprotocols, `["bearer", <credential>]`, checked by `authenticate_websocket` in `src/api/auth.py` before `accept()`: `CHAT_API_KEY`, or a session token whose `sid` equals the path `session_id`. Anything else is closed with `1008` before accept, so the handshake fails with `403` and the graph is not called; the reason is logged at `INFO` without the credential. On success it accepts with subprotocol `bearer`, never echoing the credential. Before each message it checks the session token's expiry and closes with `4401` "token expired" without calling the graph; API-key connections never expire. A graph error is logged with its traceback and the client gets a generic answer with no exception text), `POST /admin/upload` (`X-Admin-Key` compared with `hmac.compare_digest`, `403` on mismatch; returns `400 Invalid corpus_id` unless `corpus_id` is in `corpus.ids`, checked before any path is built or the file is read). | JSON / WebSocket / multipart → `{answer, citations, refusal, escalated, request_id}` | `fastapi`, `slowapi`, `psycopg_pool`, `langgraph-checkpoint-postgres` |
 | `scripts/ingest.py` | CLI that ingests one corpus folder, or one file with `--file`. `--drop-and-recreate` only prints a warning; you must run the migration yourself. | Markdown files → rows in `chunks` | parser, chunker, embedder, vector store |
-| `scripts/eval.py` | Eval harness. Sends each dataset record to `POST /chat` and scores refusal, escalation and citation behaviour. It also detects refusals worded by the LLM itself. Flags: `--base-url`, `--trace`, `--output`. | `data/eval/eval_dataset_v2.json` → console report + optional JSON | `httpx` |
+| `scripts/eval.py` | Eval harness. Sends each dataset record to `POST /chat` and scores refusal, escalation and citation behaviour. It also detects refusals worded by the LLM itself. Sends `Authorization: Bearer <key>` and exits before any request if no key is set. Flags: `--api-key` (default env `CHAT_API_KEY`), `--base-url`, `--trace`, `--output`. | `data/eval/eval_dataset_v2.json` → console report + optional JSON | `httpx` |
 
 ### Agent (`src/agent/`)
 
@@ -265,6 +288,8 @@ Chunk metadata written to `chunks.metadata`: `doc_id`, `corpus_id`, `source_file
 
 | Module | Responsibility | Key dependencies |
 |---|---|---|
+| `src/api/session_token.py` | Signs and verifies session tokens with the stdlib only: `base64url(payload) + "." + base64url(HMAC-SHA256(SESSION_TOKEN_SECRET, payload))`, payload `{"sid", "exp"}`. `verify_token` checks the signature (`hmac.compare_digest`), then `exp > now()`, then `sid == session_id`, returns `exp`, and raises `InvalidToken` with a log-only reason. `is_expired(exp)` re-checks expiry later with the same clock (`/ws` calls it before each message). `now()` is the module's only clock, so tests can patch it. | stdlib |
+| `src/api/models.py` | Pydantic request and response bodies (`ChatRequest`, `ChatResponse`, `SessionTokenRequest`, `SessionTokenResponse`). | `pydantic` |
 | `src/config.py` | Loads `config/config.yaml` and `.env` into typed `AppConfig` dataclasses. Raises `ValueError` if a required secret is missing. | `pyyaml`, `python-dotenv` |
 | `src/gateway/router.py` | `build_llm()`: uses `ChatOpenAI(base_url=…, api_key=ARK_API_KEY)` when `provider == "openai"` and `api_base_url` is set; otherwise `init_chat_model(model, model_provider, temperature)`. | `langchain-openai`, `langchain` |
 | `src/gateway/cost_tracker.py` | `track_cost` decorator that records token usage, estimated cost and latency on a response. **Defined but not used anywhere in the current code path.** | — |
@@ -289,10 +314,10 @@ Chunk metadata written to `chunks.metadata`: `doc_id`, `corpus_id`, `source_file
 | `data/eval/` | Eval datasets (`eval_dataset.json`, `_v2`, `_v3`, 28 records each) and saved result runs. |
 | `migrations/001_create_chunks_table.sql` | `chunks(id BIGSERIAL, content TEXT, metadata JSONB, embedding vector(1024))`, an HNSW cosine index, a GIN index on `metadata`, and the `match_chunks(query_embedding vector(1024), match_count, filter)` function that returns `1 - (embedding <=> query)` as `similarity`. |
 | `migrations/002_create_checkpointer_tables.sql` | Placeholder only. The app creates the checkpointer tables at startup with `checkpointer.setup()`. |
-| `static/` | Plain HTML/CSS/JS chat widget. It keeps `session_id` in `sessionStorage`, builds the transcript on the client side, resets it when the corpus changes, and talks over WebSocket. |
+| `static/` | Plain HTML/CSS/JS chat widget. It keeps `session_id` in `sessionStorage`, builds the transcript on the client side, resets it when the corpus changes, and talks over WebSocket. Before every connect it gets a token from `POST /auth/session` and passes it as the subprotocols `["bearer", token]`, never in the URL. It resends an unanswered message once after a `4401` close, hands it back to the user after any other close, and backs off failed connects (3 s doubling to 60 s) to stay under the token rate limit. |
 | `deploy/Dockerfile`, `cloudbuild.yaml` | `python:3.12-slim` image running uvicorn on `$PORT` (8080) as a non-root user. Cloud Build pushes it to Artifact Registry for Cloud Run. |
 | `deploy/cloud-scheduler-keepalive.yaml` | Cloud Scheduler job that calls `GET /health` every 72 h so the Supabase project does not pause. |
-| `tests/` | Pytest unit tests for escalation, generation parsing, relevance grading, parsers, retrieval, config loading and the API hardening (`/admin/upload` corpus check, `/health` pool reuse, `/chat` rate limit). |
+| `tests/` | Pytest unit tests for escalation, generation parsing, relevance grading, parsers, retrieval, config loading and the API hardening (`/admin/upload` corpus check, `/health` pool reuse, `/chat` rate limit, API-key and session-token auth, `POST /auth/session`, `/ws` credentials, `4401` expiry and generic error text) and the `eval.py` `--api-key` handling. `test_auth.py` unit-tests token sign and verify. `test_widget.py` runs `widget.js` in Node (`widget_harness.js`, fake timers, `fetch` and `WebSocket`) to check token use, resend after `4401` and reconnect backoff; it is skipped when `node` is not installed. |
 
 ---
 
@@ -309,6 +334,8 @@ Settings that are not secret live in `config/config.yaml`. Secrets come from the
 | `SUPABASE_SERVICE_ROLE_KEY` | **Yes** | — | Write-path vector store in `ingest.py` (bypasses RLS) |
 | `SUPABASE_DB_URL` | **Yes** | — | psycopg pool for the checkpointer and `/health` (`postgresql://…` URI) |
 | `ADMIN_API_KEY` | **Yes** | — | `X-Admin-Key` check on `POST /admin/upload` |
+| `CHAT_API_KEY` | **Yes** | — | Bearer credential for `POST /chat` and `WS /ws` (machine clients such as `eval.py`) |
+| `SESSION_TOKEN_SECRET` | **Yes** | — | HMAC key that signs and verifies session tokens (`POST /auth/session`, `POST /chat`, `WS /ws`); at least 32 bytes or `load_config()` fails |
 | `ARK_API_KEY` | When provider is `openai` | `""` (a `"placeholder"` value is sent if empty) | `ChatOpenAI` and `OpenAIEmbeddings` |
 | `GOOGLE_API_KEY` | When provider is `google_genai` | `""` | Gemini chat model and embeddings |
 | `SLACK_WEBHOOK_URL` | When `escalation.backend: slack` | `""` (startup fails if empty) | `SlackEscalationHandler` |
@@ -316,7 +343,7 @@ Settings that are not secret live in `config/config.yaml`. Secrets come from the
 | `LANGSMITH_TRACING` | No | `false` | LangSmith tracing; `eval.py --trace` sets it to `true` |
 | `PORT` | No (container only) | `8080` | Dockerfile `CMD` |
 
-The five required variables are checked by `load_config()`, which raises an error if one is missing. Both the API and the ingestion CLI call it, so both need all five.
+The seven required variables are checked by `load_config()`, which raises an error if one is missing (or if `SESSION_TOKEN_SECRET` is shorter than 32 bytes). Both the API and the ingestion CLI call it, so both need all seven.
 
 ### `config/config.yaml`
 
@@ -336,6 +363,8 @@ The five required variables are checked by `load_config()`, which raises an erro
 | `rate_limit.requests_per_minute` | `20` | Per-IP limit on `POST /chat`, read on each request |
 | `corpus.ids` / `corpus.paths` | three corpora | `ids` is the allow-list for `POST /admin/upload`; `paths` is loaded but not read (the ingest CLI and upload route build `data/corpus/<id>` themselves) |
 | `admin.max_upload_bytes` / `admin.allowed_extensions` | `10485760` / `[".md"]` | Upload limits |
+| `auth.session_token_ttl_seconds` | `1800` | Lifetime of session tokens issued by `POST /auth/session` (`expires_at = now + ttl`) |
+| `auth.token_requests_per_minute` | `10` | Per-IP limit on `POST /auth/session`, read on each request |
 
 ### External services
 
@@ -360,7 +389,8 @@ The five required variables are checked by `load_config()`, which raises an erro
 - **Keyword-based intent routing.** Escalation is detected with a regex, not a classifier. Paraphrases outside the pattern go to retrieval.
 - **The client owns the transcript.** The checkpointer stores state per `session_id`, but each turn starts from the `transcript` the client sends. Server-side history is not used to build prompts, and the LLM sees only the current query.
 - **No streaming.** Responses are sent as one complete JSON message per turn, over both WebSocket and HTTP.
-- **Rate limiting covers HTTP only.** `slowapi` limits `POST /chat`; the WebSocket route has no limit.
+- **Rate limiting covers HTTP only.** `slowapi` limits `POST /chat` and `POST /auth/session`; messages on `WS /ws` have no limit. Opening a socket needs a credential, but once open, a client can send messages as fast as the graph answers them.
+- **Token issuing is anonymous.** Anyone can get a token for any well-formed `session_id`. Tokens stop reuse on another session and expire, but abuse is bounded only by the per-IP limits.
 - **Ingestion is slow and not idempotent.** `ingest.py` sleeps 30 s between files, and running it again inserts duplicate rows. Nothing upserts by `doc_id`.
 - **Uploads are not persistent.** `POST /admin/upload` writes the file to the container's ephemeral filesystem.
 - **Unused code and config.** `cost_tracker.track_cost`, `EmailChannelAdapter`, `corpus.paths` and `escalation.demo_workspace_join_url` exist but are not read on the request path. `ragas` and `datasets` are dependencies, but `scripts/eval.py` does its own scoring without them.

@@ -13,6 +13,21 @@
   let transcript = '';
   let thinking = null;
 
+  // ── Connection state ─────────────────────────────────────────────────────
+  // Every connect() first asks POST /auth/session for a token (10 per minute
+  // per IP), so failed connects back off: 3 s, 6 s, 12 s … up to 60 s. That
+  // keeps a reconnect loop against a down or rejecting server to about five
+  // token requests in its first minute, and fewer after that.
+  const RETRY_BASE_MS = 3000;
+  const RETRY_MAX_MS = 60000;
+  const STABLE_MS = 60000;      // a socket open this long resets the backoff
+  const CLOSE_TOKEN_EXPIRED = 4401;
+
+  let pending = null;           // message sent but not yet answered
+  let failures = 0;             // consecutive connections that ended badly
+  let expiredResends = 0;       // 4401 closes since the last answer
+  let reconnectTimer = null;
+
   // ── Starter questions per corpus ─────────────────────────────────────────
   const STARTERS = {
     customer_support: [
@@ -142,18 +157,99 @@
   });
 
   // ── WebSocket ─────────────────────────────────────────────────────────────
-  function connect() {
+  async function fetchToken() {
+    const resp = await fetch('/auth/session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: sessionId }),
+    });
+    if (!resp.ok) throw new Error(`token request failed (${resp.status})`);
+    return (await resp.json()).token;
+  }
+
+  function scheduleConnect(delayMs) {
+    if (reconnectTimer !== null) return;  // never run two reconnects at once
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, delayMs);
+  }
+
+  function retryLater() {
+    setStatus('Disconnected — reconnecting…', false);
+    const delay = Math.min(RETRY_BASE_MS * 2 ** failures, RETRY_MAX_MS);
+    failures += 1;
+    scheduleConnect(delay);
+  }
+
+  // After a close other than 4401 the server may already have answered the
+  // pending message, so it is not resent (that could answer it twice). It goes
+  // back into the input box for the user to send again.
+  function returnPendingToUser() {
+    const userLine = `User: ${pending.query}\n`;
+    if (transcript.endsWith(userLine)) {
+      transcript = transcript.slice(0, -userLine.length);
+    }
+    if (!input.value) input.value = pending.query;
+    pending = null;
+    hideThinking();
+    setInputEnabled(true);
+  }
+
+  async function connect() {
+    let token;
+    try {
+      token = await fetchToken();
+    } catch (err) {
+      retryLater();
+      return;
+    }
+
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    ws = new WebSocket(`${proto}://${location.host}/ws/${sessionId}`);
+    // The token travels as a subprotocol, never in the URL: URLs end up in
+    // access logs. The server answers with the "bearer" subprotocol only.
+    const sock = new WebSocket(`${proto}://${location.host}/ws/${sessionId}`, ['bearer', token]);
+    ws = sock;
+    let openedAt = null;
 
-    ws.onopen = () => setStatus('Connected');
-    ws.onclose = () => {
-      setStatus('Disconnected — reconnecting…', false);
-      setTimeout(connect, 3000);
+    sock.onopen = () => {
+      if (sock !== ws) return;
+      openedAt = Date.now();
+      setStatus('Connected');
+      // A message is only still pending here after a 4401 close (the server
+      // did not process it), possibly followed by connects that never opened,
+      // so sending it again cannot answer it twice.
+      if (pending) sock.send(JSON.stringify(pending));
     };
-    ws.onerror = () => setStatus('Connection error', false);
 
-    ws.onmessage = (evt) => {
+    sock.onclose = (evt) => {
+      if (sock !== ws) return;
+      ws = null;
+      if (openedAt !== null && Date.now() - openedAt >= STABLE_MS) failures = 0;
+
+      if (evt.code === CLOSE_TOKEN_EXPIRED) {
+        expiredResends += 1;
+        if (expiredResends === 1) {
+          // Token expired: get a new one and resend right away.
+          setStatus('Disconnected — reconnecting…', false);
+          scheduleConnect(0);
+          return;
+        }
+        // Repeated 4401 with no answer in between: back off, keep the message.
+      } else if (pending && openedAt !== null) {
+        returnPendingToUser();
+      }
+      // A socket that never opened never carried the pending message, so it
+      // stays pending and is sent once a later connection opens.
+      retryLater();
+    };
+
+    sock.onerror = () => {
+      if (sock === ws) setStatus('Connection error', false);
+    };
+
+    sock.onmessage = (evt) => {
+      if (sock !== ws) return;
       hideThinking();
       const data = JSON.parse(evt.data);
       appendMessage('assistant', data.answer || '', {
@@ -164,6 +260,9 @@
       if (data.answer) {
         transcript += `Assistant: ${data.answer}\n`;
       }
+      pending = null;
+      failures = 0;
+      expiredResends = 0;
       setInputEnabled(true);
     };
   }
@@ -174,7 +273,7 @@
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     const query = input.value.trim();
-    if (!query || !ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!query || pending || !ws || ws.readyState !== WebSocket.OPEN) return;
 
     hideStarters();
     appendMessage('user', query);
@@ -182,7 +281,8 @@
     setInputEnabled(false);
 
     transcript += `User: ${query}\n`;
-    ws.send(JSON.stringify({ query, corpus_id: activeCorpus, transcript }));
+    pending = { query, corpus_id: activeCorpus, transcript };
+    ws.send(JSON.stringify(pending));
     input.value = '';
   });
 

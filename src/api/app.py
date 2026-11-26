@@ -3,8 +3,12 @@
 Routes:
   GET  /             → static/index.html
   GET  /static/{*}   → static files
-  POST /chat         → sync HTTP chat (used by eval.py)
-  WS   /ws/{session_id} → WebSocket chat
+  POST /auth/session → short-lived session token for one session_id (no
+                       credential; per-IP rate limit)
+  POST /chat         → sync HTTP chat (used by eval.py and the widget); requires
+                       Authorization: Bearer <CHAT_API_KEY or session token>
+  WS   /ws/{session_id} → WebSocket chat; requires subprotocols
+                       ["bearer", <CHAT_API_KEY or session token>]
   GET  /health       → SELECT 1 via the shared pool (keeps Supabase warm)
   POST /admin/upload → corpus ingestion (admin key required)
 """
@@ -17,10 +21,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
@@ -30,6 +33,15 @@ from psycopg_pool import AsyncConnectionPool
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from src.agent.graph import ainvoke_graph, build_graph, invoke_graph
+from src.api import session_token
+from src.api.auth import (
+    WS_BEARER_SUBPROTOCOL,
+    WebSocketNotAuthenticated,
+    authenticate_websocket,
+    require_chat_credential,
+    secrets_match,
+)
+from src.api.models import ChatRequest, ChatResponse, SessionTokenRequest, SessionTokenResponse
 from src.channels.base import AgentInput
 from src.channels.web import WebChannelAdapter
 from src.config import load_config
@@ -44,6 +56,16 @@ logger = logging.getLogger(__name__)
 
 _ROOT = Path(__file__).parent.parent.parent
 _STATIC = _ROOT / "static"
+
+# WebSocket close codes. 1008 (policy violation) before accept() makes Starlette
+# answer the handshake with 403. 4401 tells the widget to get a new token,
+# reconnect and resend the message the server did not process.
+WS_CLOSE_POLICY_VIOLATION = 1008
+WS_CLOSE_TOKEN_EXPIRED = 4401
+
+# Sent to the client when the graph fails. The exception itself is only logged:
+# its text can expose internals (hosts, SQL, provider errors).
+WS_ERROR_ANSWER = "Sorry, something went wrong. Please try again."
 
 # ── Startup ──────────────────────────────────────────────────────────────────
 
@@ -99,22 +121,7 @@ if _STATIC.exists():
     app.mount("/static", StaticFiles(directory=str(_STATIC)), name="static")
 
 
-# ── Chat models ───────────────────────────────────────────────────────────────
-
-class ChatRequest(BaseModel):
-    query: str
-    corpus_id: str = "customer_support"
-    session_id: str = ""
-    transcript: str = ""
-
-
-class ChatResponse(BaseModel):
-    answer: str
-    citations: list[str]
-    refusal: bool
-    escalated: bool
-    request_id: str
-
+# ── Rate limits ───────────────────────────────────────────────────────────────
 
 def _chat_rate_limit() -> str:
     """Rate limit for POST /chat, read from config.rate_limit at request time.
@@ -123,6 +130,11 @@ def _chat_rate_limit() -> str:
     is given a callable that it evaluates on each request.
     """
     return f"{_app_state['config'].rate_limit.requests_per_minute}/minute"
+
+
+def _token_rate_limit() -> str:
+    """Per-IP limit for POST /auth/session, read from config.auth at request time."""
+    return f"{_app_state['config'].auth.token_requests_per_minute}/minute"
 
 
 # ── Routes ────────────────────────────────────────────────────────────────────
@@ -144,11 +156,32 @@ async def health(request: Request):
             await conn.execute("SELECT 1")
         return {"status": "ok", "db": "ok"}
     except Exception as exc:
+        # Log the exception server-side only: the error text can expose hostnames and
+        # connection details, and /health is unauthenticated (keep-alive job).
         logger.error("Health check DB error: %s", exc)
-        return JSONResponse({"status": "ok", "db": "error", "detail": str(exc)}, status_code=200)
+        return JSONResponse({"status": "ok", "db": "error"}, status_code=200)
 
 
-@app.post("/chat", response_model=ChatResponse)
+@app.post("/auth/session", response_model=SessionTokenResponse)
+@limiter.limit(_token_rate_limit)
+async def create_session_token(request: Request, body: SessionTokenRequest):
+    """Issue a token valid for `body.session_id` only, for auth.session_token_ttl_seconds.
+
+    No credential is needed: the widget is public and cannot hold a secret.
+    """
+    config = _app_state["config"]
+    token, expires_at = session_token.sign_token(
+        body.session_id, config.session_token_secret, config.auth.session_token_ttl_seconds
+    )
+    return SessionTokenResponse(token=token, expires_at=expires_at)
+
+
+@app.post(
+    "/chat",
+    response_model=ChatResponse,
+    # Auth is a dependency so it runs before the slowapi wrapper counts the request.
+    dependencies=[Depends(require_chat_credential)],
+)
 @limiter.limit(_chat_rate_limit)
 async def chat(request: Request, body: ChatRequest):
     config = _app_state["config"]
@@ -174,14 +207,32 @@ async def chat(request: Request, body: ChatRequest):
 
 @app.websocket("/ws/{session_id}")
 async def websocket_chat(websocket: WebSocket, session_id: str):
+    """Chat over WebSocket. The credential is checked before `accept()`.
+
+    `expires_at` is the session token's expiry (`None` for the API key, which
+    never expires). It is checked before each message; once reached, the socket
+    closes with 4401 and the graph is not called, so the client can safely
+    resend that message on a new connection.
+    """
+    try:
+        expires_at = authenticate_websocket(websocket.scope.get("subprotocols", []), session_id)
+    except WebSocketNotAuthenticated:
+        await websocket.close(code=WS_CLOSE_POLICY_VIOLATION)
+        return
+
     config = _app_state["config"]
     graph = _app_state["graph"]
     adapter = WebChannelAdapter(session_id=session_id)
 
-    await websocket.accept()
+    # Echo only "bearer", never the credential.
+    await websocket.accept(subprotocol=WS_BEARER_SUBPROTOCOL)
     try:
         while True:
             data = await websocket.receive_json()
+            if expires_at is not None and session_token.is_expired(expires_at):
+                logger.info("WS /ws closed: token expired")
+                await websocket.close(code=WS_CLOSE_TOKEN_EXPIRED, reason="token expired")
+                return
             agent_input = adapter.normalise(data)
             try:
                 state = await ainvoke_graph(graph, agent_input, app_config=config)
@@ -195,9 +246,11 @@ async def websocket_chat(websocket: WebSocket, session_id: str):
                     }
                 )
             except Exception as exc:
-                logger.exception("Graph error: %s", exc)
+                # Log the full exception server-side only, as /health does: the
+                # error text can expose internals to an untrusted browser client.
+                logger.exception("WebSocket graph error: %s", exc)
                 await websocket.send_json(
-                    {"answer": f"Error: {exc}", "citations": [], "refusal": False, "escalated": False, "request_id": ""}
+                    {"answer": WS_ERROR_ANSWER, "citations": [], "refusal": False, "escalated": False, "request_id": ""}
                 )
     except WebSocketDisconnect:
         pass
@@ -210,7 +263,7 @@ async def admin_upload(
     x_admin_key: str = Header(alias="X-Admin-Key"),
 ):
     config = _app_state["config"]
-    if x_admin_key != config.admin_api_key:
+    if not secrets_match(x_admin_key, config.admin_api_key):
         raise HTTPException(status_code=403, detail="Invalid admin key.")
 
     # Allow-list check before any path is built or the upload is read, so a
