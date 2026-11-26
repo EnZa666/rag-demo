@@ -24,7 +24,7 @@ The `rag-demo` Cloud Run service moves from the pre-auth build to `master` at `7
 | PER-8 | #5 (eval.py follow-ups in #6, #7; tests/CI in #8, #9) | `POST /chat` needs `Authorization: Bearer <CHAT_API_KEY>` (or a session token). Otherwise `401` with `WWW-Authenticate: Bearer` and `{"detail":"Not authenticated"}`. `scripts/eval.py` gets `--api-key`. `/admin/upload` key check becomes constant-time. |
 | PER-9 | #10 | `GET /health` stays open but returns `{"status":"ok","db":"error"}` with no error text when the DB fails. |
 | PER-10 | #11 | New `POST /auth/session` (no credential, 10 requests/min per IP) issues a 30-minute HMAC token bound to one `session_id`. `/chat` accepts that token only when the body's `session_id` matches. |
-| PER-11 | #12 | `WS /ws/{session_id}` needs subprotocols `["bearer", <token or API key>]`. With none, the handshake fails with `403`. Expired tokens close the socket with `4401`. The widget (`static/widget.js`) gets a token and reconnects by itself. |
+| PER-11 | #12 | `WS /ws/{session_id}` needs subprotocols `["bearer", <token or API key>]`. With none, the handshake fails with `403`. Expired tokens close the socket with `4401`. The widget (now `static/widget/rag-widget.js`) gets a token and reconnects by itself. |
 
 Two new **required** env vars: `CHAT_API_KEY` and `SESSION_TOKEN_SECRET` (at least 32 bytes). `src/config.py` `load_config()` raises `ValueError` at startup if either is missing or the secret is too short, so **the new image will not start without them**.
 

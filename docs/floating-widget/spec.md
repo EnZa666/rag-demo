@@ -236,7 +236,7 @@ Update the clients box in section 2, the WebSocket flow in section 3.1 (widget i
 
 ## Risks and rollout
 
-* **Depends on the API auth work.** This builds on the token and WebSocket code from PER-10 and PER-11, and replaces `static/widget.js`. Start after PER-11 is merged to avoid conflicting rewrites.
+* **Depends on the API auth work.** This builds on the token and WebSocket code from PER-10 and PER-11, and replaces the old `widget.js` page script. Start after PER-11 is merged to avoid conflicting rewrites.
 * **XSS on the client's site.** Answers are rendered inside the host page. Keep DOMPurify on every rendered answer and test it with a malicious answer (`<img onerror>`, `<script>`).
 * **Host page conflicts.** A host page with a very high `z-index` element, or a strict Content Security Policy that blocks the widget's origin or `connect-src` to the API, can hide or break the widget. Document the CSP the client must allow: `script-src` and `connect-src` for the widget and API origins (including `wss:`).
 * **Wrong origin behind proxies.** If the same-origin WebSocket check reads the wrong scheme, browsers get refused. `--proxy-headers` on uvicorn fixes this on Cloud Run. Test on the deployed service.
