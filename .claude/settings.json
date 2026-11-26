@@ -1,0 +1,9 @@
+{
+  "model": "sonnet",
+  "effortLevel": "medium",
+  "autoContinueAtUsageLimit": true,
+  "env": {
+    "CLAUDE_CODE_SUBAGENT_MODEL": "haiku",
+    "CLAUDE_CODE_DISABLE_CLAUDE_AI_SKILLS": "1"
+  }
+}
