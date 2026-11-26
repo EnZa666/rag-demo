@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -110,23 +111,43 @@ class Pacer:
 def retry_after_seconds(response: httpx.Response, attempt: int) -> float:
     """Seconds to wait before retrying a 429.
 
-    Honors Retry-After (delta-seconds or HTTP-date); otherwise exponential
-    backoff 2, 4, 8, ... capped at 60s.
+    Honors Retry-After (delta-seconds or HTTP-date), capped at 60s. A
+    non-finite (nan, inf) or negative delta-seconds value is ignored. Without
+    a usable header, exponential backoff 2, 4, 8, ... capped at 60s.
     """
     header = response.headers.get("Retry-After")
     if header:
         header = header.strip()
         try:
-            return min(max(float(header), 0.0), _MAX_BACKOFF_SECONDS)
+            seconds = float(header)
         except ValueError:
-            pass
+            seconds = None
+        if seconds is not None:
+            if math.isfinite(seconds) and seconds >= 0:
+                return min(seconds, _MAX_BACKOFF_SECONDS)
+            return _default_backoff(attempt)
         try:
             when = parsedate_to_datetime(header)
             delta = when.timestamp() - time.time()
             return min(max(delta, 0.0), _MAX_BACKOFF_SECONDS)
         except (TypeError, ValueError, IndexError, OverflowError):
             pass
+    return _default_backoff(attempt)
+
+
+def _default_backoff(attempt: int) -> float:
     return min(2.0 ** (attempt + 1), _MAX_BACKOFF_SECONDS)
+
+
+def non_negative_int(value: str) -> int:
+    """argparse type: an integer >= 0."""
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from None
+    if number < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {number}")
+    return number
 
 
 def load_dataset() -> list[dict]:
@@ -150,7 +171,11 @@ def send_question(
     max_retries: int = DEFAULT_MAX_RETRIES,
     sleep: Callable[[float], None] | None = None,
 ) -> dict:
-    """POST one eval record; on HTTP 429, wait and retry up to max_retries times."""
+    """POST one eval record; on HTTP 429, wait and retry up to max_retries times.
+
+    A negative max_retries is treated as 0 (a single attempt, no retries).
+    """
+    max_retries = max(max_retries, 0)
     payload = {
         "query": record["query"],
         "corpus_id": record["corpus_id"],
@@ -264,7 +289,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--max-retries",
-        type=int,
+        type=non_negative_int,
         default=DEFAULT_MAX_RETRIES,
         help=f"Retries per question on HTTP 429 (default: {DEFAULT_MAX_RETRIES}).",
     )

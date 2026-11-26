@@ -203,6 +203,91 @@ def test_429_gives_up_after_max_retries(eval_module, scripted, monkeypatch, caps
     assert "Total          0/1" in out.out
 
 
+@pytest.mark.parametrize("value", ["-1", "-5"])
+def test_negative_max_retries_rejected_at_parse_time(
+    eval_module, scripted, monkeypatch, capsys, value
+):
+    with pytest.raises(SystemExit) as exc:
+        _run(eval_module, monkeypatch, "--max-retries", value)
+    assert exc.value.code == 2
+    assert "--max-retries" in capsys.readouterr().err
+    assert scripted["sent"] == []
+
+
+def test_non_integer_max_retries_rejected(eval_module, scripted, monkeypatch, capsys):
+    with pytest.raises(SystemExit) as exc:
+        _run(eval_module, monkeypatch, "--max-retries", "abc")
+    assert exc.value.code == 2
+    assert scripted["sent"] == []
+
+
+def test_zero_max_retries_accepted(eval_module, scripted, monkeypatch, capsys):
+    monkeypatch.setattr(eval_module, "load_dataset", lambda: [RECORD])
+    scripted["responses"] = [httpx.Response(429, json={})]
+    _run(eval_module, monkeypatch, "--max-retries", "0")
+    assert len(scripted["sent"]) == 1
+    assert scripted["sleeps"] == []
+    assert "Total          0/1" in capsys.readouterr().out
+
+
+def _mock_client(responses: list[httpx.Response]) -> tuple[httpx.Client, list]:
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return responses.pop(0) if responses else httpx.Response(200, json=OK_BODY)
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), sent
+
+
+def test_send_question_negative_max_retries_makes_one_attempt(eval_module):
+    client, sent = _mock_client([])
+    sleeps: list[float] = []
+    result = eval_module.send_question(
+        client, "http://x", RECORD, max_retries=-3, sleep=sleeps.append
+    )
+    assert result == OK_BODY
+    assert len(sent) == 1
+    assert sleeps == []
+
+
+def test_send_question_negative_max_retries_raises_http_error_not_unbound(eval_module):
+    client, sent = _mock_client([httpx.Response(429, json={})])
+    sleeps: list[float] = []
+    with pytest.raises(httpx.HTTPStatusError):
+        eval_module.send_question(
+            client, "http://x", RECORD, max_retries=-1, sleep=sleeps.append
+        )
+    assert len(sent) == 1
+    assert sleeps == []
+
+
+@pytest.mark.parametrize("header", ["nan", "NaN", "inf", "-inf", "Infinity", "-1", "-0.5"])
+@pytest.mark.parametrize("attempt", [0, 2])
+def test_unusable_retry_after_falls_back_to_default_backoff(eval_module, header, attempt):
+    resp = httpx.Response(429, headers={"Retry-After": header})
+    assert eval_module.retry_after_seconds(resp, attempt) == 2.0 ** (attempt + 1)
+
+
+def test_large_retry_after_is_capped(eval_module):
+    resp = httpx.Response(429, headers={"Retry-After": "1e9"})
+    assert eval_module.retry_after_seconds(resp, 0) == 60.0
+
+
+def test_retry_after_zero_is_honored(eval_module):
+    resp = httpx.Response(429, headers={"Retry-After": "0"})
+    assert eval_module.retry_after_seconds(resp, 0) == 0.0
+
+
+def test_429_with_nan_retry_after_retries_with_backoff(eval_module, scripted, monkeypatch, capsys):
+    monkeypatch.setattr(eval_module, "load_dataset", lambda: [RECORD])
+    scripted["responses"] = [httpx.Response(429, headers={"Retry-After": "nan"}, json={})]
+    _run(eval_module, monkeypatch)
+    assert len(scripted["sent"]) == 2
+    assert scripted["sleeps"] == [2.0]
+    assert "Total          1/1" in capsys.readouterr().out
+
+
 # ── cp1252-safe console output ────────────────────────────────────────────
 
 
