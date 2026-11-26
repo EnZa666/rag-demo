@@ -244,7 +244,7 @@ If your pages send a `Content-Security-Policy` header, allow the widget's origin
 Content-Security-Policy: script-src 'self' https://api.client.com; style-src 'self' https://api.client.com; connect-src 'self' https://api.client.com wss://api.client.com
 ```
 
-With the reverse-proxy setup, `'self'` already covers the widget, its stylesheet and the API, including the `wss:` chat socket: CSP Level 3 defines `'self'` to match `ws:`/`wss:` URLs on the page's own host. Both the example policy above and `'self'` alone were checked in Chromium with a real socket. The widget needs no `'unsafe-inline'`: it sets its positioning through the CSSOM, which CSP does not block.
+With the reverse-proxy setup, `'self'` already covers the widget, its stylesheet and the API, including the `wss:` chat socket: CSP Level 3 defines `'self'` to match `ws:`/`wss:` URLs on the page's own host. `tests/widget_browser/test_widget_csp.py` checks both the example policy above and `'self'` alone in Chromium: the server sends the policy header and the widget opens a real chat socket. The widget needs no `'unsafe-inline'`: it sets its positioning through the CSSOM, which CSP does not block.
 
 ---
 
