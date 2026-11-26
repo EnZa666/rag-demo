@@ -5,8 +5,11 @@
   all: initial !important;
   position: fixed !important;
   z-index: 2147483000 !important;
-  right: 20px !important;
-  bottom: 20px !important;
+  /* Corner and offset from data-position / data-offset, set by the script as
+     custom properties on the host (which `all` does not reset). */
+  right: var(--rw-right, 20px) !important;
+  left: var(--rw-left, auto) !important;
+  bottom: var(--rw-bottom, 20px) !important;
   display: block !important;
 }
 
@@ -69,6 +72,9 @@ button, input { font: inherit; color: inherit; }
   width: min(720px, calc(100vw - 2 * var(--offset)));
   height: min(85vh, 900px, calc(100vh - 2 * var(--offset) - 72px));
 }
+
+/* Bottom-left widgets dock the panel to the left edge instead. */
+.rw[data-position="bottom-left"] .panel { right: auto; left: 0; }
 
 /* Phones: an open panel fills the viewport; no enlarge, no launcher. */
 @media (max-width: 639.98px) {

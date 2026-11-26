@@ -2,6 +2,11 @@
 //
 //   <script type="module" src="/widget/rag-widget.js" data-rag-widget></script>
 //
+// Optional settings on the same tag (PER-18): data-api-url, data-position
+// (bottom-right | bottom-left), data-offset (0-200 px), data-title,
+// data-primary-color (#rgb | #rrggbb), data-greeting, data-slack-join-url.
+// Invalid values fall back to the default with one console warning each.
+//
 // It renders a launcher button into an open shadow root on #rag-widget-root,
 // so host page CSS cannot reach the widget and widget CSS cannot reach the
 // page. A closed widget makes no API calls: it connects on first open.
@@ -20,41 +25,136 @@ const CHAT_ICON =
 const ENLARGE_ICON = svgIcon('M4 10V4h6M20 14v6h-6M4 4l6 6M20 20l-6-6');
 const SHRINK_ICON = svgIcon('M10 4v6H4M14 20v-6h6M4 4l6 6M20 20l-6-6');
 const MINIMISE_ICON = svgIcon('M5 12h14');
-const TITLE = 'Support';
-const GREETING =
+const DEFAULTS = {
+  position: 'bottom-right',
+  offset: 20,
+  title: 'Support',
+  primaryColor: '#1a1a2e',
+};
+const DEFAULT_GREETING =
   "Hello! I'm the Meridian Labs support assistant. Ask me anything about our " +
   "products, HR policies, or IT processes — I'll answer from our official documents " +
   'and show you exactly where the answer came from.';
 
 // Module scripts have no document.currentScript, so the tag is found by its
-// marker attribute.
-const scriptTag = document.querySelector('script[data-rag-widget]');
+// marker attribute. Only one widget per page: the first tag wins.
+const scriptTags = document.querySelectorAll('script[data-rag-widget]');
+const scriptTag = scriptTags[0];
 
 if (!scriptTag) {
   console.warn('rag-widget: no <script data-rag-widget> tag found; widget not started.');
-} else if (document.getElementById(ROOT_ID)) {
-  console.warn('rag-widget: a widget is already on this page; ignoring this one.');
-} else if (document.body) {
-  start();
 } else {
-  document.addEventListener('DOMContentLoaded', start, { once: true });
+  warnExtraTags(scriptTags);
+  // A second tag with a different src loads this module again; it finds the
+  // widget already there and stops (warnExtraTags has already said why).
+  if (!document.getElementById(ROOT_ID)) {
+    const begin = () => start(readSettings(scriptTag));
+    if (document.body) begin();
+    else document.addEventListener('DOMContentLoaded', begin, { once: true });
+  }
 }
 
-function start() {
-  const apiUrl = location.origin;
+function warnExtraTags(tags) {
+  const extras = [...tags].slice(1).filter(t => !t.hasAttribute('data-rag-widget-ignored'));
+  if (extras.length === 0) return;
+  extras.forEach(t => t.setAttribute('data-rag-widget-ignored', ''));
+  console.warn(
+    `rag-widget: only one widget per page; ignoring ${extras.length} extra ` +
+    '<script data-rag-widget> tag(s).',
+  );
+}
+
+// ── Settings from data-* attributes ──────────────────────────────────────────
+// Every value is checked; a bad one falls back to its default with exactly one
+// console warning. Title and greeting are only ever used as text.
+function readSettings(tag) {
+  const warn = (name, value, rule) =>
+    console.warn(`rag-widget: ignoring data-${name}="${value}" (${rule}); using the default.`);
+  const attr = name => tag.getAttribute(`data-${name}`);
+
+  let apiUrl = location.origin;
+  const rawApi = attr('api-url');
+  if (rawApi !== null) {
+    let url = null;
+    try { url = new URL(rawApi.trim()); } catch { /* relative or malformed */ }
+    if (url && /^https?:$/.test(url.protocol) && !url.search && !url.hash &&
+        !url.username && !url.password) {
+      apiUrl = (url.origin + url.pathname).replace(/\/+$/, '');
+    } else {
+      warn('api-url', rawApi, 'must be an absolute http(s) URL without query or fragment');
+    }
+  }
+
+  let position = DEFAULTS.position;
+  const rawPosition = attr('position');
+  if (rawPosition !== null) {
+    if (rawPosition === 'bottom-right' || rawPosition === 'bottom-left') position = rawPosition;
+    else warn('position', rawPosition, 'must be bottom-right or bottom-left');
+  }
+
+  let offset = DEFAULTS.offset;
+  const rawOffset = attr('offset');
+  if (rawOffset !== null) {
+    const n = /^\d{1,3}$/.test(rawOffset.trim()) ? Number(rawOffset.trim()) : NaN;
+    if (n >= 0 && n <= 200) offset = n;
+    else warn('offset', rawOffset, 'must be a whole number of pixels from 0 to 200');
+  }
+
+  let primaryColor = DEFAULTS.primaryColor;
+  const rawColor = attr('primary-color');
+  if (rawColor !== null) {
+    if (/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(rawColor.trim())) primaryColor = rawColor.trim();
+    else warn('primary-color', rawColor, 'must be #rgb or #rrggbb');
+  }
+
+  const text = (name, fallback) => {
+    const raw = attr(name);
+    if (raw === null) return fallback;
+    if (raw.trim()) return raw.trim();
+    warn(name, raw, 'must not be empty');
+    return fallback;
+  };
+
+  let slackJoinUrl = null;
+  const rawSlack = attr('slack-join-url');
+  if (rawSlack !== null) {
+    let url = null;
+    try { url = new URL(rawSlack.trim()); } catch { /* malformed */ }
+    if (url && url.protocol === 'https:') slackJoinUrl = url.href;
+    else warn('slack-join-url', rawSlack, 'must be an https URL');
+  }
+
+  return {
+    apiUrl,
+    position,
+    offset,
+    primaryColor,
+    title: text('title', DEFAULTS.title),
+    greeting: text('greeting', DEFAULT_GREETING),
+    slackJoinUrl,
+  };
+}
+
+function start(settings) {
+  const { apiUrl, position, offset, primaryColor, title, slackJoinUrl } = settings;
+  const greetingText = settings.greeting;
 
   // ── Host element and shadow root ─────────────────────────────────────────
   const host = document.createElement('div');
   host.id = ROOT_ID;
   // Inline !important so host page rules (even !important ones on `*` or
-  // `div`) cannot move or hide the widget.
+  // `div`) cannot move or hide the widget. The corner and offset go in as
+  // custom properties: `all: initial` in :host resets right/left/bottom, so
+  // :host reads them back from these variables (see rag-widget.css).
+  const left = position === 'bottom-left';
   for (const [prop, value] of [
     ['all', 'initial'],
     ['position', 'fixed'],
     ['z-index', '2147483000'],
-    ['right', '20px'],
-    ['bottom', '20px'],
     ['display', 'block'],
+    ['--rw-bottom', `${offset}px`],
+    ['--rw-right', left ? 'auto' : `${offset}px`],
+    ['--rw-left', left ? `${offset}px` : 'auto'],
   ]) {
     host.style.setProperty(prop, value, 'important');
   }
@@ -66,6 +166,9 @@ function start() {
   shadow.appendChild(css);
 
   const root = el('div', 'rw');
+  root.dataset.position = position;
+  root.style.setProperty('--offset', `${offset}px`);
+  root.style.setProperty('--primary', primaryColor);
   shadow.appendChild(root);
 
   // ── Panel ────────────────────────────────────────────────────────────────
@@ -73,12 +176,12 @@ function start() {
   panel.id = 'rw-panel';
   panel.hidden = true;
   panel.setAttribute('role', 'dialog');
-  panel.setAttribute('aria-label', TITLE);
+  panel.setAttribute('aria-label', title);
 
   const header = el('header', 'header');
   const headerTop = el('div', 'header-top');
   const titleEl = el('span', 'title');
-  titleEl.textContent = TITLE;
+  titleEl.textContent = title;
   const statusEl = el('span', 'status');
   statusEl.setAttribute('role', 'status');
   statusEl.textContent = 'Connecting…';
@@ -117,7 +220,7 @@ function start() {
 
   const greeting = el('div', 'message assistant');
   const greetingBubble = el('div', 'bubble');
-  greetingBubble.textContent = GREETING;
+  greetingBubble.textContent = greetingText;
   greeting.appendChild(greetingBubble);
 
   const starterSection = el('div', 'starter-questions');
@@ -142,12 +245,11 @@ function start() {
   form.append(input, sendBtn);
   footer.appendChild(form);
 
-  const slackMeta = document.querySelector('meta[name="slack-join-url"]');
-  if (slackMeta && /^https:\/\//.test(slackMeta.content)) {
+  if (slackJoinUrl) {
     const note = el('p', 'footer-note');
     note.append('Watch escalations arrive in real time → ');
     const link = el('a');
-    link.href = slackMeta.content;
+    link.href = slackJoinUrl;
     link.target = '_blank';
     link.rel = 'noopener';
     link.textContent = 'Join demo Slack workspace';
@@ -243,6 +345,36 @@ function createChat({
   let expiredResends = 0;       // 4401 closes since the last answer
   let reconnectTimer = null;
 
+  // ── Reachability (PER-18) ────────────────────────────────────────────────
+  const STATUS_CONNECTING = 'Connecting…';
+  const STATUS_RETRYING = 'Can\u2019t reach support — retrying…';
+  const STATUS_UNAVAILABLE = 'Chat is unavailable on this site.';
+  // A token request blocked by CORS looks like any network error. So when the
+  // API is on another origin and the very first token request fails that way,
+  // the site is taken to be not allowed: show J-8 and stop retrying.
+  const crossOrigin = new URL(apiUrl).origin !== location.origin;
+  let firstAttempt = true;
+  let unavailable = false;
+
+  // The input is usable only while a socket is open. It is made read-only and
+  // aria-disabled (not `disabled`) so it can still take focus when the panel
+  // opens; Send is disabled. `inputEnabled` is the separate "waiting for an
+  // answer" lock.
+  let connected = false;
+  let inputEnabled = true;
+
+  function syncInput() {
+    input.disabled = !inputEnabled;
+    input.readOnly = !connected;
+    input.setAttribute('aria-disabled', String(!connected || !inputEnabled));
+    sendBtn.disabled = !connected || !inputEnabled;
+  }
+
+  function setConnected(value) {
+    connected = value;
+    syncInput();
+  }
+
   // ── Starter questions per corpus ─────────────────────────────────────────
   const STARTERS = {
     customer_support: [
@@ -336,9 +468,11 @@ function createChat({
   }
 
   function setInputEnabled(enabled) {
-    input.disabled = !enabled;
-    sendBtn.disabled = !enabled;
+    inputEnabled = enabled;
+    syncInput();
   }
+
+  syncInput();
 
   // ── Corpus switcher ───────────────────────────────────────────────────────
   corpusBtns.forEach(btn => {
@@ -372,7 +506,7 @@ function createChat({
   }
 
   function retryLater() {
-    setStatus('Disconnected — reconnecting…', false);
+    setStatus(STATUS_RETRYING, false);
     const delay = Math.min(RETRY_BASE_MS * 2 ** failures, RETRY_MAX_MS);
     failures += 1;
     scheduleConnect(delay);
@@ -393,10 +527,21 @@ function createChat({
   }
 
   async function connect() {
+    if (unavailable) return;
+    setStatus(STATUS_CONNECTING);
+    const first = firstAttempt;
+    firstAttempt = false;
     let token;
     try {
       token = await fetchToken();
     } catch (err) {
+      // fetch() rejects with a TypeError on network errors, CORS included;
+      // HTTP errors (429, 5xx) are thrown by fetchToken as plain Errors.
+      if (first && crossOrigin && err instanceof TypeError) {
+        unavailable = true;
+        setStatus(STATUS_UNAVAILABLE, false);
+        return;
+      }
       retryLater();
       return;
     }
@@ -411,6 +556,7 @@ function createChat({
     sock.onopen = () => {
       if (sock !== ws) return;
       openedAt = Date.now();
+      setConnected(true);
       setStatus('Connected');
       // A message is only still pending here after a 4401 close (the server
       // did not process it), possibly followed by connects that never opened,
@@ -421,13 +567,14 @@ function createChat({
     sock.onclose = (evt) => {
       if (sock !== ws) return;
       ws = null;
+      setConnected(false);
       if (openedAt !== null && Date.now() - openedAt >= STABLE_MS) failures = 0;
 
       if (evt.code === CLOSE_TOKEN_EXPIRED) {
         expiredResends += 1;
         if (expiredResends === 1) {
           // Token expired: get a new one and resend right away.
-          setStatus('Disconnected — reconnecting…', false);
+          setStatus(STATUS_CONNECTING);
           scheduleConnect(0);
           return;
         }
