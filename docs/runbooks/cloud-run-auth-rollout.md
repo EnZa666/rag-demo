@@ -952,6 +952,7 @@ Check `status.traffic` after any later deploy.
 NEW_KEY=$(openssl rand -hex 32)
 gcloud run services update $SERVICE --region $REGION --update-env-vars CHAT_API_KEY=$NEW_KEY
 # or, for the HMAC key:
+# NEW_SECRET=$(openssl rand -hex 32)
 # gcloud run services update $SERVICE --region $REGION --update-env-vars SESSION_TOKEN_SECRET=$NEW_SECRET
 ```
 
