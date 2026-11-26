@@ -627,7 +627,7 @@ Files are grouped by build order. Each group must be complete and locally valida
 
 *   **Proposed Changes**: Single-page HTML file. Loads `widget.js` and `style.css`. Contains: a header with the demo name and the three-option vertical switcher toggle (Customer Support / HR Portal / Internal IT); a chat message area; a text input and send button; a widget footer with the Slack demo workspace join link ("Watch escalations live →"). No external CSS framework; styles are inline or in `style.css`.
 
-#### 40. `static/widget.js` (Create)
+#### 40. `widget.js` (Create; replaced by `static/widget/rag-widget.js` and removed in PER-16)
 
 *   **Proposed Changes**: Vanilla JavaScript. On page load: generates a UUID as `session_id` and stores it in `sessionStorage`; opens a WebSocket to `/ws/{session_id}`; sets `corpus_id` from the active vertical switcher selection. On message send: sends `{"query": input_value, "corpus_id": active_corpus_id}` over the WebSocket; shows a loading state ("Thinking…"). On response: renders the answer text; renders each citation as a chip below the answer showing `"Document Title — Section Name"`; if `refusal: true`, shows the refusal message in a distinct style; if `escalated: true`, shows the escalation confirmation. On vertical switcher change: updates `active_corpus_id`; does not reset the session (the conversation continues with the new corpus).
 

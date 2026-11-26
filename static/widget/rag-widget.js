@@ -179,8 +179,8 @@ function start() {
 }
 
 // ── Chat: token, WebSocket and messages ──────────────────────────────────────
-// The connection logic below is copied from static/widget.js (PER-11) with URLs
-// built from apiUrl; keep the two in step until widget.js is removed.
+// The connection rules below (PER-11: token per connect, resend once after
+// 4401, backoff) are covered by tests/widget_browser/test_widget_reconnect.py.
 function createChat({
   apiUrl, messages, form, input, sendBtn, statusEl, corpusBtns, starterSection, starterChips,
 }) {

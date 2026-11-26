@@ -174,7 +174,7 @@ auth:
 
 ### Clients
 
-* `static/widget.js`: before `connect()`, `POST /auth/session` with `sessionId`, then `new WebSocket(url, ["bearer", token])`. On close code `4401`, get a new token and reconnect, then resend the pending message. On any other close, get a new token before the existing 3-second reconnect.
+* The widget script (`widget.js`, since replaced by `static/widget/rag-widget.js`): before `connect()`, `POST /auth/session` with `sessionId`, then `new WebSocket(url, ["bearer", token])`. On close code `4401`, get a new token and reconnect, then resend the pending message. On any other close, get a new token before the existing 3-second reconnect.
 * `scripts/eval.py`: add `--api-key`, defaulting to env `CHAT_API_KEY`. Send `Authorization: Bearer <key>`. Exit with a clear message if no key is set.
 
 ### ARCHITECTURE.md changes
