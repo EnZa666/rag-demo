@@ -1,27 +1,33 @@
 """FastAPI application.
 
 Routes:
-  GET  /             → static/index.html
+  GET  /             → static/sample.html (sample host page embedding the widget)
+  GET  /widget/{*}   → embeddable widget bundle
   GET  /static/{*}   → static files
   POST /auth/session → short-lived session token for one session_id (no
                        credential; per-IP rate limit)
   POST /chat         → sync HTTP chat (used by eval.py and the widget); requires
                        Authorization: Bearer <CHAT_API_KEY or session token>
   WS   /ws/{session_id} → WebSocket chat; requires subprotocols
-                       ["bearer", <CHAT_API_KEY or session token>]
+                       ["bearer", <CHAT_API_KEY or session token>]; a browser
+                       Origin must be the API's own or in CORS_ALLOWED_ORIGINS
   GET  /health       → SELECT 1 via the shared pool (keeps Supabase warm)
   POST /admin/upload → corpus ingestion (admin key required)
+
+CORS headers are sent only to origins in CORS_ALLOWED_ORIGINS (none if empty).
 """
 from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -44,7 +50,7 @@ from src.api.auth import (
 from src.api.models import ChatRequest, ChatResponse, SessionTokenRequest, SessionTokenResponse
 from src.channels.base import AgentInput
 from src.channels.web import WebChannelAdapter
-from src.config import load_config
+from src.config import load_config, parse_cors_allowed_origins
 from src.escalation.handler import build_escalation_handler
 from src.gateway.router import build_llm
 from src.ingestion.parsers.markdown_parser import MarkdownParser
@@ -116,6 +122,20 @@ limiter = Limiter(key_func=get_remote_address)
 app = FastAPI(title="RAG Demo", lifespan=lifespan)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+# Middleware is fixed when the app is built, but config loads in lifespan, so
+# CORS_ALLOWED_ORIGINS is parsed here too, with the same parser as load_config.
+# An empty list adds no CORS headers at all (same-origin only). Browsers do not
+# apply CORS to WebSockets: /ws checks Origin itself (_ws_origin_allowed).
+_CORS_ALLOWED_ORIGINS = parse_cors_allowed_origins(os.getenv("CORS_ALLOWED_ORIGINS", ""))
+if _CORS_ALLOWED_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_CORS_ALLOWED_ORIGINS,
+        allow_methods=["POST"],
+        allow_headers=["Authorization", "Content-Type"],
+        allow_credentials=False,
+    )
 
 # /widget serves the embeddable widget bundle (copyable to any static host);
 # /static serves the sample host page's own assets. Mount the more specific
@@ -210,15 +230,48 @@ async def chat(request: Request, body: ChatRequest):
     )
 
 
+def _ws_origin_allowed(websocket: WebSocket, allowed: list[str]) -> bool:
+    """Whether the handshake's `Origin` may open a chat socket.
+
+    No `Origin` (a non-browser client, which still needs a credential), the
+    API's own origin, or an origin in `allowed` is accepted. The own origin is
+    built from the scheme and `Host`; behind Cloud Run the scheme comes from
+    `X-Forwarded-Proto`, since TLS ends at Google's front end. A browser cannot
+    set either header on a WebSocket handshake.
+    """
+    origin = websocket.headers.get("origin")
+    if origin is None:
+        return True
+    origin = origin.strip().lower()
+    if origin in allowed:
+        return True
+    host = websocket.headers.get("host", "").strip().lower()
+    if not host:
+        return False
+    proto = websocket.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    if proto not in ("http", "https"):
+        proto = "https" if websocket.url.scheme == "wss" else "http"
+    own = f"{proto}://{host}"
+    default_port = ":443" if proto == "https" else ":80"
+    if own.endswith(default_port):
+        own = own[: -len(default_port)]
+    return origin == own
+
+
 @app.websocket("/ws/{session_id}")
 async def websocket_chat(websocket: WebSocket, session_id: str):
-    """Chat over WebSocket. The credential is checked before `accept()`.
+    """Chat over WebSocket. Origin and credential are checked before `accept()`.
 
     `expires_at` is the session token's expiry (`None` for the API key, which
     never expires). It is checked before each message; once reached, the socket
     closes with 4401 and the graph is not called, so the client can safely
     resend that message on a new connection.
     """
+    if not _ws_origin_allowed(websocket, _app_state["config"].cors_allowed_origins):
+        logger.info("WS /ws rejected: origin not allowed (%r)", websocket.headers.get("origin"))
+        await websocket.close(code=WS_CLOSE_POLICY_VIOLATION)
+        return
+
     try:
         expires_at = authenticate_websocket(websocket.scope.get("subprotocols", []), session_id)
     except WebSocketNotAuthenticated:

@@ -1,14 +1,16 @@
 """API hardening: /admin/upload corpus_id allow-list, /health pool reuse, /chat rate limit,
 /chat API-key auth, session tokens (POST /auth/session, token auth on /chat), and
-credentials and error text on WS /ws (PER-11)."""
+credentials and error text on WS /ws (PER-11), CORS and the /ws Origin check (PER-15)."""
 from __future__ import annotations
 
 import base64
 import hmac
+import importlib
 import json
 import logging
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -691,3 +693,169 @@ def test_widget_bundle_and_sample_assets_are_served(client, path):
     assert resp.status_code == 200
     expected = "text/css" if path.endswith(".css") else "javascript"
     assert expected in resp.headers["content-type"]
+
+
+# ── CORS and the /ws Origin check (PER-15) ───────────────────────────────────
+# The real CORSMiddleware and origin check run; nothing about them is mocked.
+
+CLIENT_ORIGIN = "https://www.client.com"
+OTHER_ORIGIN = "https://evil.example"
+
+
+@pytest.fixture
+def app_with_cors(monkeypatch, app_config):
+    """Rebuild src.api.app with CORS_ALLOWED_ORIGINS set; yields a factory.
+
+    The middleware is added when the module is imported, so each value needs
+    a fresh import. The module is rebuilt without the variable afterwards.
+    """
+
+    def build(value: str | None) -> TestClient:
+        if value is None:
+            monkeypatch.delenv("CORS_ALLOWED_ORIGINS", raising=False)
+        else:
+            monkeypatch.setenv("CORS_ALLOWED_ORIGINS", value)
+        importlib.reload(app_module)
+        app_module._app_state.update(
+            config=app_config, vector_store=MagicMock(), graph=MagicMock()
+        )
+        app_module.limiter.reset()
+        return TestClient(app_module.app)
+
+    yield build
+    monkeypatch.delenv("CORS_ALLOWED_ORIGINS", raising=False)
+    importlib.reload(app_module)
+
+
+def _preflight(client: TestClient, path: str, origin: str, headers: str) -> Any:
+    return client.options(
+        path,
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": headers,
+        },
+    )
+
+
+PREFLIGHTS = [("/auth/session", "content-type"), ("/chat", "authorization,content-type")]
+
+
+@pytest.mark.parametrize("value", [None, ""])
+@pytest.mark.parametrize("path,req_headers", PREFLIGHTS)
+def test_cors_empty_list_sends_no_cors_headers(app_with_cors, clock, value, path, req_headers):
+    """AC-11: no list → no Access-Control-Allow-Origin, for preflight or POST."""
+    client = app_with_cors(value)
+    resp = _preflight(client, path, CLIENT_ORIGIN, req_headers)
+    assert "access-control-allow-origin" not in resp.headers
+    post = client.post("/auth/session", json={"session_id": SID}, headers={"Origin": CLIENT_ORIGIN})
+    assert post.status_code == 200
+    assert not any(h.startswith("access-control-") for h in post.headers)
+
+
+@pytest.mark.parametrize("path,req_headers", PREFLIGHTS)
+def test_cors_listed_origin_gets_headers_others_do_not(app_with_cors, path, req_headers):
+    """AC-11: the listed origin gets the header, other origins do not."""
+    client = app_with_cors(f"{CLIENT_ORIGIN}, https://client.com")
+
+    ok = _preflight(client, path, CLIENT_ORIGIN, req_headers)
+    assert ok.status_code == 200
+    assert ok.headers["access-control-allow-origin"] == CLIENT_ORIGIN
+    assert "POST" in ok.headers["access-control-allow-methods"]
+    allowed_headers = ok.headers["access-control-allow-headers"].lower()
+    assert "authorization" in allowed_headers and "content-type" in allowed_headers
+    assert "access-control-allow-credentials" not in ok.headers
+
+    bad = _preflight(client, path, OTHER_ORIGIN, req_headers)
+    assert "access-control-allow-origin" not in bad.headers
+
+
+def test_cors_actual_post_only_tagged_for_listed_origin(app_with_cors, clock):
+    client = app_with_cors(CLIENT_ORIGIN)
+    ok = client.post("/auth/session", json={"session_id": SID}, headers={"Origin": CLIENT_ORIGIN})
+    assert ok.status_code == 200
+    assert ok.headers["access-control-allow-origin"] == CLIENT_ORIGIN
+    other = client.post("/auth/session", json={"session_id": SID}, headers={"Origin": OTHER_ORIGIN})
+    assert "access-control-allow-origin" not in other.headers
+
+
+def test_bad_cors_value_fails_app_build(app_with_cors):
+    with pytest.raises(ValueError, match="CORS_ALLOWED_ORIGINS"):
+        app_with_cors("*")
+
+
+# TestClient's base URL is http://testserver, so the API's own origin there is
+# http://testserver (or https://testserver behind X-Forwarded-Proto: https).
+WS_ORIGIN_ACCEPTED = {
+    "no Origin": {},
+    "own origin": {"origin": "http://testserver"},
+    "own origin, different case": {"origin": "HTTP://TestServer"},
+    "listed origin": {"origin": CLIENT_ORIGIN},
+    "own https origin behind proxy": {
+        "origin": "https://testserver", "x-forwarded-proto": "https"
+    },
+    "own origin on default port": {"origin": "https://api.client.com",
+                                   "host": "api.client.com:443",
+                                   "x-forwarded-proto": "https"},
+}
+
+WS_ORIGIN_REFUSED = {
+    "other origin": {"origin": OTHER_ORIGIN},
+    "null origin": {"origin": "null"},
+    "own host, wrong scheme behind proxy": {
+        "origin": "http://testserver", "x-forwarded-proto": "https"
+    },
+    "own host, other port": {"origin": "http://testserver:8080"},
+    "listed origin's subdomain": {"origin": "https://evil.www.client.com"},
+    "listed origin with path-like suffix": {"origin": CLIENT_ORIGIN + ".evil.example"},
+}
+
+
+@pytest.mark.parametrize("case", list(WS_ORIGIN_ACCEPTED))
+def test_ws_accepts_allowed_origin(client, app_config, clock, case):
+    """AC-12: no Origin, the API's own origin, or a listed origin opens the socket."""
+    app_config.cors_allowed_origins = [CLIENT_ORIGIN]
+    token = _get_token(client)["token"]
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)):
+        with client.websocket_connect(
+            _ws_url(), subprotocols=["bearer", token], headers=WS_ORIGIN_ACCEPTED[case]
+        ) as ws:
+            assert ws.accepted_subprotocol == "bearer"
+            ws.send_json(QUESTION)
+            assert ws.receive_json()["answer"] == "a"
+
+
+@pytest.mark.parametrize("case", list(WS_ORIGIN_REFUSED))
+def test_ws_refuses_other_origin_before_accept(client, app_config, clock, caplog, case):
+    """AC-12: any other origin is closed before accept (403), even with a valid
+    token, and before the credential is checked."""
+    app_config.cors_allowed_origins = [CLIENT_ORIGIN]
+    token = _get_token(client)["token"]
+    with (
+        patch.object(app_module, "authenticate_websocket", wraps=app_module.authenticate_websocket)
+        as auth,
+        patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph,
+        caplog.at_level(logging.INFO, logger=app_module.__name__),
+    ):
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with client.websocket_connect(
+                _ws_url(), subprotocols=["bearer", token], headers=WS_ORIGIN_REFUSED[case]
+            ):
+                pass
+    assert exc_info.value.code == app_module.WS_CLOSE_POLICY_VIOLATION
+    auth.assert_not_called()
+    graph.assert_not_called()
+    assert "origin not allowed" in caplog.text
+    assert token not in caplog.text
+
+
+def test_ws_refuses_cross_origin_when_list_is_empty(client, app_config, clock):
+    """Same-origin only by default: a listed-looking origin is refused with no list."""
+    assert app_config.cors_allowed_origins == []
+    token = _get_token(client)["token"]
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        with client.websocket_connect(
+            _ws_url(), subprotocols=["bearer", token], headers={"origin": CLIENT_ORIGIN}
+        ):
+            pass
+    assert exc_info.value.code == app_module.WS_CLOSE_POLICY_VIOLATION
