@@ -40,6 +40,8 @@ The agent answers from the right corpus, cites every source it draws on, refuses
 
 ## Architecture
 
+> For the full design — system and sequence diagrams, component breakdown, configuration reference, and extension points — see **[ARCHITECTURE.md](ARCHITECTURE.md)**.
+
 ```
 User query
      │
@@ -172,6 +174,8 @@ scripts/
 static/                       # Plain HTML/CSS/JS chat widget
 config/config.yaml            # Runtime config (no secrets)
 ```
+
+See [ARCHITECTURE.md](ARCHITECTURE.md#4-component-breakdown) for a per-module breakdown.
 
 ---
 
