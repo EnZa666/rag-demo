@@ -6,6 +6,7 @@ Usage:
   python scripts/eval.py --base-url http://localhost:8000
   python scripts/eval.py --trace
   python scripts/eval.py --output eval_results.json
+  python scripts/eval.py --rate 10           # max requests/minute (default: config)
 """
 from __future__ import annotations
 
@@ -15,10 +16,12 @@ import os
 import re
 import sys
 import time
+from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
+import yaml
 
 # Phrases that indicate the LLM refused at generation layer rather than
 # the retrieval pipeline refusing (refusal_triggered=True).
@@ -32,6 +35,98 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 _ROOT = Path(__file__).parent.parent
 _DATASET_PATH = _ROOT / "data" / "eval" / "eval_dataset_v2.json"
+_CONFIG_PATH = _ROOT / "config" / "config.yaml"
+
+# Fallback when config/config.yaml has no rate_limit.requests_per_minute.
+DEFAULT_REQUESTS_PER_MINUTE = 20
+# Pace slightly below the server limit so request start jitter never trips it.
+_PACING_SAFETY = 1.05
+DEFAULT_MAX_RETRIES = 5
+_MAX_BACKOFF_SECONDS = 60.0
+
+
+def make_output_safe(*streams: Any) -> None:
+    """Make text streams replace characters their encoding cannot represent.
+
+    A piped Windows console defaults to cp1252, which has no glyph for the
+    check marks and box-drawing characters printed below; without this,
+    print() raises UnicodeEncodeError and the run crashes.
+    """
+    for stream in streams or (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
+def configured_requests_per_minute(config_path: Path = _CONFIG_PATH) -> int:
+    """Read rate_limit.requests_per_minute from config.yaml, or fall back to 20.
+
+    Reads the YAML directly: src.config.load_config also requires server secrets
+    that the eval client does not need.
+    """
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            raw = yaml.safe_load(f) or {}
+        value = int(raw["rate_limit"]["requests_per_minute"])
+    except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError):
+        return DEFAULT_REQUESTS_PER_MINUTE
+    return value if value > 0 else DEFAULT_REQUESTS_PER_MINUTE
+
+
+def pacing_interval(requests_per_minute: float) -> float:
+    """Minimum seconds between request starts to stay under the rate limit."""
+    if requests_per_minute <= 0:
+        return 0.0
+    return 60.0 / requests_per_minute * _PACING_SAFETY
+
+
+class Pacer:
+    """Spaces calls so consecutive starts are at least `interval` seconds apart."""
+
+    def __init__(
+        self,
+        interval: float,
+        clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], None] | None = None,
+    ) -> None:
+        self.interval = interval
+        # Resolve time.* lazily so tests can monkeypatch the module's time.
+        self._clock = clock or (lambda: time.monotonic())
+        self._sleep = sleep or (lambda s: time.sleep(s))
+        self._last: float | None = None
+
+    def wait(self) -> None:
+        if self._last is not None:
+            remaining = self.interval - (self._clock() - self._last)
+            if remaining > 0:
+                self._sleep(remaining)
+        self._last = self._clock()
+
+
+def retry_after_seconds(response: httpx.Response, attempt: int) -> float:
+    """Seconds to wait before retrying a 429.
+
+    Honors Retry-After (delta-seconds or HTTP-date); otherwise exponential
+    backoff 2, 4, 8, ... capped at 60s.
+    """
+    header = response.headers.get("Retry-After")
+    if header:
+        header = header.strip()
+        try:
+            return min(max(float(header), 0.0), _MAX_BACKOFF_SECONDS)
+        except ValueError:
+            pass
+        try:
+            when = parsedate_to_datetime(header)
+            delta = when.timestamp() - time.time()
+            return min(max(delta, 0.0), _MAX_BACKOFF_SECONDS)
+        except (TypeError, ValueError, IndexError, OverflowError):
+            pass
+    return min(2.0 ** (attempt + 1), _MAX_BACKOFF_SECONDS)
 
 
 def load_dataset() -> list[dict]:
@@ -48,13 +143,30 @@ def auth_headers(api_key: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {api_key}"}
 
 
-def send_question(client: httpx.Client, base_url: str, record: dict) -> dict:
+def send_question(
+    client: httpx.Client,
+    base_url: str,
+    record: dict,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    sleep: Callable[[float], None] | None = None,
+) -> dict:
+    """POST one eval record; on HTTP 429, wait and retry up to max_retries times."""
     payload = {
         "query": record["query"],
         "corpus_id": record["corpus_id"],
         "session_id": f"eval-{record['id']}",
     }
-    resp = client.post(f"{base_url}/chat", json=payload, timeout=60.0)
+    for attempt in range(max_retries + 1):
+        resp = client.post(f"{base_url}/chat", json=payload, timeout=60.0)
+        if resp.status_code != 429 or attempt == max_retries:
+            break
+        delay = retry_after_seconds(resp, attempt)
+        print(
+            f"           rate limited (429); retrying in {delay:.1f}s "
+            f"({attempt + 1}/{max_retries})",
+            file=sys.stderr,
+        )
+        (sleep or time.sleep)(delay)
     resp.raise_for_status()
     return resp.json()
 
@@ -143,7 +255,21 @@ def main() -> None:
         default=os.getenv("CHAT_API_KEY", ""),
         help="API key for POST /chat (default: env CHAT_API_KEY).",
     )
+    parser.add_argument(
+        "--rate",
+        type=float,
+        default=None,
+        help="Max requests per minute to POST /chat (default: rate_limit."
+        "requests_per_minute from config/config.yaml, else 20). 0 disables pacing.",
+    )
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=DEFAULT_MAX_RETRIES,
+        help=f"Retries per question on HTTP 429 (default: {DEFAULT_MAX_RETRIES}).",
+    )
     args = parser.parse_args()
+    make_output_safe()
 
     if not args.api_key:
         print(
@@ -158,14 +284,19 @@ def main() -> None:
 
     dataset = load_dataset()
     print(f"Loaded {len(dataset)} eval records from {_DATASET_PATH}")
-    print(f"Sending to {args.base_url}/chat …\n")
+    rate = configured_requests_per_minute() if args.rate is None else args.rate
+    pacer = Pacer(pacing_interval(rate))
+    print(f"Sending to {args.base_url}/chat at <= {rate:g} requests/minute …\n")
 
     results: list[dict[str, Any]] = []
     with httpx.Client(headers=auth_headers(args.api_key)) as client:
         for i, record in enumerate(dataset, 1):
             print(f"  [{i:2d}/{len(dataset)}] {record['id']}: {record['query'][:55]}…")
             try:
-                response = send_question(client, args.base_url, record)
+                pacer.wait()
+                response = send_question(
+                    client, args.base_url, record, max_retries=args.max_retries
+                )
                 scored = score_record(record, response)
                 results.append(scored)
                 icon = "✓" if scored["pass"] else "✗"
@@ -185,7 +316,6 @@ def main() -> None:
                     "refused": False,
                     "escalated": False,
                 })
-            time.sleep(0.5)
 
     print_table(results)
 
