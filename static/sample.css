@@ -1,0 +1,26 @@
+/* Styles for the fictional Meridian Labs host page. The widget does not use them. */
+*, *::before, *::after { box-sizing: border-box; }
+
+body { margin: 0; font-family: Georgia, "Times New Roman", serif; color: #222;
+       background: #fafaf7; line-height: 1.6; }
+
+.site-header { display: flex; justify-content: space-between; align-items: center;
+               padding: 16px 32px; background: #0f3d3e; color: #fff; }
+.brand { font-weight: 700; font-size: 1.2rem; letter-spacing: .02em; }
+.site-header nav a { color: #e0f2f1; margin-left: 20px; text-decoration: none; }
+
+main { max-width: 960px; margin: 0 auto; padding: 32px; }
+
+.hero { padding: 48px 0; }
+.hero h1 { font-size: 2.4rem; margin: 0 0 12px; color: #0f3d3e; }
+.hero p { font-size: 1.1rem; max-width: 640px; }
+.cta { display: inline-block; margin-top: 12px; padding: 10px 22px; border-radius: 6px;
+       background: #e07a5f; color: #fff; text-decoration: none; }
+
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 20px; }
+.cards article { background: #fff; border: 1px solid #e5e5e0; border-radius: 8px; padding: 20px; }
+.cards h2 { margin-top: 0; font-size: 1.2rem; color: #0f3d3e; }
+
+.pricing { padding: 40px 0 120px; }
+
+.site-footer { text-align: center; padding: 24px; color: #777; font-size: .9rem; }

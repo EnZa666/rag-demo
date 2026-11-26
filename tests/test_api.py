@@ -658,3 +658,36 @@ def test_ws_graph_error_hides_details_but_is_logged(client, clock, caplog):
     assert detail in records[0].getMessage()
     assert records[0].exc_info is not None  # full traceback logged
     assert records[0].exc_info[0] is RuntimeError
+
+
+# ── Sample page and widget bundle (PER-14) ────────────────────────────────────
+
+
+def test_root_serves_sample_page_with_widget_snippet(client):
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/html")
+    assert "Meridian Labs" in resp.text
+    assert (
+        '<script type="module" src="/widget/rag-widget.js" data-rag-widget></script>'
+        in resp.text
+    )
+    # Nothing is loaded from a CDN.
+    assert "cdnjs" not in resp.text
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/widget/rag-widget.js",
+        "/widget/rag-widget.css",
+        "/widget/vendor/marked.esm.js",
+        "/widget/vendor/purify.es.js",
+        "/static/sample.css",
+    ],
+)
+def test_widget_bundle_and_sample_assets_are_served(client, path):
+    resp = client.get(path)
+    assert resp.status_code == 200
+    expected = "text/css" if path.endswith(".css") else "javascript"
+    assert expected in resp.headers["content-type"]

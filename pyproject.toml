@@ -43,6 +43,8 @@ dev = [
     "ruff>=0.6.0",
     "mypy>=1.11.0",
     "types-pyyaml>=6.0",
+    # Browser tests for the embeddable widget (tests/widget_browser)
+    "playwright>=1.49.0",
 ]
 
 [build-system]
