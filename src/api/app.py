@@ -146,8 +146,10 @@ async def health(request: Request):
             await conn.execute("SELECT 1")
         return {"status": "ok", "db": "ok"}
     except Exception as exc:
+        # Log the exception server-side only: the error text can expose hostnames and
+        # connection details, and /health is unauthenticated (keep-alive job).
         logger.error("Health check DB error: %s", exc)
-        return JSONResponse({"status": "ok", "db": "error", "detail": str(exc)}, status_code=200)
+        return JSONResponse({"status": "ok", "db": "error"}, status_code=200)
 
 
 @app.post(

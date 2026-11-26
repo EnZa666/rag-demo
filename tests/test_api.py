@@ -117,14 +117,21 @@ def test_health_uses_shared_pool(client):
     direct_connect.assert_not_called()
 
 
-def test_health_reports_db_error(client):
+def test_health_reports_db_error(client, caplog):
     conn = MagicMock()
     conn.execute = AsyncMock(side_effect=RuntimeError("boom"))
     client.app.state.pool = _fake_pool(conn)
-    resp = client.get("/health")
+    with caplog.at_level(logging.ERROR, logger=app_module.logger.name):
+        resp = client.get("/health")
     assert resp.status_code == 200
-    assert resp.json()["db"] == "error"
-    assert "boom" in resp.json()["detail"]
+    # AC-11: the DB error text is not returned to the (unauthenticated) caller...
+    assert resp.json() == {"status": "ok", "db": "error"}
+    assert "detail" not in resp.json()
+    assert "boom" not in resp.text
+    # ...but it is logged on the server.
+    assert any(
+        r.levelno == logging.ERROR and "boom" in r.getMessage() for r in caplog.records
+    )
 
 
 # ── /chat rate limit ──────────────────────────────────────────────────────────
