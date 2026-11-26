@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import yaml
 from dotenv import load_dotenv
@@ -105,13 +106,71 @@ class AppConfig:
     slack_webhook_url: str = field(repr=False, default="")
     langsmith_api_key: str = field(repr=False, default="")
     langsmith_tracing: bool = False
+    # Browser origins allowed to call the API cross-origin (CORS_ALLOWED_ORIGINS).
+    # Empty means same-origin only.
+    cors_allowed_origins: list[str] = field(default_factory=list)
+
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def parse_cors_allowed_origins(value: str) -> list[str]:
+    """Parse CORS_ALLOWED_ORIGINS: comma-separated `scheme://host[:port]` origins.
+
+    Kept separate from load_config() because the CORS middleware is added when
+    the app is built, before lifespan loads the config; both call this.
+
+    Origins are returned the way browsers send them in the `Origin` header:
+    lowercase, with no default port. An empty value gives an empty list.
+    Raises ValueError for `*`, a path, query, fragment or credentials, or a
+    scheme other than http/https.
+    """
+    origins: list[str] = []
+    for item in value.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if "*" in item:
+            raise ValueError(
+                "CORS_ALLOWED_ORIGINS must list exact origins; '*' is not allowed."
+            )
+        parts = urlsplit(item)
+        try:
+            port = parts.port
+        except ValueError:
+            port = -1
+        if (
+            parts.scheme.lower() not in _DEFAULT_PORTS
+            or not parts.hostname
+            or port == -1
+            or parts.path
+            or parts.query
+            or parts.fragment
+            or "@" in parts.netloc
+        ):
+            raise ValueError(
+                f"CORS_ALLOWED_ORIGINS entry {item!r} is not an origin: use "
+                "scheme://host[:port] with an http or https scheme and no path, "
+                "for example https://www.client.com"
+            )
+        scheme = parts.scheme.lower()
+        host = parts.hostname.lower()
+        if ":" in host:  # IPv6 literal: urlsplit drops the brackets
+            host = f"[{host}]"
+        origin = f"{scheme}://{host}"
+        if port is not None and port != _DEFAULT_PORTS[scheme]:
+            origin += f":{port}"
+        if origin not in origins:
+            origins.append(origin)
+    return origins
 
 
 def load_config(config_path: Path | None = None) -> AppConfig:
     """Load config/config.yaml + .env into AppConfig.
 
     Raises ValueError if any required secret is missing, or if
-    SESSION_TOKEN_SECRET is shorter than MIN_SESSION_TOKEN_SECRET_BYTES.
+    SESSION_TOKEN_SECRET is shorter than MIN_SESSION_TOKEN_SECRET_BYTES, or if
+    CORS_ALLOWED_ORIGINS is not a list of origins (see parse_cors_allowed_origins).
     """
     path = config_path or _ROOT / "config" / "config.yaml"
     with open(path) as f:
@@ -156,4 +215,5 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         slack_webhook_url=os.getenv("SLACK_WEBHOOK_URL", ""),
         langsmith_api_key=os.getenv("LANGSMITH_API_KEY", ""),
         langsmith_tracing=os.getenv("LANGSMITH_TRACING", "false").lower() == "true",
+        cors_allowed_origins=parse_cors_allowed_origins(os.getenv("CORS_ALLOWED_ORIGINS", "")),
     )

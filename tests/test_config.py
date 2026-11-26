@@ -88,3 +88,51 @@ def test_auth_secrets_hidden_from_repr(secrets):
     text = repr(load_config(_REPO_CONFIG))
     assert "chat-key" not in text
     assert "s" * 32 not in text
+
+
+# ── CORS_ALLOWED_ORIGINS (PER-15) ─────────────────────────────────────────────
+
+
+def test_cors_allowed_origins_defaults_to_empty(secrets, monkeypatch):
+    monkeypatch.delenv("CORS_ALLOWED_ORIGINS", raising=False)
+    assert load_config(_REPO_CONFIG).cors_allowed_origins == []
+    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", " , ")
+    assert load_config(_REPO_CONFIG).cors_allowed_origins == []
+
+
+def test_cors_allowed_origins_parsed_like_browser_origins(secrets, monkeypatch):
+    monkeypatch.setenv(
+        "CORS_ALLOWED_ORIGINS",
+        " https://www.client.com, HTTPS://Client.com:443 ,http://localhost:8000,"
+        "https://www.client.com,http://[::1]:8000",
+    )
+    assert load_config(_REPO_CONFIG).cors_allowed_origins == [
+        "https://www.client.com",
+        "https://client.com",
+        "http://localhost:8000",
+        "http://[::1]:8000",
+    ]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "*",
+        "https://www.client.com,*",
+        "https://*.client.com",
+        "https://www.client.com/",
+        "https://www.client.com/api",
+        "https://www.client.com?x=1",
+        "https://www.client.com#x",
+        "www.client.com",
+        "ftp://www.client.com",
+        "https://user:pw@www.client.com",
+        "https://www.client.com:99999",
+        "https://",
+    ],
+)
+def test_cors_allowed_origins_rejects_non_origins(secrets, monkeypatch, value):
+    """AC-13: '*' or a value with a path (or anything but scheme://host[:port])."""
+    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", value)
+    with pytest.raises(ValueError, match="CORS_ALLOWED_ORIGINS"):
+        load_config(_REPO_CONFIG)

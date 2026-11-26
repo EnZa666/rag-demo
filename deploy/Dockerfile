@@ -29,4 +29,7 @@ ENV PORT=8080
 
 EXPOSE 8080
 
-CMD uvicorn src.api.app:app --host 0.0.0.0 --port ${PORT}
+# --proxy-headers: honour X-Forwarded-* from a proxy on the forwarded-allow-ips
+# list (default 127.0.0.1). /ws builds its own origin from X-Forwarded-Proto
+# directly, so the origin check works behind Cloud Run either way.
+CMD uvicorn src.api.app:app --host 0.0.0.0 --port ${PORT} --proxy-headers
