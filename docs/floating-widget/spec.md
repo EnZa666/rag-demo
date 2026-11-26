@@ -81,7 +81,7 @@ The chat is a fixed box that fills the page at `/`. It cannot be put on any othe
 
 * Given: the API is down or still starting.
 * When: a visitor opens the widget.
-* Then: the status line shows "Connecting…", then "Can't reach support — retrying…", and the widget keeps retrying every 3 seconds. The input stays disabled until it connects.
+* Then: the status line shows "Connecting…", then "Can't reach support — retrying…", and the widget keeps retrying, starting at 3 seconds and backing off to at most 60 seconds (the `POST /auth/session` limit is 10 per minute). The input stays disabled until it connects.
 
 ### J-10: Bad settings on the script tag
 
@@ -187,7 +187,7 @@ Switching corpus clears `messages` and `transcript`, as today. Corrupt JSON in s
 
 * The widget connects only when the panel is first opened in a page view, or on page load when the saved state is `compact` or `large`. A closed widget makes no network calls.
 * The token and WebSocket flow is the one in [API auth spec](../api-auth/spec.md) (`POST /auth/session`, subprotocols `["bearer", token]`, `4401` handling), with every URL built from `data-api-url`.
-* A WebSocket error or a failed token request shows the J-9 message and retries every 3 seconds. A token request blocked by CORS cannot be told apart from a network error in the browser. So when the API origin differs from the page origin and the first attempt fails with a network error, show the J-8 message and stop retrying.
+* A WebSocket error or a failed token request shows the J-9 message and retries, starting at 3 seconds and backing off to at most 60 seconds. A token request blocked by CORS cannot be told apart from a network error in the browser. So when the API origin differs from the page origin and the first attempt fails with a network error, show the J-8 message and stop retrying.
 
 ### API changes
 
