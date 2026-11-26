@@ -1,0 +1,26 @@
+{
+  "version": 2,
+  "skills": {
+    "plan": {
+      "source": "owainlewis/blueprint",
+      "commit": "ebbc20587dd4942450fa26cbf02de375781cbd1f",
+      "sourceType": "github",
+      "skillPath": "skills/plan/SKILL.md",
+      "computedHash": "aa7d4f4369597c1a166638ccf269048298fc9a1b9a8194f1d74f2bc2bf4fb734"
+    },
+    "requirements": {
+      "source": "owainlewis/blueprint",
+      "commit": "ebbc20587dd4942450fa26cbf02de375781cbd1f",
+      "sourceType": "github",
+      "skillPath": "skills/requirements/SKILL.md",
+      "computedHash": "4cd002cba4b04a1c5045069a32f5a7bbee8760cbd998e5025ecedac2e6ec8576"
+    },
+    "spec": {
+      "source": "owainlewis/blueprint",
+      "commit": "ebbc20587dd4942450fa26cbf02de375781cbd1f",
+      "sourceType": "github",
+      "skillPath": "skills/spec/SKILL.md",
+      "computedHash": "2c0e2f9047a722df97267c829e0a31e54f38905de8947182ff0d97081144c1df"
+    }
+  }
+}
