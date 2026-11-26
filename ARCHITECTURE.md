@@ -68,7 +68,8 @@ flowchart TD
 
     subgraph API["FastAPI app (src/api/app.py)"]
         WS["WS /ws/{session_id}"]
-        HTTP["POST /chat<br/>Authorization: Bearer CHAT_API_KEY, then<br/>rate limit rate_limit.requests_per_minute (20/min)"]
+        TOKEN["POST /auth/session<br/>rate limit auth.token_requests_per_minute (10/min)<br/>→ session token for one session_id, 30 min"]
+        HTTP["POST /chat<br/>Authorization: Bearer CHAT_API_KEY or session token, then<br/>rate limit rate_limit.requests_per_minute (20/min)"]
         ADAPT["WebChannelAdapter / AgentInput"]
         GRAPH["LangGraph StateGraph<br/>route_intent → retrieve → generate → check"]
     end
@@ -82,6 +83,7 @@ flowchart TD
 
     WIDGET <-->|JSON over WebSocket| WS
     EVAL -->|HTTP JSON| HTTP
+    TOKEN -.->|token signed with SESSION_TOKEN_SECRET| HTTP
     WS --> ADAPT
     HTTP --> GRAPH
     ADAPT --> GRAPH
@@ -133,6 +135,12 @@ sequenceDiagram
     participant L as Chat LLM
     participant S as Escalation handler
 
+    opt Token step, POST /auth/session (the widget and /ws do not use it yet)
+        W->>API: POST /auth/session {session_id}
+        API->>API: Per-IP rate limit, sign token {sid: session_id, exp: now + 1800}
+        API-->>W: {token, expires_at}
+        Note over W,API: The token is accepted on POST /chat for this session_id only
+    end
     User->>W: Type question, choose corpus
     W->>API: {query, corpus_id, transcript}
     API->>API: WebChannelAdapter.normalise() → AgentInput
@@ -170,7 +178,7 @@ sequenceDiagram
     W-->>User: Render answer and sources
 ```
 
-`POST /chat` follows the same path. The only difference is that it builds `AgentInput` directly from the request body (`channel_id="web"`) and creates a `session_id` when none is supplied.
+`POST /chat` follows the same path after its credential check (API key, or a session token whose `sid` equals `body.session_id`; otherwise `401` and the graph is not called). It builds `AgentInput` directly from the request body (`channel_id="web"`). With the API key it creates a `session_id` when none is supplied; with a session token an empty `session_id` is a `401`.
 
 ### 3.2 Graph state machine
 
@@ -243,7 +251,7 @@ Chunk metadata written to `chunks.metadata`: `doc_id`, `corpus_id`, `source_file
 | File | Responsibility | Inputs → outputs | Key dependencies |
 |---|---|---|---|
 | `main.py` | Local dev server. Runs uvicorn on `0.0.0.0:8000` with `reload=True`. | — → HTTP server | `uvicorn` |
-| `src/api/app.py` | FastAPI app. The `lifespan` hook loads config, builds the embedder, vector store, LLM and escalation handler, opens an `AsyncConnectionPool` (max 5, autocommit, `prepare_threshold=0`), stores the pool on `app.state.pool`, runs `AsyncPostgresSaver.setup()` and compiles the graph. Routes: `GET /`, `/static/*`, `GET /health` (`SELECT 1` on the shared pool), `POST /chat` (requires `Authorization: Bearer <CHAT_API_KEY>`, checked with `hmac.compare_digest` by the `require_chat_credential` dependency in `src/api/auth.py`; anything else gets `401 {"detail": "Not authenticated"}` with `WWW-Authenticate: Bearer`. Auth runs before the limit of `rate_limit.requests_per_minute` per client IP is counted, so rejected requests do not use it up), `WS /ws/{session_id}`, `POST /admin/upload` (`X-Admin-Key` compared with `hmac.compare_digest`, `403` on mismatch; returns `400 Invalid corpus_id` unless `corpus_id` is in `corpus.ids`, checked before any path is built or the file is read). | JSON / WebSocket / multipart → `{answer, citations, refusal, escalated, request_id}` | `fastapi`, `slowapi`, `psycopg_pool`, `langgraph-checkpoint-postgres` |
+| `src/api/app.py` | FastAPI app. The `lifespan` hook loads config, builds the embedder, vector store, LLM and escalation handler, opens an `AsyncConnectionPool` (max 5, autocommit, `prepare_threshold=0`), stores the pool on `app.state.pool`, runs `AsyncPostgresSaver.setup()` and compiles the graph. Routes: `GET /`, `/static/*`, `GET /health` (`SELECT 1` on the shared pool), `POST /auth/session` (no credential; body `{"session_id"}` of 1–128 chars from `[A-Za-z0-9-]`, else `422`; returns `{"token", "expires_at"}`, a session token valid for that `session_id` only for `auth.session_token_ttl_seconds`; limited to `auth.token_requests_per_minute` per client IP, read on each request), `POST /chat` (requires `Authorization: Bearer <credential>`, checked by the `require_chat_credential` dependency in `src/api/auth.py`. The credential is either `CHAT_API_KEY`, compared with `hmac.compare_digest`, which keeps the old behaviour of creating a `session_id` when the body has none; or a session token from `POST /auth/session`, which is accepted only when `body.session_id` is set and equals the token's `sid`. Anything else gets `401 {"detail": "Not authenticated"}` with `WWW-Authenticate: Bearer`; the reason is logged at `INFO` without the credential. Auth runs before the limit of `rate_limit.requests_per_minute` per client IP is counted, so rejected requests do not use it up), `WS /ws/{session_id}`, `POST /admin/upload` (`X-Admin-Key` compared with `hmac.compare_digest`, `403` on mismatch; returns `400 Invalid corpus_id` unless `corpus_id` is in `corpus.ids`, checked before any path is built or the file is read). | JSON / WebSocket / multipart → `{answer, citations, refusal, escalated, request_id}` | `fastapi`, `slowapi`, `psycopg_pool`, `langgraph-checkpoint-postgres` |
 | `scripts/ingest.py` | CLI that ingests one corpus folder, or one file with `--file`. `--drop-and-recreate` only prints a warning; you must run the migration yourself. | Markdown files → rows in `chunks` | parser, chunker, embedder, vector store |
 | `scripts/eval.py` | Eval harness. Sends each dataset record to `POST /chat` and scores refusal, escalation and citation behaviour. It also detects refusals worded by the LLM itself. Sends `Authorization: Bearer <key>` and exits before any request if no key is set. Flags: `--api-key` (default env `CHAT_API_KEY`), `--base-url`, `--trace`, `--output`. | `data/eval/eval_dataset_v2.json` → console report + optional JSON | `httpx` |
 
@@ -265,6 +273,8 @@ Chunk metadata written to `chunks.metadata`: `doc_id`, `corpus_id`, `source_file
 
 | Module | Responsibility | Key dependencies |
 |---|---|---|
+| `src/api/session_token.py` | Signs and verifies session tokens with the stdlib only: `base64url(payload) + "." + base64url(HMAC-SHA256(SESSION_TOKEN_SECRET, payload))`, payload `{"sid", "exp"}`. `verify_token` checks the signature (`hmac.compare_digest`), then `exp > now()`, then `sid == session_id`, and raises `InvalidToken` with a log-only reason. `now()` is the module's only clock, so tests can patch it. | stdlib |
+| `src/api/models.py` | Pydantic request and response bodies (`ChatRequest`, `ChatResponse`, `SessionTokenRequest`, `SessionTokenResponse`). | `pydantic` |
 | `src/config.py` | Loads `config/config.yaml` and `.env` into typed `AppConfig` dataclasses. Raises `ValueError` if a required secret is missing. | `pyyaml`, `python-dotenv` |
 | `src/gateway/router.py` | `build_llm()`: uses `ChatOpenAI(base_url=…, api_key=ARK_API_KEY)` when `provider == "openai"` and `api_base_url` is set; otherwise `init_chat_model(model, model_provider, temperature)`. | `langchain-openai`, `langchain` |
 | `src/gateway/cost_tracker.py` | `track_cost` decorator that records token usage, estimated cost and latency on a response. **Defined but not used anywhere in the current code path.** | — |
@@ -292,7 +302,7 @@ Chunk metadata written to `chunks.metadata`: `doc_id`, `corpus_id`, `source_file
 | `static/` | Plain HTML/CSS/JS chat widget. It keeps `session_id` in `sessionStorage`, builds the transcript on the client side, resets it when the corpus changes, and talks over WebSocket. |
 | `deploy/Dockerfile`, `cloudbuild.yaml` | `python:3.12-slim` image running uvicorn on `$PORT` (8080) as a non-root user. Cloud Build pushes it to Artifact Registry for Cloud Run. |
 | `deploy/cloud-scheduler-keepalive.yaml` | Cloud Scheduler job that calls `GET /health` every 72 h so the Supabase project does not pause. |
-| `tests/` | Pytest unit tests for escalation, generation parsing, relevance grading, parsers, retrieval, config loading and the API hardening (`/admin/upload` corpus check, `/health` pool reuse, `/chat` rate limit and API-key auth) and the `eval.py` `--api-key` handling. |
+| `tests/` | Pytest unit tests for escalation, generation parsing, relevance grading, parsers, retrieval, config loading and the API hardening (`/admin/upload` corpus check, `/health` pool reuse, `/chat` rate limit, API-key and session-token auth, `POST /auth/session`) and the `eval.py` `--api-key` handling. `test_auth.py` unit-tests token sign and verify. |
 
 ---
 
@@ -310,7 +320,7 @@ Settings that are not secret live in `config/config.yaml`. Secrets come from the
 | `SUPABASE_DB_URL` | **Yes** | — | psycopg pool for the checkpointer and `/health` (`postgresql://…` URI) |
 | `ADMIN_API_KEY` | **Yes** | — | `X-Admin-Key` check on `POST /admin/upload` |
 | `CHAT_API_KEY` | **Yes** | — | Bearer credential for `POST /chat` (machine clients such as `eval.py`) |
-| `SESSION_TOKEN_SECRET` | **Yes** | — | HMAC key for widget session tokens; at least 32 bytes or `load_config()` fails |
+| `SESSION_TOKEN_SECRET` | **Yes** | — | HMAC key that signs and verifies session tokens (`POST /auth/session`, `POST /chat`); at least 32 bytes or `load_config()` fails |
 | `ARK_API_KEY` | When provider is `openai` | `""` (a `"placeholder"` value is sent if empty) | `ChatOpenAI` and `OpenAIEmbeddings` |
 | `GOOGLE_API_KEY` | When provider is `google_genai` | `""` | Gemini chat model and embeddings |
 | `SLACK_WEBHOOK_URL` | When `escalation.backend: slack` | `""` (startup fails if empty) | `SlackEscalationHandler` |
@@ -338,8 +348,8 @@ The seven required variables are checked by `load_config()`, which raises an err
 | `rate_limit.requests_per_minute` | `20` | Per-IP limit on `POST /chat`, read on each request |
 | `corpus.ids` / `corpus.paths` | three corpora | `ids` is the allow-list for `POST /admin/upload`; `paths` is loaded but not read (the ingest CLI and upload route build `data/corpus/<id>` themselves) |
 | `admin.max_upload_bytes` / `admin.allowed_extensions` | `10485760` / `[".md"]` | Upload limits |
-| `auth.session_token_ttl_seconds` | `1800` | Lifetime of widget session tokens (loaded into `AuthConfig`; not used yet) |
-| `auth.token_requests_per_minute` | `10` | Per-IP limit on the session token endpoint (loaded into `AuthConfig`; not used yet) |
+| `auth.session_token_ttl_seconds` | `1800` | Lifetime of session tokens issued by `POST /auth/session` (`expires_at = now + ttl`) |
+| `auth.token_requests_per_minute` | `10` | Per-IP limit on `POST /auth/session`, read on each request |
 
 ### External services
 
@@ -364,7 +374,9 @@ The seven required variables are checked by `load_config()`, which raises an err
 - **Keyword-based intent routing.** Escalation is detected with a regex, not a classifier. Paraphrases outside the pattern go to retrieval.
 - **The client owns the transcript.** The checkpointer stores state per `session_id`, but each turn starts from the `transcript` the client sends. Server-side history is not used to build prompts, and the LLM sees only the current query.
 - **No streaming.** Responses are sent as one complete JSON message per turn, over both WebSocket and HTTP.
-- **Rate limiting covers HTTP only.** `slowapi` limits `POST /chat`; the WebSocket route has no limit.
+- **Rate limiting covers HTTP only.** `slowapi` limits `POST /chat` and `POST /auth/session`; the WebSocket route has no limit.
+- **Session tokens are not enforced on `/ws` yet.** `POST /auth/session` issues tokens and `POST /chat` accepts them, but `WS /ws/{session_id}` does not check a credential and the widget does not request a token. Both are a separate change ([spec](docs/api-auth/spec.md)).
+- **Token issuing is anonymous.** Anyone can get a token for any well-formed `session_id`. Tokens stop reuse on another session and expire, but abuse is bounded only by the per-IP limits.
 - **Ingestion is slow and not idempotent.** `ingest.py` sleeps 30 s between files, and running it again inserts duplicate rows. Nothing upserts by `doc_id`.
 - **Uploads are not persistent.** `POST /admin/upload` writes the file to the container's ephemeral filesystem.
 - **Unused code and config.** `cost_tracker.track_cost`, `EmailChannelAdapter`, `corpus.paths` and `escalation.demo_workspace_join_url` exist but are not read on the request path. `ragas` and `datasets` are dependencies, but `scripts/eval.py` does its own scoring without them.

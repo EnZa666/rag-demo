@@ -3,8 +3,10 @@
 Routes:
   GET  /             → static/index.html
   GET  /static/{*}   → static files
-  POST /chat         → sync HTTP chat (used by eval.py); requires
-                       Authorization: Bearer <CHAT_API_KEY>
+  POST /auth/session → short-lived session token for one session_id (no
+                       credential; per-IP rate limit)
+  POST /chat         → sync HTTP chat (used by eval.py and the widget); requires
+                       Authorization: Bearer <CHAT_API_KEY or session token>
   WS   /ws/{session_id} → WebSocket chat
   GET  /health       → SELECT 1 via the shared pool (keeps Supabase warm)
   POST /admin/upload → corpus ingestion (admin key required)
@@ -21,7 +23,6 @@ from typing import Any
 from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
@@ -31,7 +32,9 @@ from psycopg_pool import AsyncConnectionPool
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from src.agent.graph import ainvoke_graph, build_graph, invoke_graph
+from src.api import session_token
 from src.api.auth import require_chat_credential, secrets_match
+from src.api.models import ChatRequest, ChatResponse, SessionTokenRequest, SessionTokenResponse
 from src.channels.base import AgentInput
 from src.channels.web import WebChannelAdapter
 from src.config import load_config
@@ -101,22 +104,7 @@ if _STATIC.exists():
     app.mount("/static", StaticFiles(directory=str(_STATIC)), name="static")
 
 
-# ── Chat models ───────────────────────────────────────────────────────────────
-
-class ChatRequest(BaseModel):
-    query: str
-    corpus_id: str = "customer_support"
-    session_id: str = ""
-    transcript: str = ""
-
-
-class ChatResponse(BaseModel):
-    answer: str
-    citations: list[str]
-    refusal: bool
-    escalated: bool
-    request_id: str
-
+# ── Rate limits ───────────────────────────────────────────────────────────────
 
 def _chat_rate_limit() -> str:
     """Rate limit for POST /chat, read from config.rate_limit at request time.
@@ -125,6 +113,11 @@ def _chat_rate_limit() -> str:
     is given a callable that it evaluates on each request.
     """
     return f"{_app_state['config'].rate_limit.requests_per_minute}/minute"
+
+
+def _token_rate_limit() -> str:
+    """Per-IP limit for POST /auth/session, read from config.auth at request time."""
+    return f"{_app_state['config'].auth.token_requests_per_minute}/minute"
 
 
 # ── Routes ────────────────────────────────────────────────────────────────────
@@ -150,6 +143,20 @@ async def health(request: Request):
         # connection details, and /health is unauthenticated (keep-alive job).
         logger.error("Health check DB error: %s", exc)
         return JSONResponse({"status": "ok", "db": "error"}, status_code=200)
+
+
+@app.post("/auth/session", response_model=SessionTokenResponse)
+@limiter.limit(_token_rate_limit)
+async def create_session_token(request: Request, body: SessionTokenRequest):
+    """Issue a token valid for `body.session_id` only, for auth.session_token_ttl_seconds.
+
+    No credential is needed: the widget is public and cannot hold a secret.
+    """
+    config = _app_state["config"]
+    token, expires_at = session_token.sign_token(
+        body.session_id, config.session_token_secret, config.auth.session_token_ttl_seconds
+    )
+    return SessionTokenResponse(token=token, expires_at=expires_at)
 
 
 @app.post(

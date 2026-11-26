@@ -1,8 +1,10 @@
-"""API hardening: /admin/upload corpus_id allow-list, /health pool reuse, /chat rate limit
-and /chat API-key auth."""
+"""API hardening: /admin/upload corpus_id allow-list, /health pool reuse, /chat rate limit,
+/chat API-key auth, and session tokens (POST /auth/session, token auth on /chat)."""
 from __future__ import annotations
 
+import base64
 import hmac
+import json
 import logging
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -12,6 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.api import app as app_module
+from src.api import session_token
 
 ADMIN_KEY = "test-admin-key"
 GRAPH_STATE = {"answer": "a", "citations": [], "request_id": "r"}
@@ -254,3 +257,202 @@ def test_chat_key_never_logged(client, app_config, caplog):
     assert "POST /chat rejected" in caplog.text  # the rejections were logged...
     assert app_config.chat_api_key not in caplog.text  # ...without any credential
     assert wrong not in caplog.text
+
+
+# ── POST /auth/session and session tokens on /chat (PER-10) ───────────────────
+# Sign and verify are never mocked here; only the clock and the graph are.
+
+SID = "widget-session-1"
+T0 = 1_800_000_000
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Injectable clock for the token module: set clock.t to move time."""
+
+    class Clock:
+        t = T0
+
+    monkeypatch.setattr(session_token, "now", lambda: Clock.t)
+    return Clock
+
+
+def _get_token(client, session_id: str = SID) -> dict:
+    resp = client.post("/auth/session", json={"session_id": session_id})
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+@pytest.mark.parametrize("session_id", [SID, "a", "A-z-0-9", "x" * 128])
+def test_session_token_issued(client, app_config, clock, session_id):
+    """AC-1: a token and an expiry ttl seconds ahead, no credential needed."""
+    body = _get_token(client, session_id)
+    assert set(body) == {"token", "expires_at"}
+    assert body["expires_at"] == T0 + app_config.auth.session_token_ttl_seconds == T0 + 1800
+    # The issued token is a real one for that session.
+    session_token.verify_token(body["token"], app_config.session_token_secret, session_id)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"session_id": ""},
+        {"session_id": "x" * 129},
+        {"session_id": "has space"},
+        {"session_id": "under_score"},
+        {"session_id": "../etc"},
+        {"session_id": "a.b"},
+        {"session_id": "café"},
+        {"session_id": "line\nbreak"},
+        {"session_id": "trailing-newline\n"},
+        {"session_id": 123},
+        {},
+    ],
+)
+def test_session_token_rejects_bad_session_id(client, payload):
+    resp = client.post("/auth/session", json=payload)
+    assert resp.status_code == 422
+    assert "token" not in resp.json()
+
+
+def test_session_token_rate_limit_reads_config(app_config):
+    app_module._app_state["config"] = replace(
+        app_config, auth=replace(app_config.auth, token_requests_per_minute=3)
+    )
+    try:
+        assert app_module._token_rate_limit() == "3/minute"
+    finally:
+        app_module._app_state.clear()
+
+
+def test_session_token_rate_limited(client, app_config):
+    """AC-10: with token_requests_per_minute = 2, the third request gets 429."""
+    app_module._app_state["config"] = replace(
+        app_config, auth=replace(app_config.auth, token_requests_per_minute=2)
+    )
+    codes = [
+        client.post("/auth/session", json={"session_id": f"s-{i}"}).status_code
+        for i in range(3)
+    ]
+    assert codes == [200, 200, 429]
+
+
+def test_chat_with_session_token_returns_answer(client, clock):
+    token = _get_token(client)["token"]
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph:
+        resp = client.post(
+            "/chat", json={"query": "hi", "session_id": SID}, headers=bearer(token)
+        )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["answer"] == "a"
+    graph.assert_awaited_once()
+    assert graph.await_args.args[1].session_id == SID
+
+
+def test_chat_with_session_token_just_before_expiry(client, app_config, clock):
+    token = _get_token(client)["token"]
+    clock.t = T0 + app_config.auth.session_token_ttl_seconds - 1
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)):
+        resp = client.post(
+            "/chat", json={"query": "hi", "session_id": SID}, headers=bearer(token)
+        )
+    assert resp.status_code == 200
+
+
+def _tamper_signature(token: str) -> str:
+    payload, sig = token.split(".")
+    return payload + "." + ("A" if sig[0] != "A" else "B") + sig[1:]
+
+
+def _tamper_payload(token: str) -> str:
+    """A payload with a far-off expiry, keeping the original signature."""
+    _, sig = token.split(".")
+    forged = json.dumps({"sid": SID, "exp": T0 + 10**6}, separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(forged).rstrip(b"=").decode() + "." + sig
+
+
+def _bad_token_requests(token: str, ttl: int) -> dict[str, tuple[str, str, int]]:
+    """case → (bearer credential, body session_id, clock time)."""
+    return {
+        "malformed token": ("not-a-token", SID, T0),
+        "malformed token, two dots": (token + ".x", SID, T0),
+        "tampered signature": (_tamper_signature(token), SID, T0),
+        "tampered payload": (_tamper_payload(token), SID, T0),
+        "expired token": (token, SID, T0 + ttl),
+        "long expired token": (token, SID, T0 + ttl + 3600),
+        "token for another session": (token, "widget-session-2", T0),
+        "token with empty session_id": (token, "", T0),
+    }
+
+
+@pytest.mark.parametrize("case", list(_bad_token_requests("a.b", 1)))
+def test_chat_rejects_bad_session_token(client, app_config, clock, case):
+    """AC-8 (token cases): 401 + WWW-Authenticate: Bearer, graph never called."""
+    token = _get_token(client)["token"]
+    credential, session_id, t = _bad_token_requests(
+        token, app_config.auth.session_token_ttl_seconds
+    )[case]
+    clock.t = t
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph:
+        resp = client.post(
+            "/chat", json={"query": "hi", "session_id": session_id}, headers=bearer(credential)
+        )
+    assert resp.status_code == 401
+    assert resp.json() == {"detail": "Not authenticated"}
+    assert resp.headers["WWW-Authenticate"] == "Bearer"
+    graph.assert_not_called()
+
+
+def test_chat_with_api_key_still_creates_session_id(client, app_config):
+    """With the API key, an empty session_id is still replaced by a new one."""
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph:
+        resp = client.post(
+            "/chat", json={"query": "hi", "session_id": ""}, headers=bearer(app_config.chat_api_key)
+        )
+    assert resp.status_code == 200
+    assert graph.await_args.args[1].session_id  # a fresh session_id was created
+
+
+def test_bad_session_token_does_not_use_rate_limit(client, app_config, clock):
+    app_module._app_state["config"] = replace(
+        app_config, rate_limit=replace(app_config.rate_limit, requests_per_minute=2)
+    )
+    token = _get_token(client)["token"]
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)):
+        rejected = [
+            client.post(
+                "/chat", json={"query": "hi", "session_id": "other"}, headers=bearer(token)
+            ).status_code
+            for _ in range(5)
+        ]
+        authed = [
+            client.post(
+                "/chat", json={"query": "hi", "session_id": SID}, headers=bearer(token)
+            ).status_code
+            for _ in range(3)
+        ]
+    assert rejected == [401] * 5
+    assert authed == [200, 200, 429]
+
+
+def test_session_token_never_logged(client, app_config, clock, caplog):
+    """AC-14 (token part): neither issued, rejected nor accepted tokens reach the logs."""
+    caplog.set_level(logging.DEBUG)
+    token = _get_token(client)["token"]
+    tampered = _tamper_signature(token)
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)):
+        ok = client.post("/chat", json={"query": "hi", "session_id": SID}, headers=bearer(token))
+        bad = client.post(
+            "/chat", json={"query": "hi", "session_id": SID}, headers=bearer(tampered)
+        )
+        other = client.post(
+            "/chat", json={"query": "hi", "session_id": "other"}, headers=bearer(token)
+        )
+        clock.t = T0 + app_config.auth.session_token_ttl_seconds
+        expired = client.post(
+            "/chat", json={"query": "hi", "session_id": SID}, headers=bearer(token)
+        )
+    assert [r.status_code for r in (ok, bad, other, expired)] == [200, 401, 401, 401]
+    assert "POST /chat rejected" in caplog.text
+    for secret in (token, tampered, token.split(".")[1], app_config.session_token_secret):
+        assert secret not in caplog.text
