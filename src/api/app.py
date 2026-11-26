@@ -7,7 +7,8 @@ Routes:
                        credential; per-IP rate limit)
   POST /chat         → sync HTTP chat (used by eval.py and the widget); requires
                        Authorization: Bearer <CHAT_API_KEY or session token>
-  WS   /ws/{session_id} → WebSocket chat
+  WS   /ws/{session_id} → WebSocket chat; requires subprotocols
+                       ["bearer", <CHAT_API_KEY or session token>]
   GET  /health       → SELECT 1 via the shared pool (keeps Supabase warm)
   POST /admin/upload → corpus ingestion (admin key required)
 """
@@ -33,7 +34,13 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
 from src.agent.graph import ainvoke_graph, build_graph, invoke_graph
 from src.api import session_token
-from src.api.auth import require_chat_credential, secrets_match
+from src.api.auth import (
+    WS_BEARER_SUBPROTOCOL,
+    WebSocketNotAuthenticated,
+    authenticate_websocket,
+    require_chat_credential,
+    secrets_match,
+)
 from src.api.models import ChatRequest, ChatResponse, SessionTokenRequest, SessionTokenResponse
 from src.channels.base import AgentInput
 from src.channels.web import WebChannelAdapter
@@ -49,6 +56,16 @@ logger = logging.getLogger(__name__)
 
 _ROOT = Path(__file__).parent.parent.parent
 _STATIC = _ROOT / "static"
+
+# WebSocket close codes. 1008 (policy violation) before accept() makes Starlette
+# answer the handshake with 403. 4401 tells the widget to get a new token,
+# reconnect and resend the message the server did not process.
+WS_CLOSE_POLICY_VIOLATION = 1008
+WS_CLOSE_TOKEN_EXPIRED = 4401
+
+# Sent to the client when the graph fails. The exception itself is only logged:
+# its text can expose internals (hosts, SQL, provider errors).
+WS_ERROR_ANSWER = "Sorry, something went wrong. Please try again."
 
 # ── Startup ──────────────────────────────────────────────────────────────────
 
@@ -190,14 +207,32 @@ async def chat(request: Request, body: ChatRequest):
 
 @app.websocket("/ws/{session_id}")
 async def websocket_chat(websocket: WebSocket, session_id: str):
+    """Chat over WebSocket. The credential is checked before `accept()`.
+
+    `expires_at` is the session token's expiry (`None` for the API key, which
+    never expires). It is checked before each message; once reached, the socket
+    closes with 4401 and the graph is not called, so the client can safely
+    resend that message on a new connection.
+    """
+    try:
+        expires_at = authenticate_websocket(websocket.scope.get("subprotocols", []), session_id)
+    except WebSocketNotAuthenticated:
+        await websocket.close(code=WS_CLOSE_POLICY_VIOLATION)
+        return
+
     config = _app_state["config"]
     graph = _app_state["graph"]
     adapter = WebChannelAdapter(session_id=session_id)
 
-    await websocket.accept()
+    # Echo only "bearer", never the credential.
+    await websocket.accept(subprotocol=WS_BEARER_SUBPROTOCOL)
     try:
         while True:
             data = await websocket.receive_json()
+            if expires_at is not None and session_token.is_expired(expires_at):
+                logger.info("WS /ws closed: token expired")
+                await websocket.close(code=WS_CLOSE_TOKEN_EXPIRED, reason="token expired")
+                return
             agent_input = adapter.normalise(data)
             try:
                 state = await ainvoke_graph(graph, agent_input, app_config=config)
@@ -211,9 +246,11 @@ async def websocket_chat(websocket: WebSocket, session_id: str):
                     }
                 )
             except Exception as exc:
-                logger.exception("Graph error: %s", exc)
+                # Log the full exception server-side only, as /health does: the
+                # error text can expose internals to an untrusted browser client.
+                logger.exception("WebSocket graph error: %s", exc)
                 await websocket.send_json(
-                    {"answer": f"Error: {exc}", "citations": [], "refusal": False, "escalated": False, "request_id": ""}
+                    {"answer": WS_ERROR_ANSWER, "citations": [], "refusal": False, "escalated": False, "request_id": ""}
                 )
     except WebSocketDisconnect:
         pass

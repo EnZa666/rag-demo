@@ -63,6 +63,20 @@ def test_sign_then_verify_round_trip():
     verify_token(token, SECRET, SID)  # does not raise
 
 
+def test_verify_returns_expiry():
+    token, expires_at = sign_token(SID, SECRET, TTL)
+    assert verify_token(token, SECRET, SID) == expires_at == T0 + TTL
+
+
+def test_is_expired_matches_verify(clock):
+    """`is_expired` uses the same clock and boundary (`exp > now` is valid)."""
+    exp = T0 + TTL
+    clock.t = exp - 1
+    assert not session_token.is_expired(exp)
+    clock.t = exp
+    assert session_token.is_expired(exp)
+
+
 # ── verify: tampering ─────────────────────────────────────────────────────────
 
 def test_verify_rejects_tampered_payload():

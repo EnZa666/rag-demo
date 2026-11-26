@@ -13,6 +13,9 @@ Only the stdlib is used (no JWT library).
 whose message is the reason, meant for server logs only. The reason never
 contains the token.
 
+`verify_token` returns the token's `exp`, so a caller that keeps a connection
+open (`WS /ws`) can check it again later with `is_expired(exp)`.
+
 `now()` is the only clock this module reads, so tests can move time forward by
 patching it instead of sleeping.
 """
@@ -65,8 +68,16 @@ def sign_token(session_id: str, secret: str, ttl_seconds: int) -> tuple[str, int
     return token, expires_at
 
 
-def verify_token(token: str, secret: str, session_id: str) -> None:
-    """Raise `InvalidToken` unless `token` is valid, unexpired and issued for `session_id`."""
+def is_expired(expires_at: int) -> bool:
+    """True once `now()` reaches `expires_at`: a token is valid while `exp > now()`."""
+    return expires_at <= now()
+
+
+def verify_token(token: str, secret: str, session_id: str) -> int:
+    """Return the token's `exp` (unix seconds).
+
+    Raise `InvalidToken` unless `token` is valid, unexpired and issued for `session_id`.
+    """
     parts = token.split(".")
     if len(parts) != 2:
         raise InvalidToken("malformed token")
@@ -86,7 +97,8 @@ def verify_token(token: str, secret: str, session_id: str) -> None:
     if not isinstance(sid, str) or not isinstance(exp, int) or isinstance(exp, bool):
         raise InvalidToken("malformed payload")
 
-    if exp <= now():
+    if is_expired(exp):
         raise InvalidToken("token expired")
     if not session_id or not hmac.compare_digest(sid.encode(), session_id.encode()):
         raise InvalidToken("session_id mismatch")
+    return exp
