@@ -1,0 +1,383 @@
+# Architecture
+
+This document explains how the RAG Support Agent is built: what each part does, how a request moves through the system, how it is configured, and where to change it. Everything here matches the code in this repository. Where the code and other docs disagree, this document follows the code and notes the gap.
+
+- [1. Overview and design goals](#1-overview-and-design-goals)
+- [2. System architecture](#2-system-architecture)
+- [3. Execution and data flows](#3-execution-and-data-flows)
+- [4. Component breakdown](#4-component-breakdown)
+- [5. Configuration and runtime environment](#5-configuration-and-runtime-environment)
+- [6. Trade-offs and extension points](#6-trade-offs-and-extension-points)
+
+---
+
+## 1. Overview and design goals
+
+The project is a support assistant built on retrieval-augmented generation (RAG). It answers questions from three separate Markdown knowledge bases (`customer_support`, `hr_portal`, `internal_it`). Each answer cites the sources it used. The assistant refuses questions it cannot ground in the documents, and it hands the conversation to a human through Slack when the user asks for one.
+
+There are two main processes:
+
+1. **Offline ingestion.** `scripts/ingest.py` parses the Markdown files, splits them into chunks, embeds each chunk and writes it to a Supabase `pgvector` table.
+2. **Online serving.** A FastAPI app (`src/api/app.py`) runs a LangGraph `StateGraph` for each chat turn. The graph routes the query, retrieves chunks, checks that they are relevant enough, generates an answer, checks for citations, and then returns an answer, a refusal or an escalation.
+
+**Core principles**
+
+| Principle | How it is implemented |
+|---|---|
+| **Corpus isolation** | Every retrieval passes `filter={"corpus_id": ...}`. The `match_chunks` SQL function filters with `metadata @> filter`, so an answer can only come from the corpus the user selected. |
+| **Grounded or nothing** | There are two refusal gates. `grade_relevance` checks similarity scores *before* the LLM call, and `route_confidence` requires at least one citation *after* it. |
+| **Safe hand-off** | An explicit request for a human is detected before retrieval (`route_intent`). The escalation sends a structured payload to the configured handler (Slack or a stub). |
+| **Dependency injection** | Nodes are built by factories (`make_*_node`) that close over `AppConfig`, the LLM, the vector store and the escalation handler. Nodes and routers never read environment variables themselves. |
+| **Pure routing** | Conditional edges (`route_intent`, `grade_relevance`, `route_confidence`) are functions of the state only, so they can be unit tested without the network. |
+| **Swap by config** | The LLM, embedder, vector store and escalation backend are each chosen by a factory that reads `config/config.yaml`. |
+| **Deterministic evals** | The LLM runs at `temperature: 0.0`. `scripts/eval.py` sends a fixed dataset to the HTTP `/chat` endpoint and scores the responses. |
+
+---
+
+## 2. System architecture
+
+```mermaid
+flowchart TD
+    subgraph Ingestion["Offline ingestion (scripts/ingest.py)"]
+        MD["Markdown corpus<br/>data/corpus/{corpus_id}/*.md"]
+        PARSE["MarkdownParser<br/>frontmatter + ## sections"]
+        CHUNK["chunk_document<br/>RecursiveCharacterTextSplitter<br/>2000 chars, 200 overlap"]
+        MD --> PARSE --> CHUNK
+    end
+
+    subgraph Admin["Online ingestion"]
+        UPLOAD["POST /admin/upload<br/>X-Admin-Key, .md only, 10 MB max"]
+    end
+
+    subgraph Providers["Model providers (via factories)"]
+        EMB["Embedder<br/>build_embedder()<br/>OpenAI-compatible (Ark) or Google GenAI"]
+        LLM["Chat LLM<br/>build_llm()<br/>ChatOpenAI or init_chat_model"]
+    end
+
+    subgraph Supabase["Supabase PostgreSQL"]
+        CHUNKS[("chunks table<br/>content, metadata JSONB, embedding vector")]
+        RPC["match_chunks() RPC<br/>cosine similarity + metadata filter"]
+        CKPT[("LangGraph checkpointer tables<br/>AsyncPostgresSaver")]
+        CHUNKS --- RPC
+    end
+
+    subgraph Clients["Clients"]
+        WIDGET["Web widget<br/>static/index.html + widget.js"]
+        EVAL["Eval harness<br/>scripts/eval.py"]
+    end
+
+    subgraph API["FastAPI app (src/api/app.py)"]
+        WS["WS /ws/{session_id}"]
+        HTTP["POST /chat<br/>rate limit 20/min"]
+        ADAPT["WebChannelAdapter / AgentInput"]
+        GRAPH["LangGraph StateGraph<br/>route_intent → retrieve → generate → check"]
+    end
+
+    SLACK["Slack incoming webhook"]
+    STUB["Stub handler (logs)"]
+
+    CHUNK -->|Documents + metadata| EMB
+    UPLOAD --> PARSE
+    EMB -->|add_documents| CHUNKS
+
+    WIDGET <-->|JSON over WebSocket| WS
+    EVAL -->|HTTP JSON| HTTP
+    WS --> ADAPT
+    HTTP --> GRAPH
+    ADAPT --> GRAPH
+
+    GRAPH -->|similarity_search_with_relevance_scores| EMB
+    EMB -->|query embedding| RPC
+    GRAPH -->|system prompt + query| LLM
+    GRAPH <-->|thread_id = session_id| CKPT
+    GRAPH -->|EscalationPayload| SLACK
+    GRAPH -.->|backend: stub| STUB
+```
+
+### Agent graph
+
+This is the exact wiring in `src/agent/graph.py`:
+
+```mermaid
+flowchart LR
+    START((START)) -->|route_intent| RI{intent?}
+    RI -->|escalate| ESC[escalate]
+    RI -->|retrieve| RET[retrieve]
+    RET -->|grade_relevance| GR{relevance?}
+    GR -->|insufficient| REF[refuse]
+    GR -->|sufficient| GEN[generate]
+    GEN --> CC[check_confidence_node]
+    CC -->|route_confidence| RC{citations?}
+    RC -->|uncertain| REF
+    RC -->|confident| END1((END))
+    REF --> END2((END))
+    ESC --> END3((END))
+```
+
+---
+
+## 3. Execution and data flows
+
+### 3.1 Chat turn over WebSocket
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor User
+    participant W as Web widget (widget.js)
+    participant API as FastAPI /ws/{session_id}
+    participant G as LangGraph graph
+    participant VS as SupabaseVectorStore
+    participant E as Embedder
+    participant DB as Supabase (pgvector + checkpointer)
+    participant L as Chat LLM
+    participant S as Escalation handler
+
+    User->>W: Type question, choose corpus
+    W->>API: {query, corpus_id, transcript}
+    API->>API: WebChannelAdapter.normalise() → AgentInput
+    API->>G: ainvoke(initial state, thread_id=session_id)
+    G->>G: route_intent(query, transcript)
+    alt escalation intent
+        G->>S: send(EscalationPayload)
+        S-->>G: EscalationResult (errors are logged and ignored)
+        G-->>API: answer = escalation confirmation, escalation_flag = true
+    else retrieve
+        G->>VS: similarity_search_with_relevance_scores(query, k=5, filter={corpus_id})
+        VS->>E: embed_query(query)
+        E-->>VS: query vector
+        VS->>DB: rpc match_chunks(query_embedding, match_count, filter)
+        DB-->>VS: rows (content, metadata, similarity)
+        VS-->>G: retrieved_chunks
+        G->>G: grade_relevance(scores)
+        alt insufficient
+            G-->>API: refusal message, refusal_triggered = true
+        else sufficient
+            G->>L: SystemMessage(corpus prompt + context) + HumanMessage(query)
+            L-->>G: text ending in "Sources: [...]"
+            G->>G: _parse_response → answer, citations
+            G->>G: check_confidence_node → confidence = max score
+            G->>G: route_confidence(citations)
+            alt no citations
+                G-->>API: refusal message, refusal_triggered = true
+            else citations present
+                G-->>API: answer + citations
+            end
+        end
+    end
+    G->>DB: checkpoint state (AsyncPostgresSaver)
+    API-->>W: {answer, citations, refusal, escalated, request_id}
+    W-->>User: Render answer and sources
+```
+
+`POST /chat` follows the same path. The only difference is that it builds `AgentInput` directly from the request body (`channel_id="web"`) and creates a `session_id` when none is supplied.
+
+### 3.2 Graph state machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> RouteIntent
+    RouteIntent --> Escalate: strong escalation phrase,<br/>or "yes"/"ok" after a refusal offer
+    RouteIntent --> Retrieve: otherwise
+    Retrieve --> GradeRelevance
+    GradeRelevance --> Generate: best score ≥ threshold,<br/>or ≥ 3 chunks ≥ 0.6 × threshold
+    GradeRelevance --> Refuse: no chunks or scores too low
+    Generate --> CheckConfidence
+    CheckConfidence --> Answered: citations non-empty
+    CheckConfidence --> Refuse: citations empty
+    Escalate --> [*]
+    Refuse --> [*]
+    Answered --> [*]
+```
+
+### 3.3 Ingestion
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant CLI as scripts/ingest.py --corpus-id X
+    participant CFG as load_config()
+    participant P as MarkdownParser
+    participant C as chunk_document
+    participant E as Embedder
+    participant VS as SupabaseVectorStore (service role key)
+    participant DB as chunks table
+
+    CLI->>CFG: read config.yaml + .env
+    CLI->>VS: build_vector_store(config, embedder, write=True)
+    loop each *.md in data/corpus/X (sorted)
+        CLI->>P: parse(file)
+        P-->>CLI: ParsedDocument(title, corpus_id, doc_id, sections)
+        CLI->>C: chunk_document(doc)
+        C-->>CLI: Chunk[] (section title prepended to content)
+        CLI->>VS: add_documents(Document[] with metadata)
+        VS->>E: embed_documents(texts)
+        E-->>VS: vectors
+        VS->>DB: insert content, metadata, embedding
+        CLI->>CLI: sleep 30 s between files (rate limit)
+    end
+```
+
+Chunk metadata written to `chunks.metadata`: `doc_id`, `corpus_id`, `source_filename`, `section_title`, `chunk_index`. The `corpus_id` comes from the document's YAML frontmatter key `corpus:`, not from the `--corpus-id` flag. The flag only picks the folder.
+
+### 3.4 Agent state
+
+`AgentState` (`src/agent/state.py`) is the only object passed between nodes:
+
+| Key | Type | Written by |
+|---|---|---|
+| `query`, `channel_id`, `corpus_id`, `session_id`, `transcript` | input | `_build_initial_state` (from `AgentInput`) |
+| `request_id` | `str` (UUID per turn) | `_build_initial_state` |
+| `retrieved_chunks` | `list[dict]` (`text`, `doc_id`, `source_filename`, `section_title`, `similarity_score`) | `retrieve` |
+| `answer`, `citations` | `str \| None`, `list[str]` | `generate`, `refuse`, `escalate` |
+| `confidence` | `float` (max similarity) | `check_confidence_node` |
+| `refusal_triggered` | `bool` | `refuse` |
+| `escalation_flag` | `bool` | `escalate` |
+
+---
+
+## 4. Component breakdown
+
+### Entry points
+
+| File | Responsibility | Inputs → outputs | Key dependencies |
+|---|---|---|---|
+| `main.py` | Local dev server. Runs uvicorn on `0.0.0.0:8000` with `reload=True`. | — → HTTP server | `uvicorn` |
+| `src/api/app.py` | FastAPI app. The `lifespan` hook loads config, builds the embedder, vector store, LLM and escalation handler, opens an `AsyncConnectionPool` (max 5, autocommit, `prepare_threshold=0`), runs `AsyncPostgresSaver.setup()` and compiles the graph. Routes: `GET /`, `/static/*`, `GET /health`, `POST /chat`, `WS /ws/{session_id}`, `POST /admin/upload`. | JSON / WebSocket / multipart → `{answer, citations, refusal, escalated, request_id}` | `fastapi`, `slowapi`, `psycopg`, `psycopg_pool`, `langgraph-checkpoint-postgres` |
+| `scripts/ingest.py` | CLI that ingests one corpus folder, or one file with `--file`. `--drop-and-recreate` only prints a warning; you must run the migration yourself. | Markdown files → rows in `chunks` | parser, chunker, embedder, vector store |
+| `scripts/eval.py` | Eval harness. Sends each dataset record to `POST /chat` and scores refusal, escalation and citation behaviour. It also detects refusals worded by the LLM itself. Flags: `--base-url`, `--trace`, `--output`. | `data/eval/eval_dataset_v2.json` → console report + optional JSON | `httpx` |
+
+### Agent (`src/agent/`)
+
+| File | Responsibility | Inputs → outputs |
+|---|---|---|
+| `graph.py` | `build_graph()` wires the nodes and edges and compiles them with the checkpointer. `invoke_graph` / `ainvoke_graph` build the initial state and use `session_id` as the LangGraph `thread_id`. | deps → compiled graph; `AgentInput` → `AgentState` |
+| `state.py` | `AgentState` TypedDict. The comment marks it as a locked schema. | — |
+| `routing/intent_router.py` | `route_intent`: a regex for strong escalation phrases (for example "human agent", "speak to a person", "talk to HR directly"), plus a short "yes"/"ok" reply when the transcript holds the refusal offer. | state → `"escalate"` \| `"retrieve"` |
+| `nodes/retrieve.py` | `make_retrieve_node`: top-k similarity search filtered by `corpus_id` (`k = retrieval.top_k`). | `query`, `corpus_id` → `retrieved_chunks` |
+| `routing/grade_relevance.py` | `make_grade_relevance`: returns `sufficient` if `max(score) ≥ confidence_threshold`, or if 3 or more chunks score `≥ 0.6 × threshold` (the distributed-fact fallback). | `retrieved_chunks` → `"sufficient"` \| `"insufficient"` |
+| `nodes/generate.py` | `make_generate_node`: builds `[doc_id — section]` context blocks and picks a system prompt for the corpus (Meridian Labs persona). It calls `llm.invoke`, joins list-style content parts, and parses the `Sources:` block into citations. | chunks + query → `answer`, `citations` |
+| `routing/check_confidence.py` | `check_confidence_node` writes `confidence = max(similarity_score)`. `make_route_confidence` routes only on whether citations exist; the confidence value is recorded but not used for routing. | state → `confidence`; state → `"confident"` \| `"uncertain"` |
+| `nodes/refuse.py` | Terminal node. Returns a fixed refusal that offers a support agent and adds the turn to the transcript. | state → `answer`, `refusal_triggered=True` |
+| `nodes/escalate.py` | Terminal node. Builds an `EscalationPayload` (transcript capped at the last 3000 characters) and calls `handler.send()`. Failures are logged and do not reach the user. | state → `answer`, `escalation_flag=True` |
+
+### Supporting packages
+
+| Module | Responsibility | Key dependencies |
+|---|---|---|
+| `src/config.py` | Loads `config/config.yaml` and `.env` into typed `AppConfig` dataclasses. Raises `ValueError` if a required secret is missing. | `pyyaml`, `python-dotenv` |
+| `src/gateway/router.py` | `build_llm()`: uses `ChatOpenAI(base_url=…, api_key=ARK_API_KEY)` when `provider == "openai"` and `api_base_url` is set; otherwise `init_chat_model(model, model_provider, temperature)`. | `langchain-openai`, `langchain` |
+| `src/gateway/cost_tracker.py` | `track_cost` decorator that records token usage, estimated cost and latency on a response. **Defined but not used anywhere in the current code path.** | — |
+| `src/retrieval/embedder.py` | `build_embedder()`: `OpenAIEmbeddings` (custom `base_url`, `dimensions`, `check_embedding_ctx_length=False` for Ark) or `GoogleGenerativeAIEmbeddings`. | `langchain-openai`, `langchain-google-genai` |
+| `src/retrieval/vector_store.py` | `build_vector_store()`: `SupabaseVectorStore` on table `vector_store.table_name` with `query_name="match_chunks"`. Uses the anon key for reads and the service role key when `write=True`. | `supabase`, `langchain-community` |
+| `src/ingestion/parsers/base.py` | `ParsedDocument` dataclass and the `DocumentParser` protocol. | — |
+| `src/ingestion/parsers/markdown_parser.py` | Parses YAML frontmatter (`title`, `corpus`, `doc_id`, …) and splits the body on `## ` headings. Text before the first heading, or a file with no headings, becomes an `Overview` section. | `pyyaml` |
+| `src/ingestion/chunker.py` | Splits each section into chunks with `RecursiveCharacterTextSplitter(2000, 200)` and puts the section title at the start of each chunk. | `langchain-text-splitters` |
+| `src/channels/base.py` | `AgentInput` dataclass and the `ChannelAdapter` protocol. | — |
+| `src/channels/web.py` | `WebChannelAdapter`: turns WebSocket JSON into `AgentInput`. | — |
+| `src/channels/email.py` | `EmailChannelAdapter` stub. **Not mounted in the app.** | — |
+| `src/escalation/handler.py` | `EscalationHandler` protocol and the `build_escalation_handler()` factory (`stub` or `slack`). | — |
+| `src/escalation/slack_handler.py` | Posts Block Kit sections (summary, query, session, time, transcript capped at 2000 characters) to the webhook. Raises `EscalationError` on any status other than 200. | `httpx` |
+| `src/escalation/stub_handler.py` | Logs the payload. Makes no network calls. | — |
+| `src/escalation/types.py` | `EscalationPayload`, `EscalationResult`, `EscalationError`. | — |
+
+### Data, storage and deployment
+
+| Path | Purpose |
+|---|---|
+| `data/corpus/{customer_support,hr_portal,internal_it}/` | 45 synthetic Markdown documents (15 per corpus) with YAML frontmatter. |
+| `data/eval/` | Eval datasets (`eval_dataset.json`, `_v2`, `_v3`, 28 records each) and saved result runs. |
+| `migrations/001_create_chunks_table.sql` | `chunks(id BIGSERIAL, content TEXT, metadata JSONB, embedding vector(768))`, an HNSW cosine index, a GIN index on `metadata`, and the `match_chunks(query_embedding, match_count, filter)` function that returns `1 - (embedding <=> query)` as `similarity`. |
+| `migrations/002_create_checkpointer_tables.sql` | Placeholder only. The app creates the checkpointer tables at startup with `checkpointer.setup()`. |
+| `static/` | Plain HTML/CSS/JS chat widget. It keeps `session_id` in `sessionStorage`, builds the transcript on the client side, resets it when the corpus changes, and talks over WebSocket. |
+| `deploy/Dockerfile`, `cloudbuild.yaml` | `python:3.12-slim` image running uvicorn on `$PORT` (8080) as a non-root user. Cloud Build pushes it to Artifact Registry for Cloud Run. |
+| `deploy/cloud-scheduler-keepalive.yaml` | Cloud Scheduler job that calls `GET /health` every 72 h so the Supabase project does not pause. |
+| `tests/` | Pytest unit tests for escalation, generation parsing, relevance grading, parsers and retrieval. |
+
+---
+
+## 5. Configuration and runtime environment
+
+Settings that are not secret live in `config/config.yaml`. Secrets come from the environment (`.env` is loaded by `src/config.py` through `python-dotenv`). Only `src/config.py` reads `os.environ`; everything else receives an `AppConfig`.
+
+### Environment variables
+
+| Variable | Required | Default | Used by |
+|---|---|---|---|
+| `SUPABASE_URL` | **Yes** | — | Supabase REST client (`vector_store.py`) |
+| `SUPABASE_ANON_KEY` | **Yes** | — | Read-path vector store in the API |
+| `SUPABASE_SERVICE_ROLE_KEY` | **Yes** | — | Write-path vector store in `ingest.py` (bypasses RLS) |
+| `SUPABASE_DB_URL` | **Yes** | — | psycopg pool for the checkpointer and `/health` (`postgresql://…` URI) |
+| `ADMIN_API_KEY` | **Yes** | — | `X-Admin-Key` check on `POST /admin/upload` |
+| `ARK_API_KEY` | When provider is `openai` | `""` (a `"placeholder"` value is sent if empty) | `ChatOpenAI` and `OpenAIEmbeddings` |
+| `GOOGLE_API_KEY` | When provider is `google_genai` | `""` | Gemini chat model and embeddings |
+| `SLACK_WEBHOOK_URL` | When `escalation.backend: slack` | `""` (startup fails if empty) | `SlackEscalationHandler` |
+| `LANGSMITH_API_KEY` | No | `""` | LangSmith tracing |
+| `LANGSMITH_TRACING` | No | `false` | LangSmith tracing; `eval.py --trace` sets it to `true` |
+| `PORT` | No (container only) | `8080` | Dockerfile `CMD` |
+
+The five required variables are checked by `load_config()`, which raises an error if one is missing. Both the API and the ingestion CLI call it, so both need all five.
+
+### `config/config.yaml`
+
+| Key | Current value | Effect |
+|---|---|---|
+| `llm.provider` / `llm.model` | `openai` / `deepseek-v4.1-flash` | Selects the chat model in `build_llm()` |
+| `llm.temperature` | `0.0` | Deterministic generation |
+| `llm.api_base_url` | BytePlus Ark endpoint | Switches to `ChatOpenAI(base_url=…)` |
+| `embedder.provider` / `embedder.model` | `openai` / `skylark-embedding-vision` | Selects the embeddings class |
+| `embedder.dimension` / `embedder.output_dimensionality` | `1024` / `1024` | `output_dimensionality` is passed to the API as `dimensions` |
+| `embedder.api_base_url` | BytePlus Ark endpoint | Custom embeddings endpoint |
+| `vector_store.provider` / `vector_store.table_name` | `supabase` / `chunks` | Vector store factory and table |
+| `vector_store.top_k` | `5` | Loaded but **not read**; retrieval uses `retrieval.top_k` |
+| `retrieval.top_k` | `5` | Chunks per query |
+| `retrieval.confidence_threshold` | `0.25` | Relevance gate; the fallback floor is `0.6 ×` this value (0.15) |
+| `escalation.backend` | `slack` | `stub` or `slack` |
+| `escalation.demo_workspace_join_url` | placeholder URL | Loaded; not used in the server code |
+| `rate_limit.requests_per_minute` | `20` | Loaded, but `/chat` hardcodes `20/minute` |
+| `corpus.ids` / `corpus.paths` | three corpora | Loaded; the ingest CLI and upload route use hardcoded `data/corpus/<id>` paths and choices |
+| `admin.max_upload_bytes` / `admin.allowed_extensions` | `10485760` / `[".md"]` | Upload limits |
+
+### External services
+
+| Service | Role | Protocol |
+|---|---|---|
+| BytePlus Ark (OpenAI-compatible) | Chat LLM and embeddings in the default config | HTTPS (OpenAI API) |
+| Google GenAI (optional) | Alternative LLM and embeddings | HTTPS |
+| Supabase | pgvector store (REST/RPC) and LangGraph checkpointer (direct Postgres) | HTTPS plus PostgreSQL wire |
+| Slack | Escalation destination | Incoming webhook (HTTPS POST) |
+| LangSmith (optional) | Tracing | HTTPS |
+| Google Cloud Run, Cloud Build, Cloud Scheduler | Hosting, image build, keep-alive | — |
+
+---
+
+## 6. Trade-offs and extension points
+
+### Current limitations
+
+- **Embedding dimension does not match the migration.** `001_create_chunks_table.sql` declares `vector(768)` (the old Gemini setting), but the default config embeds at 1024 dimensions. Before ingesting with the current config, change the column and the `match_chunks` signature to `vector(1024)`. Switching embedders always means dropping and recreating the table and ingesting again.
+- **Relevance thresholds are tuned to one model.** `0.25` and the `0.6 ×` floor were tuned for the current embedder and corpus. A different embedding model gives a different score distribution.
+- **Citation gate depends on output format.** `route_confidence` relies on the LLM following the `Sources: [...]` format. If a model ignores it, grounded answers are refused. The citation text is not checked against the retrieved chunks.
+- **Keyword-based intent routing.** Escalation is detected with a regex, not a classifier. Paraphrases outside the pattern go to retrieval.
+- **The client owns the transcript.** The checkpointer stores state per `session_id`, but each turn starts from the `transcript` the client sends. Server-side history is not used to build prompts, and the LLM sees only the current query.
+- **No streaming.** Responses are sent as one complete JSON message per turn, over both WebSocket and HTTP.
+- **Rate limiting covers HTTP only.** `slowapi` limits `POST /chat`; the WebSocket route has no limit. `/health` opens a new psycopg connection on every call.
+- **Ingestion is slow and not idempotent.** `ingest.py` sleeps 30 s between files, and running it again inserts duplicate rows. Nothing upserts by `doc_id`.
+- **The upload route trusts the user's path segment.** `POST /admin/upload` builds `data/corpus/<corpus_id>` from the query parameter without checking it against `corpus.ids`, and the uploaded file is written to the container's ephemeral filesystem.
+- **Unused code and config.** `cost_tracker.track_cost`, `EmailChannelAdapter`, `vector_store.top_k`, `rate_limit.requests_per_minute`, `corpus.paths` and `escalation.demo_workspace_join_url` exist but are not read on the request path. `ragas` and `datasets` are dependencies, but `scripts/eval.py` does its own scoring without them.
+
+### Extension points
+
+| To change… | Seam | What to do |
+|---|---|---|
+| **The chat LLM** | `src/gateway/router.py` → `build_llm()` | Set `llm.provider` / `llm.model` (and `api_base_url` for OpenAI-compatible endpoints). Install the matching `langchain-<provider>` package. Any `BaseChatModel` works. |
+| **The embedding model** | `src/retrieval/embedder.py` → `build_embedder()` | Set `embedder.*`. Add a branch for new providers. Recreate `chunks` with the new dimension and ingest again. |
+| **The vector store** | `src/retrieval/vector_store.py` → `build_vector_store()` | Return any LangChain `VectorStore` that supports `similarity_search_with_relevance_scores(query, k, filter=…)` with scores in [0, 1] and `add_documents`. |
+| **The checkpointer** | `src/api/app.py` `lifespan` → `build_graph(checkpointer=…)` | Pass any `BaseCheckpointSaver`, such as an in-memory saver for local runs. |
+| **Escalation destination** | `src/escalation/handler.py` → `build_escalation_handler()` | Write a class with `send(payload) -> EscalationResult` and add a `backend` value. |
+| **Graph nodes and routing** | `src/agent/graph.py` | Add a node factory under `nodes/` and a pure router under `routing/`, then register them with `add_node` / `add_conditional_edges`. Examples: a re-ranker after `retrieve`, or an LLM grader in place of `grade_relevance`. Changing `AgentState` keys invalidates existing checkpoints. |
+| **Prompts and persona** | `src/agent/nodes/generate.py` → `_SYSTEM_TEMPLATES` | Add or edit one template per `corpus_id`. Keep the `Sources:` contract. |
+| **New document formats** | `src/ingestion/parsers/` (`DocumentParser` protocol) | Add a parser that returns `ParsedDocument`, and select it by file extension in `ingest.py` and `/admin/upload`. |
+| **Chunking strategy** | `src/ingestion/chunker.py` | Change the splitter or its size and overlap, then ingest again. |
+| **New channels** | `src/channels/` (`ChannelAdapter` protocol) | Turn the raw input into `AgentInput` and mount a route in `app.py`. `EmailChannelAdapter` is the template. |
+| **New corpus** | `data/corpus/<id>/`, `config.yaml`, `generate.py`, `ingest.py` | Add the documents with `corpus: <id>` in their frontmatter, add a prompt template, add `<id>` to the `--corpus-id` choices in `ingest.py`, and add a button in `static/index.html`. |
