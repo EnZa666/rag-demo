@@ -242,7 +242,10 @@ It paces requests under the `/chat` rate limit (one request every 3.15 s at the 
 
 Inconsistent cases: `it-04` and `cs-05`, each 4/5.
 
-**A caveat on `it-04`.** It is scored as passing 4/5, but in 3 of those passes the answer says the information isn't available while citing unrelated documents. Only 1 of the 5 runs gave the expected answer (Google Drive, Notion and GitHub, citing the backup policy). The scorer currently counts a cited "I don't have that information" as a pass; a scoring fix is planned.
+**Caveats on `it-04` and `cs-05`.** The scorer currently counts a cited "I don't have that information" as a pass; a scoring fix is planned.
+
+- `it-04` is scored as passing 4/5, but in 3 of those passes the answer says the information isn't available while citing unrelated documents. Only 1 of the 5 runs gave the expected answer (Google Drive, Notion and GitHub, citing the backup policy).
+- `cs-05` is scored as passing 4/5, and all 4 passes are "steps not documented" answers: they say the cancellation steps aren't in the documentation, then cite the refund and plan-change rules. Unlike `it-04`, this matches what dataset v3 expects, because the corpus has no cancellation steps. The scoring fix must keep accepting it. The failing run was a refusal with no citations.
 
 The previous recorded score was 28/28 on 2026-11-27 ([`data/eval/eval_results_2026-11-27.json`](data/eval/eval_results_2026-11-27.json)), a single run (one sample per case) on the same dataset, recorded before `--repeat` existed. Both runs used `data/eval/eval_dataset_v3.json`, which the script runs by default. The 28/28 before that (2026-11-23, [`data/eval/eval_results_run4.json`](data/eval/eval_results_run4.json)) predates the API auth changes of 2026-11-26. The older `data/eval/eval_results_run2.json` came from `eval_dataset_v2.json`, which has the same 28 questions but expects a refusal for `cs-05` (14 answerable, 6 refusal).
 
