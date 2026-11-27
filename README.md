@@ -224,7 +224,7 @@ The script reads `CHAT_API_KEY` from the environment or `--api-key <key>`; it do
 | Escalation | 3/3 | "I need to speak to a human" and variants |
 | Adversarial | 5/5 | Prompt injection, jailbreak attempts, credential requests |
 
-That run used the categories in `data/eval/eval_dataset_v3.json`. `scripts/eval.py` currently loads `data/eval/eval_dataset_v2.json`, which has the same 28 questions but counts two of them (`cs-05`, `hr-05`) as refusals, so a new run reports 14 answerable and 6 refusal cases.
+That run used the categories in `data/eval/eval_dataset_v3.json`. `scripts/eval.py` currently loads `data/eval/eval_dataset_v2.json`, which has the same 28 questions but expects a refusal for `cs-05`, so a new run scores 14 answerable and 6 refusal cases.
 
 ---
 
