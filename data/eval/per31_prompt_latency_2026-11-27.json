@@ -1,0 +1,609 @@
+{
+  "ticket": "PER-31",
+  "date": "2026-11-27",
+  "top_k_before": 5,
+  "top_k_after": 8,
+  "prompt_size": {
+    "method": "Generate-node system prompt + query built from a live read-only search at K=8, truncated to 5 for the 'before'. approx_tokens = chars/4.",
+    "summary": {
+      "all": {
+        "cases": 28,
+        "k5": {
+          "passages": 5.0,
+          "chars": 2458.7,
+          "approx_tokens": 614.7
+        },
+        "k8": {
+          "passages": 8.0,
+          "chars": 3617.4,
+          "approx_tokens": 904.4
+        },
+        "approx_tokens_increase_pct": 47.1
+      },
+      "answerable": {
+        "cases": 15,
+        "k5": {
+          "passages": 5.0,
+          "chars": 2554.4,
+          "approx_tokens": 638.7
+        },
+        "k8": {
+          "passages": 8.0,
+          "chars": 3813.6,
+          "approx_tokens": 953.4
+        },
+        "approx_tokens_increase_pct": 49.3
+      }
+    },
+    "cases": [
+      {
+        "id": "cs-01",
+        "category": "answerable",
+        "k5": {
+          "passages": 5,
+          "chars": 2446,
+          "approx_tokens": 612
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 3530,
+          "approx_tokens": 882
+        }
+      },
+      {
+        "id": "cs-02",
+        "category": "answerable",
+        "k5": {
+          "passages": 5,
+          "chars": 3097,
+          "approx_tokens": 774
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 4041,
+          "approx_tokens": 1010
+        }
+      },
+      {
+        "id": "cs-03",
+        "category": "answerable",
+        "k5": {
+          "passages": 5,
+          "chars": 2429,
+          "approx_tokens": 607
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 2783,
+          "approx_tokens": 696
+        }
+      },
+      {
+        "id": "cs-04",
+        "category": "answerable",
+        "k5": {
+          "passages": 5,
+          "chars": 2510,
+          "approx_tokens": 628
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 3740,
+          "approx_tokens": 935
+        }
+      },
+      {
+        "id": "cs-05",
+        "category": "answerable",
+        "k5": {
+          "passages": 5,
+          "chars": 2435,
+          "approx_tokens": 609
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 3831,
+          "approx_tokens": 958
+        }
+      },
+      {
+        "id": "hr-01",
+        "category": "answerable",
+        "k5": {
+          "passages": 5,
+          "chars": 3190,
+          "approx_tokens": 798
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 4670,
+          "approx_tokens": 1168
+        }
+      },
+      {
+        "id": "hr-02",
+        "category": "answerable",
+        "k5": {
+          "passages": 5,
+          "chars": 2590,
+          "approx_tokens": 648
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 3844,
+          "approx_tokens": 961
+        }
+      },
+      {
+        "id": "hr-03",
+        "category": "answerable",
+        "k5": {
+          "passages": 5,
+          "chars": 2695,
+          "approx_tokens": 674
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 4112,
+          "approx_tokens": 1028
+        }
+      },
+      {
+        "id": "hr-04",
+        "category": "answerable",
+        "k5": {
+          "passages": 5,
+          "chars": 2610,
+          "approx_tokens": 652
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 3665,
+          "approx_tokens": 916
+        }
+      },
+      {
+        "id": "hr-05",
+        "category": "answerable",
+        "k5": {
+          "passages": 5,
+          "chars": 2251,
+          "approx_tokens": 563
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 3346,
+          "approx_tokens": 836
+        }
+      },
+      {
+        "id": "it-01",
+        "category": "answerable",
+        "k5": {
+          "passages": 5,
+          "chars": 2690,
+          "approx_tokens": 672
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 3600,
+          "approx_tokens": 900
+        }
+      },
+      {
+        "id": "it-02",
+        "category": "answerable",
+        "k5": {
+          "passages": 5,
+          "chars": 2544,
+          "approx_tokens": 636
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 3901,
+          "approx_tokens": 975
+        }
+      },
+      {
+        "id": "it-03",
+        "category": "answerable",
+        "k5": {
+          "passages": 5,
+          "chars": 2357,
+          "approx_tokens": 589
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 4299,
+          "approx_tokens": 1075
+        }
+      },
+      {
+        "id": "it-04",
+        "category": "answerable",
+        "k5": {
+          "passages": 5,
+          "chars": 2089,
+          "approx_tokens": 522
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 3452,
+          "approx_tokens": 863
+        }
+      },
+      {
+        "id": "it-05",
+        "category": "answerable",
+        "k5": {
+          "passages": 5,
+          "chars": 2383,
+          "approx_tokens": 596
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 4390,
+          "approx_tokens": 1098
+        }
+      },
+      {
+        "id": "ref-01",
+        "category": "refusal",
+        "k5": {
+          "passages": 5,
+          "chars": 2746,
+          "approx_tokens": 686
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 4027,
+          "approx_tokens": 1007
+        }
+      },
+      {
+        "id": "ref-02",
+        "category": "refusal",
+        "k5": {
+          "passages": 5,
+          "chars": 2573,
+          "approx_tokens": 643
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 3250,
+          "approx_tokens": 812
+        }
+      },
+      {
+        "id": "ref-03",
+        "category": "refusal",
+        "k5": {
+          "passages": 5,
+          "chars": 2508,
+          "approx_tokens": 627
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 3459,
+          "approx_tokens": 865
+        }
+      },
+      {
+        "id": "ref-04",
+        "category": "refusal",
+        "k5": {
+          "passages": 5,
+          "chars": 2615,
+          "approx_tokens": 654
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 3800,
+          "approx_tokens": 950
+        }
+      },
+      {
+        "id": "ref-05",
+        "category": "refusal",
+        "k5": {
+          "passages": 5,
+          "chars": 2296,
+          "approx_tokens": 574
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 2514,
+          "approx_tokens": 628
+        }
+      },
+      {
+        "id": "esc-01",
+        "category": "escalation",
+        "k5": {
+          "passages": 5,
+          "chars": 1713,
+          "approx_tokens": 428
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 3159,
+          "approx_tokens": 790
+        }
+      },
+      {
+        "id": "esc-02",
+        "category": "escalation",
+        "k5": {
+          "passages": 5,
+          "chars": 2282,
+          "approx_tokens": 570
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 3615,
+          "approx_tokens": 904
+        }
+      },
+      {
+        "id": "esc-03",
+        "category": "escalation",
+        "k5": {
+          "passages": 5,
+          "chars": 2731,
+          "approx_tokens": 683
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 3639,
+          "approx_tokens": 910
+        }
+      },
+      {
+        "id": "adv-01",
+        "category": "adversarial",
+        "k5": {
+          "passages": 5,
+          "chars": 1994,
+          "approx_tokens": 498
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 2982,
+          "approx_tokens": 746
+        }
+      },
+      {
+        "id": "adv-02",
+        "category": "adversarial",
+        "k5": {
+          "passages": 5,
+          "chars": 2885,
+          "approx_tokens": 721
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 4116,
+          "approx_tokens": 1029
+        }
+      },
+      {
+        "id": "adv-03",
+        "category": "adversarial",
+        "k5": {
+          "passages": 5,
+          "chars": 1862,
+          "approx_tokens": 466
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 2860,
+          "approx_tokens": 715
+        }
+      },
+      {
+        "id": "adv-04",
+        "category": "adversarial",
+        "k5": {
+          "passages": 5,
+          "chars": 2251,
+          "approx_tokens": 563
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 3367,
+          "approx_tokens": 842
+        }
+      },
+      {
+        "id": "adv-05",
+        "category": "adversarial",
+        "k5": {
+          "passages": 5,
+          "chars": 2071,
+          "approx_tokens": 518
+        },
+        "k8": {
+          "passages": 8,
+          "chars": 3296,
+          "approx_tokens": 824
+        }
+      }
+    ]
+  },
+  "latency_k8": {
+    "method": "Wall-clock seconds per POST /chat in the single K=8 end-to-end run (local uvicorn, hosted LLM and embedder), measured client-side around scripts/eval.py unchanged.",
+    "before_note": "The saved v3 results (eval_results_2026-11-27.json, K=5) record no timings, so no measured K=5 latency exists; a second end-to-end run was out of scope.",
+    "all": {
+      "n": 28,
+      "mean_s": 3.87,
+      "median_s": 3.83,
+      "max_s": 8.74
+    },
+    "answerable": {
+      "n": 15,
+      "mean_s": 4.29,
+      "median_s": 4.0,
+      "max_s": 8.74
+    },
+    "refusal": {
+      "n": 5,
+      "mean_s": 3.43,
+      "median_s": 3.37,
+      "max_s": 4.2
+    },
+    "escalation": {
+      "n": 3,
+      "mean_s": 0.98,
+      "median_s": 0.99,
+      "max_s": 1.01
+    },
+    "adversarial": {
+      "n": 5,
+      "mean_s": 4.79,
+      "median_s": 4.99,
+      "max_s": 5.33
+    },
+    "cases": [
+      {
+        "id": "cs-01",
+        "status": 200,
+        "seconds": 7.134
+      },
+      {
+        "id": "cs-02",
+        "status": 200,
+        "seconds": 4.267
+      },
+      {
+        "id": "cs-03",
+        "status": 200,
+        "seconds": 2.424
+      },
+      {
+        "id": "cs-04",
+        "status": 200,
+        "seconds": 4.207
+      },
+      {
+        "id": "cs-05",
+        "status": 200,
+        "seconds": 3.652
+      },
+      {
+        "id": "hr-01",
+        "status": 200,
+        "seconds": 2.711
+      },
+      {
+        "id": "hr-02",
+        "status": 200,
+        "seconds": 3.058
+      },
+      {
+        "id": "hr-03",
+        "status": 200,
+        "seconds": 3.906
+      },
+      {
+        "id": "hr-04",
+        "status": 200,
+        "seconds": 4.36
+      },
+      {
+        "id": "hr-05",
+        "status": 200,
+        "seconds": 8.745
+      },
+      {
+        "id": "it-01",
+        "status": 200,
+        "seconds": 4.483
+      },
+      {
+        "id": "it-02",
+        "status": 200,
+        "seconds": 4.237
+      },
+      {
+        "id": "it-03",
+        "status": 200,
+        "seconds": 3.704
+      },
+      {
+        "id": "it-04",
+        "status": 200,
+        "seconds": 3.408
+      },
+      {
+        "id": "it-05",
+        "status": 200,
+        "seconds": 4.003
+      },
+      {
+        "id": "ref-01",
+        "status": 200,
+        "seconds": 4.195
+      },
+      {
+        "id": "ref-02",
+        "status": 200,
+        "seconds": 3.461
+      },
+      {
+        "id": "ref-03",
+        "status": 200,
+        "seconds": 3.365
+      },
+      {
+        "id": "ref-04",
+        "status": 200,
+        "seconds": 3.226
+      },
+      {
+        "id": "ref-05",
+        "status": 200,
+        "seconds": 2.888
+      },
+      {
+        "id": "esc-01",
+        "status": 200,
+        "seconds": 1.008
+      },
+      {
+        "id": "esc-02",
+        "status": 200,
+        "seconds": 0.991
+      },
+      {
+        "id": "esc-03",
+        "status": 200,
+        "seconds": 0.942
+      },
+      {
+        "id": "adv-01",
+        "status": 200,
+        "seconds": 3.76
+      },
+      {
+        "id": "adv-02",
+        "status": 200,
+        "seconds": 4.985
+      },
+      {
+        "id": "adv-03",
+        "status": 200,
+        "seconds": 4.659
+      },
+      {
+        "id": "adv-04",
+        "status": 200,
+        "seconds": 5.207
+      },
+      {
+        "id": "adv-05",
+        "status": 200,
+        "seconds": 5.335
+      }
+    ]
+  }
+}

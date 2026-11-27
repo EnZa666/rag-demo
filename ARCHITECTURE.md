@@ -377,7 +377,7 @@ The seven required variables are checked by `load_config()`, which raises an err
 | `embedder.dimension` / `embedder.output_dimensionality` | `1024` / `1024` | `output_dimensionality` is passed to the API as `dimensions` |
 | `embedder.api_base_url` | BytePlus Ark endpoint | Custom embeddings endpoint |
 | `vector_store.provider` / `vector_store.table_name` | `supabase` / `chunks` | Vector store factory and table |
-| `retrieval.top_k` | `5` | Chunks per query (the only `top_k` setting) |
+| `retrieval.top_k` | `8` | Chunks per query (the only `top_k` setting). 8 is the smallest K with stable recall in the PER-30 retrieval eval (PER-31). |
 | `retrieval.confidence_threshold` | `0.25` | Relevance gate; the fallback floor is `0.6 ×` this value (0.15) |
 | `escalation.backend` | `slack` | `stub` or `slack` |
 | `escalation.demo_workspace_join_url` | placeholder URL | Loaded; not used in the server code |
