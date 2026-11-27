@@ -1,8 +1,10 @@
-"""scripts/eval.py: --api-key handling (PER-8), rate-limit pacing / 429 retry, cp1252-safe output."""
+"""scripts/eval.py: --api-key handling (PER-8), rate-limit pacing / 429 retry, cp1252-safe output,
+dataset selection (PER-25)."""
 from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import os
 import subprocess
 import sys
@@ -52,8 +54,16 @@ def transport(eval_module, monkeypatch):
         return real_client(transport=httpx.MockTransport(handler), **kwargs)
 
     monkeypatch.setattr(eval_module.httpx, "Client", client_factory)
-    monkeypatch.setattr(eval_module, "load_dataset", lambda: [RECORD])
+    _stub_dataset(eval_module, monkeypatch, [RECORD])
     return sent
+
+
+def _stub_dataset(eval_module, monkeypatch, records: list[dict]) -> None:
+    """Replace the dataset file with in-memory records (no file read)."""
+    monkeypatch.setattr(
+        eval_module, "load_dataset",
+        lambda *_a, **_k: eval_module.Dataset(Path("stub.json"), "test", records),
+    )
 
 
 def _run(eval_module, monkeypatch, *argv: str) -> None:
@@ -153,7 +163,7 @@ def test_pacer_sleeps_only_the_remaining_interval(eval_module):
 
 
 def test_main_paces_requests_from_rate_flag(eval_module, scripted, monkeypatch):
-    monkeypatch.setattr(eval_module, "load_dataset", lambda: _records(3))
+    _stub_dataset(eval_module, monkeypatch, _records(3))
     _run(eval_module, monkeypatch, "--rate", "30")
     assert len(scripted["sent"]) == 3
     # Two waits between three requests, each >= 60/30 s.
@@ -162,7 +172,7 @@ def test_main_paces_requests_from_rate_flag(eval_module, scripted, monkeypatch):
 
 
 def test_main_pacing_defaults_to_config_rate(eval_module, scripted, monkeypatch):
-    monkeypatch.setattr(eval_module, "load_dataset", lambda: _records(2))
+    _stub_dataset(eval_module, monkeypatch, _records(2))
     _run(eval_module, monkeypatch)
     assert scripted["sleeps"] == [pytest.approx(eval_module.pacing_interval(20))]
 
@@ -171,7 +181,7 @@ def test_main_pacing_defaults_to_config_rate(eval_module, scripted, monkeypatch)
 
 
 def test_429_retry_honors_retry_after_seconds(eval_module, scripted, monkeypatch, capsys):
-    monkeypatch.setattr(eval_module, "load_dataset", lambda: [RECORD])
+    _stub_dataset(eval_module, monkeypatch, [RECORD])
     scripted["responses"] = [httpx.Response(429, headers={"Retry-After": "7"}, json={})]
     _run(eval_module, monkeypatch)
     assert len(scripted["sent"]) == 2
@@ -186,7 +196,7 @@ def test_429_retry_honors_retry_after_http_date(eval_module):
 
 
 def test_429_without_retry_after_uses_exponential_backoff(eval_module, scripted, monkeypatch):
-    monkeypatch.setattr(eval_module, "load_dataset", lambda: [RECORD])
+    _stub_dataset(eval_module, monkeypatch, [RECORD])
     scripted["responses"] = [httpx.Response(429, json={}) for _ in range(3)]
     _run(eval_module, monkeypatch)
     assert len(scripted["sent"]) == 4
@@ -194,7 +204,7 @@ def test_429_without_retry_after_uses_exponential_backoff(eval_module, scripted,
 
 
 def test_429_gives_up_after_max_retries(eval_module, scripted, monkeypatch, capsys):
-    monkeypatch.setattr(eval_module, "load_dataset", lambda: [RECORD])
+    _stub_dataset(eval_module, monkeypatch, [RECORD])
     scripted["responses"] = [httpx.Response(429, json={}) for _ in range(10)]
     _run(eval_module, monkeypatch, "--max-retries", "2")
     assert len(scripted["sent"]) == 3
@@ -222,7 +232,7 @@ def test_non_integer_max_retries_rejected(eval_module, scripted, monkeypatch, ca
 
 
 def test_zero_max_retries_accepted(eval_module, scripted, monkeypatch, capsys):
-    monkeypatch.setattr(eval_module, "load_dataset", lambda: [RECORD])
+    _stub_dataset(eval_module, monkeypatch, [RECORD])
     scripted["responses"] = [httpx.Response(429, json={})]
     _run(eval_module, monkeypatch, "--max-retries", "0")
     assert len(scripted["sent"]) == 1
@@ -280,7 +290,7 @@ def test_retry_after_zero_is_honored(eval_module):
 
 
 def test_429_with_nan_retry_after_retries_with_backoff(eval_module, scripted, monkeypatch, capsys):
-    monkeypatch.setattr(eval_module, "load_dataset", lambda: [RECORD])
+    _stub_dataset(eval_module, monkeypatch, [RECORD])
     scripted["responses"] = [httpx.Response(429, headers={"Retry-After": "nan"}, json={})]
     _run(eval_module, monkeypatch)
     assert len(scripted["sent"]) == 2
@@ -335,3 +345,159 @@ def test_print_table_under_piped_cp1252_subprocess():
     assert proc.returncode == 0, proc.stderr.decode("cp1252", "replace")
     assert "Total          1/2" in proc.stdout.decode("cp1252")
     assert b"? done" in proc.stderr
+
+
+# ── Dataset selection (PER-25) ────────────────────────────────────────────────
+
+_REPO_ROOT = Path(__file__).parent.parent
+
+
+@pytest.fixture
+def ok_transport(eval_module, monkeypatch):
+    """Mock /chat transport that does NOT stub load_dataset, so real files are read."""
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=OK_BODY)
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        eval_module.httpx, "Client",
+        lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
+    )
+    monkeypatch.setenv("CHAT_API_KEY", "k")
+    return sent
+
+
+def _write_dataset(path: Path, items, version="9.9") -> Path:
+    path.write_text(json.dumps({"version": version, "items": items}), encoding="utf-8")
+    return path
+
+
+def test_default_dataset_is_v3(eval_module):
+    assert eval_module.DEFAULT_DATASET_PATH == _REPO_ROOT / "data" / "eval" / "eval_dataset_v3.json"
+    assert eval_module.resolve_dataset_path(None) == eval_module.DEFAULT_DATASET_PATH
+    loaded = eval_module.load_dataset()
+    assert loaded.version == "3.0"
+    assert len(loaded.items) == 28
+    assert loaded.describe() == {
+        "path": "data/eval/eval_dataset_v3.json", "version": "3.0", "cases": 28,
+    }
+
+
+def test_main_runs_v3_by_default(eval_module, ok_transport, monkeypatch, capsys):
+    _run(eval_module, monkeypatch, "--rate", "0")
+    assert len(ok_transport) == 28
+    out = capsys.readouterr().out
+    assert "Dataset: data/eval/eval_dataset_v3.json (version 3.0, 28 cases)" in out
+
+
+def test_dataset_flag_loads_another_file(eval_module, ok_transport, monkeypatch, capsys, tmp_path):
+    path = _write_dataset(tmp_path / "mine.json", [dict(RECORD, id="x1"), dict(RECORD, id="x2")])
+    _run(eval_module, monkeypatch, "--rate", "0", "--dataset", str(path))
+    assert len(ok_transport) == 2
+    assert [json.loads(r.content)["session_id"] for r in ok_transport] == ["eval-x1", "eval-x2"]
+    assert f"Dataset: {path.resolve()} (version 9.9, 2 cases)" in capsys.readouterr().out
+
+
+def test_dataset_flag_relative_path_resolves_from_cwd(eval_module, ok_transport, monkeypatch, capsys, tmp_path):
+    _write_dataset(tmp_path / "rel.json", [RECORD])
+    monkeypatch.chdir(tmp_path)
+    _run(eval_module, monkeypatch, "--rate", "0", "--dataset", "rel.json")
+    assert len(ok_transport) == 1
+    assert eval_module.resolve_dataset_path("rel.json") == tmp_path.resolve() / "rel.json"
+
+
+def test_dataset_flag_accepts_plain_list_without_version(eval_module, ok_transport, monkeypatch, capsys, tmp_path):
+    path = tmp_path / "list.json"
+    path.write_text(json.dumps([RECORD]), encoding="utf-8")
+    _run(eval_module, monkeypatch, "--rate", "0", "--dataset", str(path))
+    assert "(version unknown, 1 cases)" in capsys.readouterr().out
+
+
+def test_missing_dataset_gives_clear_error(eval_module, ok_transport, monkeypatch, capsys, tmp_path):
+    missing = tmp_path / "nope.json"
+    with pytest.raises(SystemExit) as exc:
+        _run(eval_module, monkeypatch, "--dataset", str(missing))
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "Eval dataset not found" in err and "nope.json" in err
+    assert ok_transport == []
+
+
+@pytest.mark.parametrize(
+    "content, message",
+    [
+        ("{not json", "is not valid JSON"),
+        ("[]", "has no cases"),
+        ('{"version": "1", "items": []}', "has no cases"),
+        ('{"cases": [1]}', "has no cases"),
+        ('"text"', "has no cases"),
+        ("[1]", "case 1 is not a JSON object"),
+        ('[{"id": "a", "query": "q"}]', "case 1 (a) is missing corpus_id"),
+    ],
+)
+def test_invalid_dataset_gives_clear_error(
+    eval_module, ok_transport, monkeypatch, capsys, tmp_path, content, message
+):
+    path = tmp_path / "bad.json"
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        _run(eval_module, monkeypatch, "--dataset", str(path))
+    assert exc.value.code == 2
+    assert message in capsys.readouterr().err
+    assert ok_transport == []
+
+
+def test_dataset_error_reported_before_missing_key(eval_module, monkeypatch, capsys, tmp_path):
+    monkeypatch.delenv("CHAT_API_KEY", raising=False)
+    with pytest.raises(SystemExit):
+        _run(eval_module, monkeypatch, "--dataset", str(tmp_path / "nope.json"))
+    assert "Eval dataset not found" in capsys.readouterr().err
+
+
+def test_results_file_records_dataset(eval_module, ok_transport, monkeypatch, tmp_path):
+    out = tmp_path / "results.json"
+    _run(eval_module, monkeypatch, "--rate", "0", "--output", str(out))
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert saved["dataset"] == {
+        "path": "data/eval/eval_dataset_v3.json", "version": "3.0", "cases": 28,
+    }
+    assert len(saved["results"]) == 28
+    assert {r["id"] for r in saved["results"]} == {
+        r["id"] for r in eval_module.load_dataset().items
+    }
+
+
+def test_results_file_records_custom_dataset(eval_module, ok_transport, monkeypatch, tmp_path):
+    path = _write_dataset(tmp_path / "mine.json", [RECORD], version="2.0")
+    out = tmp_path / "results.json"
+    _run(eval_module, monkeypatch, "--rate", "0", "--dataset", str(path), "--output", str(out))
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert saved["dataset"] == {"path": str(path.resolve()), "version": "2.0", "cases": 1}
+
+
+def test_help_says_how_relative_dataset_paths_resolve(eval_module, monkeypatch, capsys):
+    with pytest.raises(SystemExit):
+        _run(eval_module, monkeypatch, "--help")
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "eval_dataset_v3.json" in help_text
+    assert "relative PATH resolves from the current directory" in help_text
+
+
+def test_full_v3_run_at_default_rate_stays_under_20_per_minute(eval_module, scripted, monkeypatch):
+    """28 cases at the default rate: no 60 s window holds more than 20 request starts."""
+    records = eval_module.load_dataset().items
+    _stub_dataset(eval_module, monkeypatch, records)
+    _run(eval_module, monkeypatch)
+    sleeps = scripted["sleeps"]
+    assert len(scripted["sent"]) == 28
+    assert len(sleeps) == 27  # one wait between consecutive starts
+    starts = [0.0]
+    for s in sleeps:
+        starts.append(starts[-1] + s)
+    for i, t in enumerate(starts):
+        assert sum(1 for u in starts[i:] if u - t < 60.0) <= 20
+    # Minimum wall time for the run, with instant replies: 27 gaps of 3.15 s.
+    assert starts[-1] == pytest.approx(27 * 60 / 20 * 1.05)

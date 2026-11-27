@@ -2,6 +2,7 @@
 
 Usage:
   python scripts/eval.py                      # key from env CHAT_API_KEY
+  python scripts/eval.py --dataset data/eval/eval_dataset_v2.json
   python scripts/eval.py --api-key <key>
   python scripts/eval.py --base-url http://localhost:8000
   python scripts/eval.py --trace
@@ -19,7 +20,7 @@ import sys
 import time
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 import httpx
 import yaml
@@ -35,7 +36,8 @@ _GENERATION_REFUSAL_RE = re.compile(
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 _ROOT = Path(__file__).parent.parent
-_DATASET_PATH = _ROOT / "data" / "eval" / "eval_dataset_v2.json"
+# The dataset the published README score is measured on.
+DEFAULT_DATASET_PATH = _ROOT / "data" / "eval" / "eval_dataset_v3.json"
 _CONFIG_PATH = _ROOT / "config" / "config.yaml"
 
 # Fallback when config/config.yaml has no rate_limit.requests_per_minute.
@@ -150,14 +152,79 @@ def non_negative_int(value: str) -> int:
     return number
 
 
-def load_dataset() -> list[dict]:
-    if not _DATASET_PATH.exists():
-        print(f"Eval dataset not found: {_DATASET_PATH}", file=sys.stderr)
-        sys.exit(1)
-    with open(_DATASET_PATH) as f:
-        raw = json.load(f)
-    # Dataset may be a plain list or wrapped in {"items": [...]}
-    return raw["items"] if isinstance(raw, dict) else raw
+class DatasetError(Exception):
+    """The eval dataset file is missing or isn't a valid dataset."""
+
+
+class Dataset(NamedTuple):
+    path: Path
+    version: str | None
+    items: list[dict]
+
+    def describe(self) -> dict[str, Any]:
+        """What ran, as recorded in the results file."""
+        return {
+            "path": display_path(self.path),
+            "version": self.version,
+            "cases": len(self.items),
+        }
+
+
+def display_path(path: Path) -> str:
+    """The path relative to the repo root when it is inside it, else absolute."""
+    resolved = path.resolve()
+    try:
+        return resolved.relative_to(_ROOT.resolve()).as_posix()
+    except ValueError:
+        return str(resolved)
+
+
+def resolve_dataset_path(value: str | None) -> Path:
+    """--dataset value -> path. Relative paths resolve from the current directory."""
+    if value is None:
+        return DEFAULT_DATASET_PATH
+    return Path(value).expanduser().resolve()
+
+
+_REQUIRED_FIELDS = ("id", "query", "corpus_id")
+
+
+def load_dataset(path: Path = DEFAULT_DATASET_PATH) -> Dataset:
+    """Read and validate an eval dataset: a list of cases, or {"items": [...]}.
+
+    Raises DatasetError if the file is missing, isn't JSON, or has no cases,
+    or a case lacks a string id, query or corpus_id.
+    """
+    if not path.is_file():
+        raise DatasetError(f"Eval dataset not found: {path}")
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise DatasetError(f"Eval dataset {path} is not valid JSON: {exc}") from None
+
+    version = None
+    if isinstance(raw, dict):
+        items = raw.get("items")
+        if raw.get("version") is not None:
+            version = str(raw["version"])
+    else:
+        items = raw
+    if not isinstance(items, list) or not items:
+        raise DatasetError(
+            f"Eval dataset {path} has no cases: expected a non-empty JSON list, "
+            'or an object with a non-empty "items" list.'
+        )
+    for n, item in enumerate(items, 1):
+        if not isinstance(item, dict):
+            raise DatasetError(f"Eval dataset {path}: case {n} is not a JSON object.")
+        missing = [k for k in _REQUIRED_FIELDS if not isinstance(item.get(k), str) or not item[k]]
+        if missing:
+            raise DatasetError(
+                f"Eval dataset {path}: case {n} ({item.get('id', 'no id')}) "
+                f"is missing {', '.join(missing)}."
+            )
+    return Dataset(path=path, version=version, items=items)
 
 
 def auth_headers(api_key: str) -> dict[str, str]:
@@ -276,6 +343,14 @@ def main() -> None:
     parser.add_argument("--trace", action="store_true", help="Enable LangSmith tracing.")
     parser.add_argument("--output", default=None, help="Save results to JSON file.")
     parser.add_argument(
+        "--dataset",
+        default=None,
+        metavar="PATH",
+        help="Eval dataset JSON file to run (default: "
+        "data/eval/eval_dataset_v3.json in the repo). A relative PATH resolves "
+        "from the current directory, not the repo root.",
+    )
+    parser.add_argument(
         "--api-key",
         default=os.getenv("CHAT_API_KEY", ""),
         help="API key for POST /chat (default: env CHAT_API_KEY).",
@@ -296,6 +371,18 @@ def main() -> None:
     args = parser.parse_args()
     make_output_safe()
 
+    try:
+        loaded = load_dataset(resolve_dataset_path(args.dataset))
+    except DatasetError as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(2)
+    dataset = loaded.items
+    info = loaded.describe()
+    print(
+        f"Dataset: {info['path']} (version {info['version'] or 'unknown'}, "
+        f"{info['cases']} cases)"
+    )
+
     if not args.api_key:
         print(
             "No API key. Pass --api-key <key> or set CHAT_API_KEY; "
@@ -307,8 +394,6 @@ def main() -> None:
     if args.trace:
         os.environ["LANGSMITH_TRACING"] = "true"
 
-    dataset = load_dataset()
-    print(f"Loaded {len(dataset)} eval records from {_DATASET_PATH}")
     rate = configured_requests_per_minute() if args.rate is None else args.rate
     pacer = Pacer(pacing_interval(rate))
     print(f"Sending to {args.base_url}/chat at <= {rate:g} requests/minute …\n")
@@ -347,7 +432,7 @@ def main() -> None:
     if args.output:
         out_path = Path(args.output)
         with open(out_path, "w") as f:
-            json.dump(results, f, indent=2)
+            json.dump({"dataset": info, "results": results}, f, indent=2)
         print(f"\nResults saved to {out_path}")
 
 
