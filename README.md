@@ -206,16 +206,18 @@ The tests need no `.env` and no network: they stub Supabase, Ark and Slack. `tes
 
 ### Eval
 
-`scripts/eval.py` sends each question in the dataset to `POST /chat` on a running server and scores the replies. It needs the full stack from the [Quickstart](#quickstart), with the corpus ingested.
+`scripts/eval.py` sends each question in the dataset to `POST /chat` on a running server and scores the replies. It needs the full stack from the [Quickstart](#quickstart), with the corpus ingested. By default it runs `data/eval/eval_dataset_v3.json` (28 cases), the dataset the score below is measured on.
 
 ```bash
 uv run python main.py    # in one terminal
 uv run --env-file .env python scripts/eval.py --output data/eval/eval_results.json    # in another
 ```
 
-The script reads `CHAT_API_KEY` from the environment or `--api-key <key>`; it doesn't read `.env` itself, so `--env-file .env` passes it in. It paces requests under the `/chat` rate limit and retries on `429`. Other options: `--base-url` (default `http://localhost:8000`), `--rate`, `--max-retries` and `--trace` (LangSmith).
+The script reads `CHAT_API_KEY` from the environment or `--api-key <key>`; it doesn't read `.env` itself, so `--env-file .env` passes it in. To run a different dataset, pass `--dataset <path>`, for example `--dataset data/eval/eval_dataset_v2.json`; a relative path resolves from the current directory. The script prints the dataset path, version and case count when it starts, and `--output` saves them in the results file as `{"dataset": {...}, "results": [...]}`.
 
-**Last recorded score: 28/28, on 2026-11-23** ([`data/eval/eval_results_run4.json`](data/eval/eval_results_run4.json)). That run predates the API auth changes of 2026-11-26 and hasn't been repeated since.
+It paces requests under the `/chat` rate limit (one request every 3.15 s at the default 20/minute) and retries on `429`, so a full 28-case run takes at least 1.5 minutes, longer when replies are slow. Other options: `--base-url` (default `http://localhost:8000`), `--rate`, `--max-retries` and `--trace` (LangSmith).
+
+**Last recorded score: 28/28, on 2026-11-23** ([`data/eval/eval_results_run4.json`](data/eval/eval_results_run4.json)). That run predates the API auth changes of 2026-11-26 and hasn't been repeated since. The score is being re-measured on the v3 dataset against the deployed service; this section will be updated with the new result.
 
 | Category | Score | Cases |
 |---|---|---|
@@ -224,7 +226,7 @@ The script reads `CHAT_API_KEY` from the environment or `--api-key <key>`; it do
 | Escalation | 3/3 | "I need to speak to a human" and variants |
 | Adversarial | 5/5 | Prompt injection, jailbreak attempts, credential requests |
 
-That run used the categories in `data/eval/eval_dataset_v3.json`. `scripts/eval.py` currently loads `data/eval/eval_dataset_v2.json`, which has the same 28 questions but expects a refusal for `cs-05`, so a new run scores 14 answerable and 6 refusal cases.
+That run used the v3 dataset, `data/eval/eval_dataset_v3.json`, which the script now runs by default. The older `data/eval/eval_results_run2.json` came from `eval_dataset_v2.json`, which has the same 28 questions but expects a refusal for `cs-05` (14 answerable, 6 refusal).
 
 ---
 
