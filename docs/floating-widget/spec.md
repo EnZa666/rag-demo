@@ -166,7 +166,7 @@ Only one widget per page. A second tag is ignored, with a console warning.
 
 Transitions: launcher click `closed → compact`; enlarge `compact → large`; shrink `large → compact`; minimise `compact|large → closed`; `Esc`: `large → compact`, `compact → closed`. The launcher is hidden while the panel is open on phones, and shown otherwise.
 
-Accessibility: the launcher is a `<button>` with `aria-label="Open chat"` and `aria-expanded`. The panel is a `role="dialog"` with `aria-label` set to the title. Focus moves to the input on open and back to the launcher on close. All buttons have labels and work with the keyboard.
+Accessibility: the launcher is a `<button>` with `aria-label="Open chat"` and `aria-expanded`. While a reply is unread (J-5), its label is `"Open chat (new reply)"`, so screen-reader users learn about the reply that the dot shows visually; opening the panel clears both. The panel is a `role="dialog"` with `aria-label` set to the title. Focus moves to the input on open and back to the launcher on close. All buttons have labels and work with the keyboard.
 
 ### State in `sessionStorage`
 

@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -71,6 +72,15 @@ class _Handler(SimpleHTTPRequestHandler):
                 if base.resolve() in target.parents:
                     return str(target)
         return str(STATIC / "__not_found__")
+
+    def end_headers(self) -> None:
+        # `/?csp=<policy>` serves the sample page with that Content-Security-Policy
+        # header, sent by the server so the browser really enforces it (a page
+        # made by page.route counts as public and may not open local sockets).
+        query = parse_qs(urlsplit(self.path).query)
+        if urlsplit(self.path).path == "/" and "csp" in query:
+            self.send_header("Content-Security-Policy", query["csp"][0])
+        super().end_headers()
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path.startswith("/ws/") and "websocket" in self.headers.get("Upgrade", "").lower():
