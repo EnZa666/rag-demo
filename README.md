@@ -15,7 +15,7 @@ How it works:
 - **Corpus routing.** Retrieval is filtered to the chosen corpus, so a VPN question never pulls HR policy.
 - **Two-gate refusal.** The pipeline refuses before generation when retrieval scores are too low, and after generation when the answer has no citations.
 - **Escalation.** A request for a human posts a structured message to Slack instead of inventing a resolution.
-- **Evaluation.** `scripts/eval.py` scores the agent against a hand-curated set of 28 answerable, refusal, escalation and adversarial cases (see [Tests and eval](#tests-and-eval)).
+- **Evaluation.** `scripts/eval.py` scores the agent against a hand-curated set of 28 answerable, refusal, escalation and adversarial cases, and reports pass rates over repeated runs (see [Tests and eval](#tests-and-eval)).
 
 | Layer | Technology |
 |---|---|
@@ -213,11 +213,23 @@ uv run python main.py    # in one terminal
 uv run --env-file .env python scripts/eval.py --output data/eval/eval_results.json    # in another
 ```
 
-The script reads `CHAT_API_KEY` from the environment or `--api-key <key>`; it doesn't read `.env` itself, so `--env-file .env` passes it in. To run a different dataset, pass `--dataset <path>`, for example `--dataset data/eval/eval_dataset_v2.json`; a relative path resolves from the current directory. The script prints the dataset path, version and case count when it starts, and `--output` saves them in the results file as `{"dataset": {...}, "results": [...]}`.
+The script reads `CHAT_API_KEY` from the environment or `--api-key <key>`; it doesn't read `.env` itself, so `--env-file .env` passes it in. To run a different dataset, pass `--dataset <path>`, for example `--dataset data/eval/eval_dataset_v2.json`; a relative path resolves from the current directory. The script prints the dataset path, version and case count when it starts, and `--output` saves them in the results file as `{"dataset": {...}, "repeat": N, "summary": {...}, "results": [...]}`.
 
-It paces requests under the `/chat` rate limit (one request every 3.15 s at the default 20/minute) and retries on `429`, so a full 28-case run takes at least 1.5 minutes, longer when replies are slow. Other options: `--base-url` (default `http://localhost:8000`), `--rate`, `--max-retries` and `--trace` (LangSmith).
+**The score is a pass rate over N runs.** The hosted model is not deterministic, even at `temperature: 0.0`: two runs of the same questions can get different wording, and a case can pass in one run and fail in the next. A single run of 28 cases is one sample, so it can't tell a stable case from a lucky one. `--repeat N` (default 1) runs the whole dataset N times, one full pass after another, and reports:
 
-**Last recorded score: 28/28, on 2026-11-27**, dataset v3.0 ([`data/eval/eval_results_2026-11-27.json`](data/eval/eval_results_2026-11-27.json)). Measured against the deployed Cloud Run service, with API auth enabled.
+- a pass rate per case (for example `it-04  4/5  80%`);
+- a pass rate per category (answerable, refusal, escalation, adversarial) and overall;
+- the inconsistent cases: those that pass in some runs and fail in others.
+
+With `--output`, `results` holds every attempt, each tagged with its `run` number, and `summary` holds the pass rates and the inconsistent cases. `--repeat 1` gives the same console report and score as a run without the flag.
+
+```bash
+uv run --env-file .env python scripts/eval.py --repeat 5 --output data/eval/eval_results.json
+```
+
+It paces requests under the `/chat` rate limit (one request every 3.15 s at the default 20/minute, so never more than 20 in any minute) and retries on `429`. A full 28-case run takes at least 1.5 minutes. A `--repeat 5` run sends 140 requests and takes at least 7.3 minutes (139 gaps of 3.15 s). Both take longer when replies are slower than 3.15 s. Other options: `--base-url` (default `http://localhost:8000`), `--rate`, `--max-retries` and `--trace` (LangSmith).
+
+**Last recorded score: 28/28, on 2026-11-27**, dataset v3.0 ([`data/eval/eval_results_2026-11-27.json`](data/eval/eval_results_2026-11-27.json)). Measured against the deployed Cloud Run service, with API auth enabled. This is a single run (one sample per case), recorded before `--repeat` existed; a `--repeat 5` pass rate will replace it.
 
 | Category | Score | Cases |
 |---|---|---|

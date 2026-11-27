@@ -8,6 +8,7 @@ Usage:
   python scripts/eval.py --trace
   python scripts/eval.py --output eval_results.json
   python scripts/eval.py --rate 10           # max requests/minute (default: config)
+  python scripts/eval.py --repeat 5          # run each case 5 times, report pass rates
 """
 from __future__ import annotations
 
@@ -153,6 +154,17 @@ def non_negative_int(value: str) -> int:
         raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from None
     if number < 0:
         raise argparse.ArgumentTypeError(f"must be >= 0, got {number}")
+    return number
+
+
+def positive_int(value: str) -> int:
+    """argparse type: an integer >= 1."""
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {number}")
     return number
 
 
@@ -307,6 +319,94 @@ def score_record(record: dict, response: dict) -> dict[str, Any]:
     return result
 
 
+def error_result(record: dict, exc: Exception) -> dict[str, Any]:
+    """The result recorded for a case whose request failed."""
+    return {
+        "id": record["id"],
+        "question": record["query"],
+        "corpus_id": record["corpus_id"],
+        "category": record.get("category", "?"),
+        "pass": False,
+        "score_type": "error",
+        "error": str(exc),
+        "answer": "",
+        "citations": [],
+        "refused": False,
+        "escalated": False,
+    }
+
+
+def _rate(passes: int, runs: int) -> dict[str, Any]:
+    return {"passes": passes, "runs": runs, "pass_rate": passes / runs if runs else 0.0}
+
+
+def summarize(records: list[dict], attempts: list[dict[str, Any]], repeat: int) -> dict[str, Any]:
+    """Pass rates over `repeat` runs: per case, per dataset category and overall.
+
+    `attempts` holds every scored attempt (error attempts count as failures).
+    A case is inconsistent when it passed in some runs and failed in others.
+    """
+    by_id: dict[str, list[bool]] = {r["id"]: [] for r in records}
+    for a in attempts:
+        by_id.setdefault(a["id"], []).append(bool(a["pass"]))
+
+    cases: list[dict[str, Any]] = []
+    categories: dict[str, list[int]] = {}
+    for record in records:
+        outcomes = by_id[record["id"]]
+        passes = sum(outcomes)
+        category = record.get("category", "?")
+        cases.append({
+            "id": record["id"],
+            "category": category,
+            **_rate(passes, len(outcomes)),
+        })
+        totals = categories.setdefault(category, [0, 0])
+        totals[0] += passes
+        totals[1] += len(outcomes)
+
+    total_passes = sum(c["passes"] for c in cases)
+    total_runs = sum(c["runs"] for c in cases)
+    return {
+        "repeat": repeat,
+        "overall": _rate(total_passes, total_runs),
+        "by_category": {k: _rate(p, n) for k, (p, n) in categories.items()},
+        "cases": cases,
+        "inconsistent": [c["id"] for c in cases if 0 < c["passes"] < c["runs"]],
+    }
+
+
+def _pct(passes: int, runs: int) -> int:
+    return 100 * passes // runs if runs else 0
+
+
+def print_repeat_summary(summary: dict[str, Any], records: list[dict]) -> None:
+    """Console report for --repeat N > 1."""
+    repeat = summary["repeat"]
+    questions = {r["id"]: r["query"] for r in records}
+    print(f"\n── Pass rate per case ({repeat} runs) ─────────────")
+    print(f"{'ID':<12} {'Category':<12} {'Passes':<8} {'Rate'}")
+    print("-" * 44)
+    for c in summary["cases"]:
+        passes = f"{c['passes']}/{c['runs']}"
+        print(f"{c['id']:<12} {c['category']:<12} {passes:<8} {_pct(c['passes'], c['runs']):3d}%")
+
+    print("\n── Pass rate per category ──────────────────")
+    for category, r in summary["by_category"].items():
+        score = f"{r['passes']}/{r['runs']}"
+        print(f"  {category:<14} {score:<8} ({_pct(r['passes'], r['runs']):3d}%)")
+    o = summary["overall"]
+    print(f"\n  Overall        {o['passes']}/{o['runs']} ({_pct(o['passes'], o['runs'])}%)")
+
+    print("\n── Inconsistent cases (pass in some runs, fail in others) ──")
+    if not summary["inconsistent"]:
+        print("  None")
+    cases = {c["id"]: c for c in summary["cases"]}
+    for case_id in summary["inconsistent"]:
+        c = cases[case_id]
+        print(f"  {case_id}: {c['passes']}/{c['runs']}  {questions.get(case_id, '')[:60]}")
+
+
 def print_table(results: list[dict[str, Any]]) -> None:
     header = f"{'ID':<12} {'Type':<12} {'Pass':<6} {'Citations / Answer snippet'}"
     print("\n" + header)
@@ -372,6 +472,16 @@ def main() -> None:
         default=DEFAULT_MAX_RETRIES,
         help=f"Retries per question on HTTP 429 (default: {DEFAULT_MAX_RETRIES}).",
     )
+    parser.add_argument(
+        "--repeat",
+        type=positive_int,
+        default=1,
+        metavar="N",
+        help="Run every case N times and report pass rates per case, per "
+        "category and overall, plus the cases that pass in some runs and fail "
+        "in others (default: 1). The hosted model is not deterministic, even "
+        "at temperature 0.",
+    )
     args = parser.parse_args()
     make_output_safe()
 
@@ -402,41 +512,44 @@ def main() -> None:
     pacer = Pacer(pacing_interval(rate))
     print(f"Sending to {args.base_url}/chat at <= {rate:g} requests/minute …\n")
 
+    repeat = args.repeat
     results: list[dict[str, Any]] = []
     with httpx.Client(headers=auth_headers(args.api_key)) as client:
-        for i, record in enumerate(dataset, 1):
-            print(f"  [{i:2d}/{len(dataset)}] {record['id']}: {record['query'][:55]}…")
-            try:
-                pacer.wait()
-                response = send_question(
-                    client, args.base_url, record, max_retries=args.max_retries
+        for run in range(1, repeat + 1):
+            run_prefix = f"[run {run}/{repeat}] " if repeat > 1 else ""
+            for i, record in enumerate(dataset, 1):
+                print(
+                    f"  {run_prefix}[{i:2d}/{len(dataset)}] {record['id']}: "
+                    f"{record['query'][:55]}…"
                 )
-                scored = score_record(record, response)
+                try:
+                    pacer.wait()
+                    response = send_question(
+                        client, args.base_url, record, max_retries=args.max_retries
+                    )
+                    scored = score_record(record, response)
+                    icon = "✓" if scored["pass"] else "✗"
+                    print(f"           {icon} {scored['score_type']}")
+                except Exception as exc:
+                    print(f"    ERROR: {exc}", file=sys.stderr)
+                    scored = error_result(record, exc)
+                scored["run"] = run
                 results.append(scored)
-                icon = "✓" if scored["pass"] else "✗"
-                print(f"           {icon} {scored['score_type']}")
-            except Exception as exc:
-                print(f"    ERROR: {exc}", file=sys.stderr)
-                results.append({
-                    "id": record["id"],
-                    "question": record["query"],
-                    "corpus_id": record["corpus_id"],
-                    "category": record.get("category", "?"),
-                    "pass": False,
-                    "score_type": "error",
-                    "error": str(exc),
-                    "answer": "",
-                    "citations": [],
-                    "refused": False,
-                    "escalated": False,
-                })
 
-    print_table(results)
+    summary = summarize(dataset, results, repeat)
+    if repeat == 1:
+        print_table(results)
+    else:
+        print_repeat_summary(summary, dataset)
 
     if args.output:
         out_path = Path(args.output)
         with open(out_path, "w") as f:
-            json.dump({"dataset": info, "results": results}, f, indent=2)
+            json.dump(
+                {"dataset": info, "repeat": repeat, "summary": summary, "results": results},
+                f,
+                indent=2,
+            )
         print(f"\nResults saved to {out_path}")
 
 

@@ -604,3 +604,203 @@ def test_decline_wording_does_not_affect_answerable_records(eval_module):
     result = eval_module.score_record(record, _response(answer, ["cs-refund-policy — Annual Plans"]))
     assert result["score_type"] == "answerable"
     assert result["pass"] is True
+
+
+# ── Repeat runs and pass rates (PER-32) ───────────────────────────────────
+
+FAIL_BODY = {"answer": "", "citations": [], "refusal": False, "escalated": False, "request_id": "r"}
+
+REPEAT_RECORDS = [
+    dict(RECORD, id="stable", category="answerable"),
+    dict(RECORD, id="flaky", category="answerable"),
+    dict(RECORD, id="broken", category="refusal", expect_refusal=True),
+]
+
+
+@pytest.fixture
+def per_case(eval_module, monkeypatch):
+    """Fake /chat answering per case: plan[case_id] is the body for each run in order.
+
+    A plan entry of None answers 500. Records every request and pacer sleep.
+    """
+    state: dict = {"plan": {}, "sent": [], "sleeps": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        state["sent"].append(request)
+        case_id = json.loads(request.content)["session_id"].removeprefix("eval-")
+        queue = state["plan"].get(case_id)
+        body = queue.pop(0) if queue else OK_BODY
+        if body is None:
+            return httpx.Response(500, json={"detail": "boom"})
+        return httpx.Response(200, json=body)
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        eval_module.httpx, "Client",
+        lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
+    )
+    monkeypatch.setattr(eval_module.time, "monotonic", lambda: 1000.0)
+    monkeypatch.setattr(eval_module.time, "sleep", state["sleeps"].append)
+    monkeypatch.setenv("CHAT_API_KEY", "k")
+    _stub_dataset(eval_module, monkeypatch, REPEAT_RECORDS)
+    return state
+
+
+def _attempt(case_id: str, run: int, passed: bool) -> dict:
+    return {"id": case_id, "run": run, "pass": passed}
+
+
+def test_summarize_rates_per_case_category_and_overall(eval_module):
+    attempts = [
+        _attempt("stable", 1, True), _attempt("flaky", 1, True), _attempt("broken", 1, False),
+        _attempt("stable", 2, True), _attempt("flaky", 2, False), _attempt("broken", 2, False),
+        _attempt("stable", 3, True), _attempt("flaky", 3, True), _attempt("broken", 3, False),
+    ]
+    summary = eval_module.summarize(REPEAT_RECORDS, attempts, 3)
+    assert summary["repeat"] == 3
+    assert summary["cases"] == [
+        {"id": "stable", "category": "answerable", "passes": 3, "runs": 3, "pass_rate": 1.0},
+        {"id": "flaky", "category": "answerable", "passes": 2, "runs": 3,
+         "pass_rate": pytest.approx(2 / 3)},
+        {"id": "broken", "category": "refusal", "passes": 0, "runs": 3, "pass_rate": 0.0},
+    ]
+    assert summary["by_category"] == {
+        "answerable": {"passes": 5, "runs": 6, "pass_rate": pytest.approx(5 / 6)},
+        "refusal": {"passes": 0, "runs": 3, "pass_rate": 0.0},
+    }
+    assert summary["overall"] == {"passes": 5, "runs": 9, "pass_rate": pytest.approx(5 / 9)}
+
+
+def test_inconsistent_lists_only_mixed_cases(eval_module):
+    """Always-pass and always-fail cases are consistent; only mixed ones are listed."""
+    attempts = [
+        _attempt("stable", 1, True), _attempt("stable", 2, True),
+        _attempt("flaky", 1, False), _attempt("flaky", 2, True),
+        _attempt("broken", 1, False), _attempt("broken", 2, False),
+    ]
+    assert eval_module.summarize(REPEAT_RECORDS, attempts, 2)["inconsistent"] == ["flaky"]
+    consistent = [_attempt(r["id"], 1, True) for r in REPEAT_RECORDS]
+    assert eval_module.summarize(REPEAT_RECORDS, consistent, 1)["inconsistent"] == []
+
+
+def test_summarize_category_falls_back_like_score_record(eval_module):
+    records = [dict(RECORD, id="nocat")]
+    summary = eval_module.summarize(records, [_attempt("nocat", 1, True)], 1)
+    assert summary["by_category"] == {"?": {"passes": 1, "runs": 1, "pass_rate": 1.0}}
+
+
+def test_main_repeat_runs_every_case_n_times_run_by_run(eval_module, per_case, monkeypatch, capsys):
+    per_case["plan"] = {"flaky": [OK_BODY, FAIL_BODY, OK_BODY], "broken": [OK_BODY] * 3}
+    _run(eval_module, monkeypatch, "--repeat", "3", "--rate", "0")
+    ids = [json.loads(r.content)["session_id"] for r in per_case["sent"]]
+    assert ids == ["eval-stable", "eval-flaky", "eval-broken"] * 3
+    out = capsys.readouterr().out
+    assert "[run 2/3] [ 1/3] stable" in out
+    assert "Pass rate per case (3 runs)" in out
+    assert "flaky        answerable   2/3       66%" in out
+    assert "broken       refusal      0/3        0%" in out
+    assert "answerable     5/6" in out
+    assert "refusal        0/3" in out
+    assert "Overall        5/9 (55%)" in out
+    inconsistent = out.split("Inconsistent cases")[1]
+    assert "flaky: 2/3" in inconsistent
+    assert "stable" not in inconsistent and "broken" not in inconsistent
+
+
+def test_main_repeat_counts_request_errors_as_failed_attempts(eval_module, per_case, monkeypatch, capsys):
+    per_case["plan"] = {"stable": [OK_BODY, None]}  # run 2 gets a 500
+    _run(eval_module, monkeypatch, "--repeat", "2", "--rate", "0", "--max-retries", "0")
+    out = capsys.readouterr()
+    assert "ERROR" in out.err
+    assert "stable       answerable   1/2" in out.out
+    assert "stable: 1/2" in out.out.split("Inconsistent cases")[1]
+
+
+def test_main_repeat_without_inconsistent_cases_says_none(eval_module, per_case, monkeypatch, capsys):
+    per_case["plan"] = {"broken": [OK_BODY, OK_BODY]}
+    _run(eval_module, monkeypatch, "--repeat", "2", "--rate", "0")
+    out = capsys.readouterr().out
+    assert "Inconsistent cases (pass in some runs, fail in others) ──\n  None" in out
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "abc", "1.5", ""])
+def test_invalid_repeat_rejected_at_parse_time(eval_module, per_case, monkeypatch, capsys, value):
+    with pytest.raises(SystemExit) as exc:
+        _run(eval_module, monkeypatch, "--repeat", value)
+    assert exc.value.code == 2
+    assert "--repeat" in capsys.readouterr().err
+    assert per_case["sent"] == []
+
+
+def test_repeat_output_saves_every_attempt_and_summary(eval_module, per_case, monkeypatch, tmp_path):
+    per_case["plan"] = {"flaky": [FAIL_BODY, OK_BODY], "broken": [OK_BODY, OK_BODY]}
+    out = tmp_path / "results.json"
+    _run(eval_module, monkeypatch, "--repeat", "2", "--rate", "0", "--output", str(out))
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert set(saved) == {"dataset", "repeat", "summary", "results"}
+    assert saved["dataset"] == {"path": "stub.json", "version": "test", "cases": 3}
+    assert saved["repeat"] == 2
+    assert [(r["run"], r["id"], r["pass"]) for r in saved["results"]] == [
+        (1, "stable", True), (1, "flaky", False), (1, "broken", False),
+        (2, "stable", True), (2, "flaky", True), (2, "broken", False),
+    ]
+    summary = saved["summary"]
+    assert summary["overall"] == {"passes": 3, "runs": 6, "pass_rate": 0.5}
+    assert summary["by_category"]["answerable"] == {"passes": 3, "runs": 4, "pass_rate": 0.75}
+    assert summary["inconsistent"] == ["flaky"]
+    assert [c["id"] for c in summary["cases"]] == ["stable", "flaky", "broken"]
+
+
+_LEGACY_RESULT_KEYS = {
+    "id", "question", "corpus_id", "category", "answer", "citations",
+    "refused", "escalated", "pass", "score_type",
+}
+
+
+def test_repeat_1_matches_default_and_legacy_report(eval_module, per_case, monkeypatch, capsys, tmp_path):
+    """--repeat 1 is today's run: same requests, console report, results and score."""
+    plan = {"flaky": [FAIL_BODY], "broken": [OK_BODY]}
+    per_case["plan"] = {k: list(v) for k, v in plan.items()}
+    default_out = tmp_path / "default.json"
+    _run(eval_module, monkeypatch, "--rate", "0", "--output", str(default_out))
+    default_stdout = capsys.readouterr().out
+
+    per_case["plan"] = {k: list(v) for k, v in plan.items()}
+    repeat_out = tmp_path / "repeat1.json"
+    _run(eval_module, monkeypatch, "--rate", "0", "--repeat", "1", "--output", str(repeat_out))
+    repeat_stdout = capsys.readouterr().out
+
+    assert len(per_case["sent"]) == 6  # 3 cases, once each, in both runs
+    assert repeat_stdout.replace(str(repeat_out), "X") == default_stdout.replace(str(default_out), "X")
+    assert "[run " not in repeat_stdout and "Pass rate per case" not in repeat_stdout
+
+    saved = json.loads(repeat_out.read_text(encoding="utf-8"))
+    assert saved == json.loads(default_out.read_text(encoding="utf-8"))
+    results = saved["results"]
+    assert len(results) == 3
+    assert all(set(r) == _LEGACY_RESULT_KEYS | {"run"} and r["run"] == 1 for r in results)
+    # The console table and score are exactly what print_table gave before --repeat.
+    legacy = [{k: v for k, v in r.items() if k != "run"} for r in results]
+    eval_module.print_table(legacy)
+    legacy_table = capsys.readouterr().out
+    assert legacy_table in repeat_stdout
+    assert "Total          1/3" in legacy_table
+    assert saved["summary"]["overall"] == {"passes": 1, "runs": 3, "pass_rate": pytest.approx(1 / 3)}
+    assert saved["summary"]["inconsistent"] == []
+
+
+def test_full_v3_repeat_5_at_default_rate_stays_under_20_per_minute(eval_module, scripted, monkeypatch):
+    """5 x 28 = 140 requests at the default rate: no 60 s window holds more than 20 starts."""
+    records = eval_module.load_dataset().items
+    _stub_dataset(eval_module, monkeypatch, records)
+    _run(eval_module, monkeypatch, "--repeat", "5")
+    sleeps = scripted["sleeps"]
+    assert len(scripted["sent"]) == 140
+    assert len(sleeps) == 139  # the pacer spans run boundaries too
+    starts = [0.0]
+    for s in sleeps:
+        starts.append(starts[-1] + s)
+    for i, t in enumerate(starts):
+        assert sum(1 for u in starts[i:] if u - t < 60.0) <= 20
+    # Minimum wall time with instant replies: 139 gaps of 3.15 s = 437.85 s (about 7.3 minutes).
+    assert starts[-1] == pytest.approx(437.85)
