@@ -222,7 +222,7 @@ The backend serves the widget at `/widget/` (the files in `static/widget/`), and
 
 ### Hosting setups
 
-**Reverse proxy (recommended).** Route a path on your site, such as `https://www.client.com/api/*`, to the backend and set `data-api-url="https://www.client.com/api"`. The widget and the API are then on the same origin, so no CORS setting is needed and the backend can stay on a private network behind the proxy. Leave `CORS_ALLOWED_ORIGINS` empty.
+**Reverse proxy (recommended).** Route a path on your site, such as `https://www.client.com/api/*`, to the backend and set `data-api-url="https://www.client.com/api"`. The widget and the API are then on the same origin, so no CORS setting is needed and the backend can stay on a private network behind the proxy. Leave `CORS_ALLOWED_ORIGINS` empty. For per-visitor rate limits, set `TRUSTED_PROXY_HOPS` to the number of proxies that append to `X-Forwarded-For` (your proxy, plus one if the backend runs on Cloud Run).
 
 The proxy must pass the `Host` header through unchanged and set `X-Forwarded-Proto` (`https` for an https site). The backend checks a chat socket's `Origin` against its own origin, which it builds from those two headers; if the proxy rewrites `Host` or drops `X-Forwarded-Proto`, the check fails and the socket is refused with `403`. If your proxy cannot keep `Host`, list the site's own origin in `CORS_ALLOWED_ORIGINS` instead (for example `https://www.client.com`).
 

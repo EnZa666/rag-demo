@@ -136,3 +136,24 @@ def test_cors_allowed_origins_rejects_non_origins(secrets, monkeypatch, value):
     monkeypatch.setenv("CORS_ALLOWED_ORIGINS", value)
     with pytest.raises(ValueError, match="CORS_ALLOWED_ORIGINS"):
         load_config(_REPO_CONFIG)
+
+
+# ── TRUSTED_PROXY_HOPS (PER-22) ───────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("value,expected", [("", 0), ("0", 0), ("1", 1), (" 2 ", 2), ("5", 5)])
+def test_trusted_proxy_hops_parsed(secrets, monkeypatch, value, expected):
+    monkeypatch.setenv("TRUSTED_PROXY_HOPS", value)
+    assert load_config(_REPO_CONFIG).trusted_proxy_hops == expected
+
+
+def test_trusted_proxy_hops_defaults_to_zero(secrets, monkeypatch):
+    monkeypatch.delenv("TRUSTED_PROXY_HOPS", raising=False)
+    assert load_config(_REPO_CONFIG).trusted_proxy_hops == 0
+
+
+@pytest.mark.parametrize("value", ["-1", "6", "1.5", "one", "*"])
+def test_trusted_proxy_hops_rejects_bad_values(secrets, monkeypatch, value):
+    monkeypatch.setenv("TRUSTED_PROXY_HOPS", value)
+    with pytest.raises(ValueError, match="TRUSTED_PROXY_HOPS"):
+        load_config(_REPO_CONFIG)
