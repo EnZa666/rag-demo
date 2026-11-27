@@ -987,13 +987,32 @@ def test_chat_rate_limit_uses_the_same_key(app_with_hops, app_config):
         assert chat(VISITOR_B) == 200
 
 
-def test_rate_limit_key_source_is_logged_once(app_with_hops, clock, caplog):
+def test_rate_limit_key_source_is_logged_once(app_with_hops, app_config, clock, caplog):
+    """One WARNING per process (INFO would be dropped: nothing configures logging),
+    with the peer, raw header, hop count and key, and no credential."""
     client = app_with_hops("1")
-    with caplog.at_level(logging.INFO, logger=app_module.__name__):
-        _token_codes(client, [f"10.0.0.1, {VISITOR_A}"], 3)
-    lines = [r.getMessage() for r in caplog.records if "Rate-limit key source" in r.getMessage()]
-    assert len(lines) == 1
-    assert "TRUSTED_PROXY_HOPS=1" in lines[0] and lines[0].endswith(f"key={VISITOR_A}")
+    with caplog.at_level(logging.WARNING, logger=app_module.__name__):
+        tokens = [
+            client.post(
+                "/auth/session", json={"session_id": SID},
+                headers={"X-Forwarded-For": f"10.0.0.1, {VISITOR_A}"},
+            ).json()["token"]
+            for _ in range(3)
+        ]
+        with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)):
+            assert client.post(
+                "/chat", json={"query": "hi"},
+                headers={**bearer(app_config.chat_api_key), "X-Forwarded-For": VISITOR_B},
+            ).status_code == 200
+    records = [r for r in caplog.records if "Rate-limit key source" in r.getMessage()]
+    assert len(records) == 1, "once per process, not per request"
+    assert records[0].levelno == logging.WARNING
+    assert records[0].getMessage() == (
+        f"Rate-limit key source: peer=testclient X-Forwarded-For='10.0.0.1, {VISITOR_A}' "
+        f"TRUSTED_PROXY_HOPS=1 -> key={VISITOR_A}"
+    )
+    for secret in [*tokens, app_config.chat_api_key, app_config.session_token_secret]:
+        assert secret not in caplog.text
 
 
 def test_bad_trusted_proxy_hops_fails_app_build(app_with_hops):
