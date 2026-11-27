@@ -186,6 +186,7 @@ Switching corpus clears `messages` and `transcript`, as today. Corrupt JSON in s
 ### Connection
 
 * The widget connects only when the panel is first opened in a page view, or on page load when the saved state is `compact` or `large`. A closed widget makes no network calls.
+* The socket is kept only while the panel is open and the tab is visible (PER-21). Minimising the panel or hiding the tab closes it, after any pending answer has arrived; opening the panel or showing the tab reconnects. This close is not a failure: no retry, backoff or retrying message.
 * The token and WebSocket flow is the one in [API auth spec](../api-auth/spec.md) (`POST /auth/session`, subprotocols `["bearer", token]`, `4401` handling), with every URL built from `data-api-url`.
 * A WebSocket error or a failed token request shows the J-9 message and retries, starting at 3 seconds and backing off to at most 60 seconds. A token request blocked by CORS cannot be told apart from a network error in the browser. So when the API origin differs from the page origin and the first attempt fails with a network error, show the J-8 message and stop retrying.
 

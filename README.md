@@ -216,7 +216,7 @@ The chat is a floating widget that a site owner adds to any page with one script
 | `data-greeting` | No | Built-in greeting | Plain text, never HTML. |
 | `data-slack-join-url` | No | None (link hidden) | `https` URL for the "Join demo Slack workspace" footer link. |
 
-An invalid value falls back to its default and logs one console warning. Until the panel has been opened in a browser tab, the widget makes no network calls; a tab where it was left open reconnects when the next page loads. The open state, chosen corpus and the last 50 messages are kept for the browser tab (`sessionStorage`), so they survive moving between pages of the site.
+An invalid value falls back to its default and logs one console warning. The widget holds its chat connection only while the panel is open and the tab is visible: it makes no network calls until the panel is opened, closes the connection when the panel is minimised or the tab is hidden (after any answer still on its way), and reconnects when the panel opens or the tab comes back, including on the next page of a tab where it was left open. The open state, chosen corpus and the last 50 messages are kept for the browser tab (`sessionStorage`), so they survive moving between pages of the site.
 
 The backend serves the widget at `/widget/` (the files in `static/widget/`), and you can also copy that folder to any static host or CDN.
 

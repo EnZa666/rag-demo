@@ -357,10 +357,10 @@ function start(settings) {
   // One of 'closed', 'compact' or 'large'. Every change goes through
   // setState(), which also saves it for the next page in this tab. Sizes live
   // in the CSS, keyed on data-state; below 640 px an open panel fills the
-  // screen. The widget connects the first time it is open in a page view.
+  // screen. The chat socket is open only while the panel is open and the tab
+  // is visible (PER-21); see chat.sync().
   const store = createStore();
   let state = 'closed';
-  let started = false;
   let unread = false;
 
   // The unread dot: an answer arrived while the panel was closed.
@@ -387,10 +387,7 @@ function start(settings) {
     sizeBtn.title = large ? 'Shrink' : 'Enlarge';
     sizeBtn.innerHTML = large ? SHRINK_ICON : ENLARGE_ICON;
 
-    if (open && !started) {
-      started = true;
-      chat.connect();
-    }
+    chat.sync();
     if (restoring) return;
     if (open && prev === 'closed') input.focus();
     if (!open && prev !== 'closed') launcher.focus();
@@ -412,7 +409,12 @@ function start(settings) {
     apiUrl, messages, form, input, sendBtn, statusEl, corpusBtns, starterSection, starterChips,
     store,
     onAnswer: () => { if (state === 'closed') setUnread(true); },
+    // Whether anyone is looking at the chat. Only then is a socket kept open:
+    // on Cloud Run an open socket is an open, billed request.
+    isActive: () => state !== 'closed' && document.visibilityState !== 'hidden',
   });
+
+  document.addEventListener('visibilitychange', () => chat.sync());
 
   // Restore this tab's panel state; an open panel connects right away.
   setUnread(store.read('unread', parseBool, false));
@@ -424,7 +426,7 @@ function start(settings) {
 // 4401, backoff) are covered by tests/widget_browser/test_widget_reconnect.py.
 function createChat({
   apiUrl, messages, form, input, sendBtn, statusEl, corpusBtns, starterSection, starterChips,
-  store, onAnswer,
+  store, onAnswer, isActive,
 }) {
   // ── State (restored from this tab's sessionStorage) ──────────────────────
   let sessionId = store.read('session_id', parseSessionId, null);
@@ -687,8 +689,38 @@ function createChat({
     setInputEnabled(true);
   }
 
+  // ── Open only while needed (PER-21) ──────────────────────────────────────
+  // A socket is wanted while the chat is active (panel open, tab visible), or
+  // while an answer is still on its way: that answer must arrive (and set the
+  // unread dot if the panel is closed) before the socket goes.
+  let connecting = false;       // a token request is in flight
+
+  function wanted() {
+    return isActive() || pending !== null;
+  }
+
+  // Bring the connection in line with wanted(). A close made here is not a
+  // failure: the socket is detached first, so its onclose does nothing (no
+  // retry, no backoff, no question handed back, no "retrying" status).
+  // A reconnect timer already running is left alone, so reopening the panel
+  // never skips the backoff; it stops by itself if nobody wants it then.
+  function sync() {
+    if (wanted()) {
+      if (!ws && !connecting && reconnectTimer === null && !unavailable) connect();
+      return;
+    }
+    if (ws) {
+      const sock = ws;
+      ws = null;
+      setConnected(false);
+      setStatus(STATUS_CONNECTING);  // shown again when the panel reopens
+      sock.close(1000);
+    }
+  }
+
   async function connect() {
-    if (unavailable) return;
+    if (unavailable || !wanted()) return;
+    connecting = true;
     setStatus(STATUS_CONNECTING);
     const first = firstAttempt;
     firstAttempt = false;
@@ -696,6 +728,7 @@ function createChat({
     try {
       token = await fetchToken();
     } catch (err) {
+      connecting = false;
       // fetch() rejects with a TypeError on network errors, CORS included;
       // HTTP errors (429, 5xx) are thrown by fetchToken as plain Errors.
       if (first && crossOrigin && err instanceof TypeError) {
@@ -706,6 +739,8 @@ function createChat({
       retryLater();
       return;
     }
+    connecting = false;
+    if (!wanted()) return;  // closed or hidden while the token was on its way
 
     const wsUrl = apiUrl.replace(/^http/, 'ws');
     // The token travels as a subprotocol, never in the URL: URLs end up in
@@ -777,6 +812,7 @@ function createChat({
       failures = 0;
       expiredResends = 0;
       setInputEnabled(true);
+      sync();  // the answer was the last reason to keep a hidden chat open
     };
   }
 
@@ -799,7 +835,7 @@ function createChat({
     input.value = '';
   });
 
-  return { connect };
+  return { sync };
 }
 
 function svgIcon(path) {
