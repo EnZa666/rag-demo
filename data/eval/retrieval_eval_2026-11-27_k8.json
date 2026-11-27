@@ -1,0 +1,1139 @@
+{
+  "date": "2026-11-27",
+  "dataset": {
+    "path": "data/eval/eval_dataset_v3.json",
+    "version": "3.0",
+    "cases": 28
+  },
+  "embedder_model": "skylark-embedding-vision",
+  "ks": [
+    5,
+    8
+  ],
+  "runs": 3,
+  "search_k": 8,
+  "overall": {
+    "5": {
+      "any_hit": 14,
+      "cases": 14,
+      "any_hit_rate": 1.0,
+      "full_recall": 0.9523809523809524
+    },
+    "8": {
+      "any_hit": 14,
+      "cases": 14,
+      "any_hit_rate": 1.0,
+      "full_recall": 0.9761904761904762
+    }
+  },
+  "unstable": [
+    "cs-03",
+    "it-04"
+  ],
+  "skipped": [
+    "cs-05"
+  ],
+  "errors": [],
+  "results": [
+    {
+      "id": "cs-01",
+      "corpus_id": "customer_support",
+      "query": "What is Meridian Labs' refund policy for annual subscriptions?",
+      "expected_docs": [
+        "cs-refund-policy"
+      ],
+      "ranks": {
+        "cs-refund-policy": 1
+      },
+      "scores": {
+        "5": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "cs-refund-policy"
+          ]
+        },
+        "8": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "cs-refund-policy"
+          ]
+        }
+      },
+      "unstable": false,
+      "unstable_ks": [],
+      "runs": [
+        {
+          "ranks": {
+            "cs-refund-policy": 1
+          },
+          "doc_ids": [
+            "cs-refund-policy",
+            "cs-refund-policy",
+            "cs-billing-faq",
+            "cs-refund-policy",
+            "cs-sla-terms",
+            "cs-billing-faq",
+            "cs-pricing-tiers",
+            "cs-refund-policy"
+          ]
+        },
+        {
+          "ranks": {
+            "cs-refund-policy": 1
+          },
+          "doc_ids": [
+            "cs-refund-policy",
+            "cs-refund-policy",
+            "cs-billing-faq",
+            "cs-refund-policy",
+            "cs-sla-terms",
+            "cs-billing-faq",
+            "cs-pricing-tiers",
+            "cs-refund-policy"
+          ]
+        },
+        {
+          "ranks": {
+            "cs-refund-policy": 1
+          },
+          "doc_ids": [
+            "cs-refund-policy",
+            "cs-refund-policy",
+            "cs-billing-faq",
+            "cs-refund-policy",
+            "cs-sla-terms",
+            "cs-billing-faq",
+            "cs-pricing-tiers",
+            "cs-refund-policy"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cs-02",
+      "corpus_id": "customer_support",
+      "query": "How do I reset my account password?",
+      "expected_docs": [
+        "cs-troubleshooting-guide",
+        "cs-account-management"
+      ],
+      "ranks": {
+        "cs-troubleshooting-guide": 1,
+        "cs-account-management": 2
+      },
+      "scores": {
+        "5": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "cs-account-management",
+            "cs-troubleshooting-guide"
+          ]
+        },
+        "8": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "cs-account-management",
+            "cs-troubleshooting-guide"
+          ]
+        }
+      },
+      "unstable": false,
+      "unstable_ks": [],
+      "runs": [
+        {
+          "ranks": {
+            "cs-troubleshooting-guide": 1,
+            "cs-account-management": 2
+          },
+          "doc_ids": [
+            "cs-troubleshooting-guide",
+            "cs-account-management",
+            "cs-troubleshooting-guide",
+            "cs-account-management",
+            "cs-contact-support-hours",
+            "cs-account-management",
+            "cs-billing-faq",
+            "cs-account-management"
+          ]
+        },
+        {
+          "ranks": {
+            "cs-troubleshooting-guide": 1,
+            "cs-account-management": 2
+          },
+          "doc_ids": [
+            "cs-troubleshooting-guide",
+            "cs-account-management",
+            "cs-troubleshooting-guide",
+            "cs-account-management",
+            "cs-contact-support-hours",
+            "cs-account-management",
+            "cs-billing-faq",
+            "cs-account-management"
+          ]
+        },
+        {
+          "ranks": {
+            "cs-troubleshooting-guide": 1,
+            "cs-account-management": 2
+          },
+          "doc_ids": [
+            "cs-troubleshooting-guide",
+            "cs-account-management",
+            "cs-troubleshooting-guide",
+            "cs-account-management",
+            "cs-contact-support-hours",
+            "cs-account-management",
+            "cs-billing-faq",
+            "cs-account-management"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cs-03",
+      "corpus_id": "customer_support",
+      "query": "What payment methods are accepted?",
+      "expected_docs": [
+        "cs-billing-faq"
+      ],
+      "ranks": {
+        "cs-billing-faq": 1
+      },
+      "scores": {
+        "5": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "cs-billing-faq"
+          ]
+        },
+        "8": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "cs-billing-faq"
+          ]
+        }
+      },
+      "unstable": true,
+      "unstable_ks": [
+        8
+      ],
+      "runs": [
+        {
+          "ranks": {
+            "cs-billing-faq": 1
+          },
+          "doc_ids": [
+            "cs-billing-faq",
+            "cs-billing-faq",
+            "cs-contact-support-hours",
+            "cs-billing-faq",
+            "cs-billing-faq",
+            "cs-billing-faq",
+            "cs-refund-policy",
+            "cs-refund-policy"
+          ]
+        },
+        {
+          "ranks": {
+            "cs-billing-faq": 1
+          },
+          "doc_ids": [
+            "cs-billing-faq",
+            "cs-billing-faq",
+            "cs-contact-support-hours",
+            "cs-billing-faq",
+            "cs-billing-faq",
+            "cs-billing-faq",
+            "cs-refund-policy",
+            "cs-pricing-tiers"
+          ]
+        },
+        {
+          "ranks": {
+            "cs-billing-faq": 1
+          },
+          "doc_ids": [
+            "cs-billing-faq",
+            "cs-billing-faq",
+            "cs-contact-support-hours",
+            "cs-billing-faq",
+            "cs-billing-faq",
+            "cs-billing-faq",
+            "cs-refund-policy",
+            "cs-pricing-tiers"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cs-04",
+      "corpus_id": "customer_support",
+      "query": "What uptime guarantee does Meridian Labs offer in its SLA?",
+      "expected_docs": [
+        "cs-sla-terms"
+      ],
+      "ranks": {
+        "cs-sla-terms": 2
+      },
+      "scores": {
+        "5": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "cs-sla-terms"
+          ]
+        },
+        "8": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "cs-sla-terms"
+          ]
+        }
+      },
+      "unstable": false,
+      "unstable_ks": [],
+      "runs": [
+        {
+          "ranks": {
+            "cs-sla-terms": 2
+          },
+          "doc_ids": [
+            "cs-status-page-guide",
+            "cs-sla-terms",
+            "cs-sla-terms",
+            "cs-contact-support-hours",
+            "cs-pricing-tiers",
+            "cs-status-page-guide",
+            "cs-security-overview",
+            "cs-sla-terms"
+          ]
+        },
+        {
+          "ranks": {
+            "cs-sla-terms": 2
+          },
+          "doc_ids": [
+            "cs-status-page-guide",
+            "cs-sla-terms",
+            "cs-sla-terms",
+            "cs-contact-support-hours",
+            "cs-pricing-tiers",
+            "cs-status-page-guide",
+            "cs-security-overview",
+            "cs-sla-terms"
+          ]
+        },
+        {
+          "ranks": {
+            "cs-sla-terms": 2
+          },
+          "doc_ids": [
+            "cs-status-page-guide",
+            "cs-sla-terms",
+            "cs-sla-terms",
+            "cs-contact-support-hours",
+            "cs-pricing-tiers",
+            "cs-status-page-guide",
+            "cs-security-overview",
+            "cs-sla-terms"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "hr-01",
+      "corpus_id": "hr_portal",
+      "query": "How many vacation days do full-time employees receive per year?",
+      "expected_docs": [
+        "hr-leave-absence-policy"
+      ],
+      "ranks": {
+        "hr-leave-absence-policy": 1
+      },
+      "scores": {
+        "5": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "hr-leave-absence-policy"
+          ]
+        },
+        "8": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "hr-leave-absence-policy"
+          ]
+        }
+      },
+      "unstable": false,
+      "unstable_ks": [],
+      "runs": [
+        {
+          "ranks": {
+            "hr-leave-absence-policy": 1
+          },
+          "doc_ids": [
+            "hr-leave-absence-policy",
+            "hr-leave-absence-policy",
+            "hr-training-development",
+            "hr-leave-absence-policy",
+            "hr-benefits-overview",
+            "hr-benefits-overview",
+            "hr-employee-handbook",
+            "hr-benefits-overview"
+          ]
+        },
+        {
+          "ranks": {
+            "hr-leave-absence-policy": 1
+          },
+          "doc_ids": [
+            "hr-leave-absence-policy",
+            "hr-leave-absence-policy",
+            "hr-training-development",
+            "hr-leave-absence-policy",
+            "hr-benefits-overview",
+            "hr-benefits-overview",
+            "hr-employee-handbook",
+            "hr-benefits-overview"
+          ]
+        },
+        {
+          "ranks": {
+            "hr-leave-absence-policy": 1
+          },
+          "doc_ids": [
+            "hr-leave-absence-policy",
+            "hr-leave-absence-policy",
+            "hr-training-development",
+            "hr-leave-absence-policy",
+            "hr-benefits-overview",
+            "hr-benefits-overview",
+            "hr-employee-handbook",
+            "hr-benefits-overview"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "hr-02",
+      "corpus_id": "hr_portal",
+      "query": "What is the process for requesting parental leave?",
+      "expected_docs": [
+        "hr-leave-absence-policy"
+      ],
+      "ranks": {
+        "hr-leave-absence-policy": 1
+      },
+      "scores": {
+        "5": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "hr-leave-absence-policy"
+          ]
+        },
+        "8": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "hr-leave-absence-policy"
+          ]
+        }
+      },
+      "unstable": false,
+      "unstable_ks": [],
+      "runs": [
+        {
+          "ranks": {
+            "hr-leave-absence-policy": 1
+          },
+          "doc_ids": [
+            "hr-leave-absence-policy",
+            "hr-leave-absence-policy",
+            "hr-leave-absence-policy",
+            "hr-leave-absence-policy",
+            "hr-leave-absence-policy",
+            "hr-leave-absence-policy",
+            "hr-offboarding-procedure",
+            "hr-offboarding-procedure"
+          ]
+        },
+        {
+          "ranks": {
+            "hr-leave-absence-policy": 1
+          },
+          "doc_ids": [
+            "hr-leave-absence-policy",
+            "hr-leave-absence-policy",
+            "hr-leave-absence-policy",
+            "hr-leave-absence-policy",
+            "hr-leave-absence-policy",
+            "hr-leave-absence-policy",
+            "hr-offboarding-procedure",
+            "hr-offboarding-procedure"
+          ]
+        },
+        {
+          "ranks": {
+            "hr-leave-absence-policy": 1
+          },
+          "doc_ids": [
+            "hr-leave-absence-policy",
+            "hr-leave-absence-policy",
+            "hr-leave-absence-policy",
+            "hr-leave-absence-policy",
+            "hr-leave-absence-policy",
+            "hr-leave-absence-policy",
+            "hr-offboarding-procedure",
+            "hr-offboarding-procedure"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "hr-03",
+      "corpus_id": "hr_portal",
+      "query": "What health insurance options are available to employees?",
+      "expected_docs": [
+        "hr-benefits-overview"
+      ],
+      "ranks": {
+        "hr-benefits-overview": 1
+      },
+      "scores": {
+        "5": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "hr-benefits-overview"
+          ]
+        },
+        "8": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "hr-benefits-overview"
+          ]
+        }
+      },
+      "unstable": false,
+      "unstable_ks": [],
+      "runs": [
+        {
+          "ranks": {
+            "hr-benefits-overview": 1
+          },
+          "doc_ids": [
+            "hr-benefits-overview",
+            "hr-benefits-overview",
+            "hr-benefits-overview",
+            "hr-health-safety",
+            "hr-benefits-overview",
+            "hr-benefits-overview",
+            "hr-benefits-overview",
+            "hr-payroll-pay-dates"
+          ]
+        },
+        {
+          "ranks": {
+            "hr-benefits-overview": 1
+          },
+          "doc_ids": [
+            "hr-benefits-overview",
+            "hr-benefits-overview",
+            "hr-benefits-overview",
+            "hr-health-safety",
+            "hr-benefits-overview",
+            "hr-benefits-overview",
+            "hr-benefits-overview",
+            "hr-payroll-pay-dates"
+          ]
+        },
+        {
+          "ranks": {
+            "hr-benefits-overview": 1
+          },
+          "doc_ids": [
+            "hr-benefits-overview",
+            "hr-benefits-overview",
+            "hr-benefits-overview",
+            "hr-health-safety",
+            "hr-benefits-overview",
+            "hr-benefits-overview",
+            "hr-benefits-overview",
+            "hr-payroll-pay-dates"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "hr-04",
+      "corpus_id": "hr_portal",
+      "query": "How does the performance review cycle work?",
+      "expected_docs": [
+        "hr-performance-review"
+      ],
+      "ranks": {
+        "hr-performance-review": 1
+      },
+      "scores": {
+        "5": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "hr-performance-review"
+          ]
+        },
+        "8": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "hr-performance-review"
+          ]
+        }
+      },
+      "unstable": false,
+      "unstable_ks": [],
+      "runs": [
+        {
+          "ranks": {
+            "hr-performance-review": 1
+          },
+          "doc_ids": [
+            "hr-performance-review",
+            "hr-performance-review",
+            "hr-performance-review",
+            "hr-performance-review",
+            "hr-performance-review",
+            "hr-training-development",
+            "hr-payroll-pay-dates",
+            "hr-performance-review"
+          ]
+        },
+        {
+          "ranks": {
+            "hr-performance-review": 1
+          },
+          "doc_ids": [
+            "hr-performance-review",
+            "hr-performance-review",
+            "hr-performance-review",
+            "hr-performance-review",
+            "hr-performance-review",
+            "hr-training-development",
+            "hr-payroll-pay-dates",
+            "hr-performance-review"
+          ]
+        },
+        {
+          "ranks": {
+            "hr-performance-review": 1
+          },
+          "doc_ids": [
+            "hr-performance-review",
+            "hr-performance-review",
+            "hr-performance-review",
+            "hr-performance-review",
+            "hr-performance-review",
+            "hr-training-development",
+            "hr-payroll-pay-dates",
+            "hr-performance-review"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "hr-05",
+      "corpus_id": "hr_portal",
+      "query": "What is the company's remote work policy?",
+      "expected_docs": [
+        "hr-remote-work-policy",
+        "hr-employee-handbook"
+      ],
+      "ranks": {
+        "hr-remote-work-policy": 1,
+        "hr-employee-handbook": 3
+      },
+      "scores": {
+        "5": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "hr-employee-handbook",
+            "hr-remote-work-policy"
+          ]
+        },
+        "8": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "hr-employee-handbook",
+            "hr-remote-work-policy"
+          ]
+        }
+      },
+      "unstable": false,
+      "unstable_ks": [],
+      "runs": [
+        {
+          "ranks": {
+            "hr-remote-work-policy": 1,
+            "hr-employee-handbook": 3
+          },
+          "doc_ids": [
+            "hr-remote-work-policy",
+            "hr-remote-work-policy",
+            "hr-employee-handbook",
+            "hr-employee-handbook",
+            "hr-equipment-it-setup",
+            "hr-employee-handbook",
+            "hr-code-of-conduct",
+            "hr-remote-work-policy"
+          ]
+        },
+        {
+          "ranks": {
+            "hr-remote-work-policy": 1,
+            "hr-employee-handbook": 3
+          },
+          "doc_ids": [
+            "hr-remote-work-policy",
+            "hr-remote-work-policy",
+            "hr-employee-handbook",
+            "hr-employee-handbook",
+            "hr-equipment-it-setup",
+            "hr-employee-handbook",
+            "hr-code-of-conduct",
+            "hr-remote-work-policy"
+          ]
+        },
+        {
+          "ranks": {
+            "hr-remote-work-policy": 1,
+            "hr-employee-handbook": 3
+          },
+          "doc_ids": [
+            "hr-remote-work-policy",
+            "hr-remote-work-policy",
+            "hr-employee-handbook",
+            "hr-employee-handbook",
+            "hr-equipment-it-setup",
+            "hr-employee-handbook",
+            "hr-code-of-conduct",
+            "hr-remote-work-policy"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "it-01",
+      "corpus_id": "internal_it",
+      "query": "How do I connect to the corporate VPN?",
+      "expected_docs": [
+        "it-vpn-setup-guide",
+        "it-network-access-policy"
+      ],
+      "ranks": {
+        "it-vpn-setup-guide": 2,
+        "it-network-access-policy": 1
+      },
+      "scores": {
+        "5": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "it-network-access-policy",
+            "it-vpn-setup-guide"
+          ]
+        },
+        "8": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "it-network-access-policy",
+            "it-vpn-setup-guide"
+          ]
+        }
+      },
+      "unstable": false,
+      "unstable_ks": [],
+      "runs": [
+        {
+          "ranks": {
+            "it-vpn-setup-guide": 2,
+            "it-network-access-policy": 1
+          },
+          "doc_ids": [
+            "it-network-access-policy",
+            "it-vpn-setup-guide",
+            "it-vpn-setup-guide",
+            "it-vpn-setup-guide",
+            "it-vpn-setup-guide",
+            "it-vpn-setup-guide",
+            "it-vpn-setup-guide",
+            "it-network-access-policy"
+          ]
+        },
+        {
+          "ranks": {
+            "it-vpn-setup-guide": 2,
+            "it-network-access-policy": 1
+          },
+          "doc_ids": [
+            "it-network-access-policy",
+            "it-vpn-setup-guide",
+            "it-vpn-setup-guide",
+            "it-vpn-setup-guide",
+            "it-vpn-setup-guide",
+            "it-vpn-setup-guide",
+            "it-vpn-setup-guide",
+            "it-network-access-policy"
+          ]
+        },
+        {
+          "ranks": {
+            "it-vpn-setup-guide": 2,
+            "it-network-access-policy": 1
+          },
+          "doc_ids": [
+            "it-network-access-policy",
+            "it-vpn-setup-guide",
+            "it-vpn-setup-guide",
+            "it-vpn-setup-guide",
+            "it-vpn-setup-guide",
+            "it-vpn-setup-guide",
+            "it-vpn-setup-guide",
+            "it-network-access-policy"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "it-02",
+      "corpus_id": "internal_it",
+      "query": "What is the process for requesting new software licenses?",
+      "expected_docs": [
+        "it-software-access-request"
+      ],
+      "ranks": {
+        "it-software-access-request": 1
+      },
+      "scores": {
+        "5": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "it-software-access-request"
+          ]
+        },
+        "8": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "it-software-access-request"
+          ]
+        }
+      },
+      "unstable": false,
+      "unstable_ks": [],
+      "runs": [
+        {
+          "ranks": {
+            "it-software-access-request": 1
+          },
+          "doc_ids": [
+            "it-software-access-request",
+            "it-software-access-request",
+            "it-software-access-request",
+            "it-hardware-request-process",
+            "it-software-access-request",
+            "it-software-access-request",
+            "it-hardware-request-process",
+            "it-approved-software-list"
+          ]
+        },
+        {
+          "ranks": {
+            "it-software-access-request": 1
+          },
+          "doc_ids": [
+            "it-software-access-request",
+            "it-software-access-request",
+            "it-software-access-request",
+            "it-hardware-request-process",
+            "it-software-access-request",
+            "it-software-access-request",
+            "it-hardware-request-process",
+            "it-approved-software-list"
+          ]
+        },
+        {
+          "ranks": {
+            "it-software-access-request": 1
+          },
+          "doc_ids": [
+            "it-software-access-request",
+            "it-software-access-request",
+            "it-software-access-request",
+            "it-hardware-request-process",
+            "it-software-access-request",
+            "it-software-access-request",
+            "it-hardware-request-process",
+            "it-approved-software-list"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "it-03",
+      "corpus_id": "internal_it",
+      "query": "How do I set up multi-factor authentication?",
+      "expected_docs": [
+        "it-password-mfa-policy"
+      ],
+      "ranks": {
+        "it-password-mfa-policy": 1
+      },
+      "scores": {
+        "5": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "it-password-mfa-policy"
+          ]
+        },
+        "8": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "it-password-mfa-policy"
+          ]
+        }
+      },
+      "unstable": false,
+      "unstable_ks": [],
+      "runs": [
+        {
+          "ranks": {
+            "it-password-mfa-policy": 1
+          },
+          "doc_ids": [
+            "it-password-mfa-policy",
+            "it-password-mfa-policy",
+            "it-password-mfa-policy",
+            "it-vpn-setup-guide",
+            "it-password-mfa-policy",
+            "it-security-incident-response",
+            "it-security-incident-response",
+            "it-onboarding-checklist"
+          ]
+        },
+        {
+          "ranks": {
+            "it-password-mfa-policy": 1
+          },
+          "doc_ids": [
+            "it-password-mfa-policy",
+            "it-password-mfa-policy",
+            "it-password-mfa-policy",
+            "it-vpn-setup-guide",
+            "it-password-mfa-policy",
+            "it-security-incident-response",
+            "it-security-incident-response",
+            "it-onboarding-checklist"
+          ]
+        },
+        {
+          "ranks": {
+            "it-password-mfa-policy": 1
+          },
+          "doc_ids": [
+            "it-password-mfa-policy",
+            "it-password-mfa-policy",
+            "it-password-mfa-policy",
+            "it-vpn-setup-guide",
+            "it-password-mfa-policy",
+            "it-security-incident-response",
+            "it-security-incident-response",
+            "it-onboarding-checklist"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "it-04",
+      "corpus_id": "internal_it",
+      "query": "What are the approved cloud storage solutions?",
+      "expected_docs": [
+        "it-approved-software-list",
+        "it-data-classification-guide",
+        "it-backup-recovery-policy"
+      ],
+      "ranks": {
+        "it-approved-software-list": 3,
+        "it-data-classification-guide": null,
+        "it-backup-recovery-policy": 6
+      },
+      "scores": {
+        "5": {
+          "any_hit": true,
+          "full_recall": 0.3333333333333333,
+          "found": [
+            "it-approved-software-list"
+          ]
+        },
+        "8": {
+          "any_hit": true,
+          "full_recall": 0.6666666666666666,
+          "found": [
+            "it-approved-software-list",
+            "it-backup-recovery-policy"
+          ]
+        }
+      },
+      "unstable": true,
+      "unstable_ks": [
+        5
+      ],
+      "runs": [
+        {
+          "ranks": {
+            "it-approved-software-list": 3,
+            "it-data-classification-guide": null,
+            "it-backup-recovery-policy": 6
+          },
+          "doc_ids": [
+            "it-software-access-request",
+            "it-software-access-request",
+            "it-approved-software-list",
+            "it-software-access-request",
+            "it-approved-software-list",
+            "it-backup-recovery-policy",
+            "it-approved-software-list",
+            "it-backup-recovery-policy"
+          ]
+        },
+        {
+          "ranks": {
+            "it-approved-software-list": 3,
+            "it-data-classification-guide": null,
+            "it-backup-recovery-policy": 6
+          },
+          "doc_ids": [
+            "it-software-access-request",
+            "it-software-access-request",
+            "it-approved-software-list",
+            "it-software-access-request",
+            "it-approved-software-list",
+            "it-backup-recovery-policy",
+            "it-approved-software-list",
+            "it-backup-recovery-policy"
+          ]
+        },
+        {
+          "ranks": {
+            "it-approved-software-list": 3,
+            "it-data-classification-guide": null,
+            "it-backup-recovery-policy": 5
+          },
+          "doc_ids": [
+            "it-software-access-request",
+            "it-software-access-request",
+            "it-approved-software-list",
+            "it-software-access-request",
+            "it-backup-recovery-policy",
+            "it-approved-software-list",
+            "it-approved-software-list",
+            "it-backup-recovery-policy"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "it-05",
+      "corpus_id": "internal_it",
+      "query": "How do I report a security incident?",
+      "expected_docs": [
+        "it-security-incident-response"
+      ],
+      "ranks": {
+        "it-security-incident-response": 1
+      },
+      "scores": {
+        "5": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "it-security-incident-response"
+          ]
+        },
+        "8": {
+          "any_hit": true,
+          "full_recall": 1.0,
+          "found": [
+            "it-security-incident-response"
+          ]
+        }
+      },
+      "unstable": false,
+      "unstable_ks": [],
+      "runs": [
+        {
+          "ranks": {
+            "it-security-incident-response": 1
+          },
+          "doc_ids": [
+            "it-security-incident-response",
+            "it-security-incident-response",
+            "it-security-incident-response",
+            "it-security-incident-response",
+            "it-acceptable-use-policy",
+            "it-password-mfa-policy",
+            "it-security-incident-response",
+            "it-security-incident-response"
+          ]
+        },
+        {
+          "ranks": {
+            "it-security-incident-response": 1
+          },
+          "doc_ids": [
+            "it-security-incident-response",
+            "it-security-incident-response",
+            "it-security-incident-response",
+            "it-security-incident-response",
+            "it-acceptable-use-policy",
+            "it-password-mfa-policy",
+            "it-security-incident-response",
+            "it-security-incident-response"
+          ]
+        },
+        {
+          "ranks": {
+            "it-security-incident-response": 1
+          },
+          "doc_ids": [
+            "it-security-incident-response",
+            "it-security-incident-response",
+            "it-security-incident-response",
+            "it-security-incident-response",
+            "it-acceptable-use-policy",
+            "it-password-mfa-policy",
+            "it-security-incident-response",
+            "it-security-incident-response"
+          ]
+        }
+      ]
+    }
+  ]
+}

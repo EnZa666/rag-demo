@@ -48,7 +48,7 @@ escalation:
 
 retrieval:
   confidence_threshold: 0.25
-  top_k: 5
+  top_k: 8  # PER-31: smallest K with stable recall in the PER-30 retrieval eval
 
 rate_limit:
   requests_per_minute: 20

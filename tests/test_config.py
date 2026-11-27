@@ -28,12 +28,12 @@ def secrets(monkeypatch):
 def test_repo_config_has_no_vector_store_top_k():
     raw = yaml.safe_load(_REPO_CONFIG.read_text())
     assert "top_k" not in raw["vector_store"]
-    assert raw["retrieval"]["top_k"] == 5
+    assert raw["retrieval"]["top_k"] == 8
 
 
 def test_load_config_without_vector_store_top_k(secrets):
     config = load_config(_REPO_CONFIG)
-    assert config.retrieval.top_k == 5
+    assert config.retrieval.top_k == 8
     assert not hasattr(config.vector_store, "top_k")
     assert config.rate_limit.requests_per_minute == 20
 
