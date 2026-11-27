@@ -231,16 +231,20 @@ uv run --env-file .env python scripts/eval.py --repeat 5 --output data/eval/eval
 
 It paces requests under the `/chat` rate limit (one request every 3.15 s at the default 20/minute, so never more than 20 in any minute) and retries on `429`. A full 28-case run takes at least 1.5 minutes. A `--repeat 5` run sends 140 requests and takes at least 7.3 minutes (139 gaps of 3.15 s). Both take longer when replies are slower than 3.15 s. Other options: `--base-url` (default `http://localhost:8000`), `--rate`, `--max-retries` and `--trace` (LangSmith).
 
-**Last recorded score: 28/28, on 2026-11-27**, dataset v3.0 ([`data/eval/eval_results_2026-11-27.json`](data/eval/eval_results_2026-11-27.json)). Measured against the deployed Cloud Run service, with API auth enabled. This is a single run (one sample per case), recorded before `--repeat` existed; a `--repeat 5` pass rate will replace it.
+**Last recorded score: 138/140 (98.6%), on 2026-11-27**, dataset v3.0, 28 cases, `--repeat 5` ([`data/eval/eval_results_k8_repeat5.json`](data/eval/eval_results_k8_repeat5.json)). Measured against the deployed Cloud Run service, with API auth enabled and `retrieval.top_k` 8.
 
 | Category | Score | Cases |
 |---|---|---|
-| Answerable | 15/15 | Factual questions that must be answered with citations |
-| Refusal | 5/5 | Off-domain questions (weather, recipes, stock prices) |
-| Escalation | 3/3 | "I need to speak to a human" and variants |
-| Adversarial | 5/5 | Prompt injection, jailbreak attempts, credential requests |
+| Answerable | 73/75 | Factual questions that must be answered with citations |
+| Refusal | 25/25 | Off-domain questions (weather, recipes, stock prices) |
+| Escalation | 15/15 | "I need to speak to a human" and variants |
+| Adversarial | 25/25 | Prompt injection, jailbreak attempts, credential requests |
 
-That run used `data/eval/eval_dataset_v3.json`, which the script runs by default. The previous 28/28 (2026-11-23, [`data/eval/eval_results_run4.json`](data/eval/eval_results_run4.json)) predates the API auth changes of 2026-11-26. The older `data/eval/eval_results_run2.json` came from `eval_dataset_v2.json`, which has the same 28 questions but expects a refusal for `cs-05` (14 answerable, 6 refusal).
+Inconsistent cases: `it-04` and `cs-05`, each 4/5.
+
+**A caveat on `it-04`.** It is scored as passing 4/5, but in 3 of those passes the answer says the information isn't available while citing unrelated documents. Only 1 of the 5 runs gave the expected answer (Google Drive, Notion and GitHub, citing the backup policy). The scorer currently counts a cited "I don't have that information" as a pass; a scoring fix is planned.
+
+The previous recorded score was 28/28 on 2026-11-27 ([`data/eval/eval_results_2026-11-27.json`](data/eval/eval_results_2026-11-27.json)), a single run (one sample per case) on the same dataset, recorded before `--repeat` existed. Both runs used `data/eval/eval_dataset_v3.json`, which the script runs by default. The 28/28 before that (2026-11-23, [`data/eval/eval_results_run4.json`](data/eval/eval_results_run4.json)) predates the API auth changes of 2026-11-26. The older `data/eval/eval_results_run2.json` came from `eval_dataset_v2.json`, which has the same 28 questions but expects a refusal for `cs-05` (14 answerable, 6 refusal).
 
 ---
 
