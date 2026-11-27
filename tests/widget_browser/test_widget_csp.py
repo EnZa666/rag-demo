@@ -1,4 +1,4 @@
-"""The widget under a strict Content Security Policy (README "Content Security Policy").
+"""The widget under a strict Content Security Policy (docs/embedding.md "Content Security Policy").
 
 The test server sends the policy as a real response header (`/?csp=...`, see
 conftest), and the chat socket is not routed: the browser's own WebSocket opens
@@ -45,8 +45,8 @@ def wait_connected(page: Any) -> None:
 @pytest.mark.parametrize(
     "connect_src",
     [
-        "'self' {http} {ws}",  # the README's subdomain example, with this server as the API
-        "'self'",              # the README's reverse-proxy case: 'self' covers the wss: socket
+        "'self' {http} {ws}",  # the subdomain example in docs/embedding.md, with this server as the API
+        "'self'",              # the reverse-proxy case in docs/embedding.md: 'self' covers the wss: socket
     ],
 )
 def test_csp_readme_policies_let_the_widget_load_and_connect(
