@@ -144,8 +144,12 @@ def rate_limit_key(request: Request) -> str:
                 pass  # not an IP: keep the peer address
     if not _key_source_logged:
         # Once per process, so a deploy can confirm TRUSTED_PROXY_HOPS is right.
+        # A warning, not info: nothing configures logging (uvicorn sets up only
+        # its own loggers), so INFO records from this module are dropped, while
+        # WARNING and above reach stderr through Python's last-resort handler,
+        # which Cloud Run captures. The message is fixed; log queries match it.
         _key_source_logged = True
-        logger.info(
+        logger.warning(
             "Rate-limit key source: peer=%s X-Forwarded-For=%r TRUSTED_PROXY_HOPS=%d -> key=%s",
             peer, forwarded, _TRUSTED_PROXY_HOPS, key,
         )

@@ -32,7 +32,7 @@ The `rag-demo` Cloud Run service moves from the pre-auth build to `master` at `b
 | PER-14, PER-16 to PER-19, PER-21 | #14, #16, #17, #18, #19, #22 | **Embedded widget.** `GET /` is now a sample host page ("Meridian Labs", `static/sample.html`) that loads the widget with one `<script type="module" src="/widget/rag-widget.js" data-rag-widget>` tag. A launcher button sits bottom-right; it opens a panel (`closed` / `compact` / `large`; below 640 px wide an open panel fills the screen; `Esc` steps down one level). The panel keeps the conversation and its state for the tab (`sessionStorage`), shows an unread dot for replies that arrive while closed, and reads `data-*` settings from the script tag. **A closed widget makes no API requests**; the chat socket is open only while the panel is open and the tab is visible (PER-21). New routes: `/widget/*` (the bundle, with vendored `marked` and `DOMPurify`, byte-identical to their official npm releases) and `/static/*` (the sample page's CSS). **Gone:** the old full-page chat (`static/index.html`) and `static/widget.js`. |
 | PER-15 | #15 | **Allowed origins.** Optional env var `CORS_ALLOWED_ORIGINS` (empty = same-origin only; no CORS headers at all). `/ws` now checks the handshake's `Origin`: none (non-browser), the service's own origin, or a listed origin; anything else is refused with `403` before the credential is checked. The Dockerfile `CMD` gains `--proxy-headers`. **Not set in this deploy** (see the decision box in 4.5). |
 | PER-20 | #21 | Docs only: `README.md` "Embedding the chat widget", "Hosting setups", "Content Security Policy"; `ARCHITECTURE.md` describes the embedded widget. Its AC-17 (the widget works on the deployed service, desktop and phone) is checked by this runbook (6.5). |
-| PER-22 | #23 | **Per-visitor rate limits.** Optional env var `TRUSTED_PROXY_HOPS` (0–5, default 0). With N > 0 the per-IP limits on `POST /auth/session` (10/min) and `POST /chat` (20/min) key on the Nth `X-Forwarded-For` entry from the right; entries further left (client-controlled) are never used; a missing or non-IP entry falls back to the peer address. Behind Cloud Run the peer is Google's front end, so without it every visitor shares one bucket. Each process is meant to log one line `Rate-limit key source: peer=… X-Forwarded-For=… TRUSTED_PROXY_HOPS=… -> key=…` (but see 6.8: on `b4502fa` it is not emitted). **This deploy sets `TRUSTED_PROXY_HOPS=1`.** |
+| PER-22 | #23 | **Per-visitor rate limits.** Optional env var `TRUSTED_PROXY_HOPS` (0–5, default 0). With N > 0 the per-IP limits on `POST /auth/session` (10/min) and `POST /chat` (20/min) key on the Nth `X-Forwarded-For` entry from the right; entries further left (client-controlled) are never used; a missing or non-IP entry falls back to the peer address. Behind Cloud Run the peer is Google's front end, so without it every visitor shares one bucket. Each process logs one line `Rate-limit key source: peer=… X-Forwarded-For=… TRUSTED_PROXY_HOPS=… -> key=…` at `WARNING`, so it reaches the logs without any logging configuration (on `b4502fa` it was logged at `INFO` and dropped; the logging fix merged after it is needed, see 6.8 A). **This deploy sets `TRUSTED_PROXY_HOPS=1`.** |
 
 Env vars this deploy adds (all with `--update-env-vars`, see step 5):
 
@@ -419,7 +419,7 @@ Note: `ARCHITECTURE.md` speaks of "seven required variables". That is a **differ
 | 6.5 | **New:** the launcher on `/`, desktop and 375 × 667 (PER-20 AC-17), panel states, no requests while closed | Replaces the old full-page widget check. |
 | 6.6 | **10** env vars (was 9) | |
 | 6.7 | Keep-alive `200` | Unchanged. |
-| 6.8 | **New:** per-visitor rate limits (PER-22): key source and the 11th-request `429` | The 429 behaviour was run locally against `b4502fa`; the log line was found **not** to be emitted (see 6.8). |
+| 6.8 | **New:** per-visitor rate limits (PER-22): key source and the 11th-request `429` | The 429 behaviour was run locally against `b4502fa`; the log line was found **not** to be emitted at `INFO`; the logging fix makes it a `WARNING`, verified on stderr (see 6.8). |
 
 Set the target URL first:
 
@@ -933,9 +933,17 @@ If it is below about 1806, the platform drops the held socket before the token e
 | 6.8 rate limit: 11 × `POST /auth/session` with `X-Forwarded-For: <network A>` | 10 × `200`, then `429` |
 | 6.8: then one request with `X-Forwarded-For: <network B>` | `200` (separate bucket) |
 | 6.8: then `X-Forwarded-For: <spoofed>, <network A>` | `429` (the client-sent left entry is ignored) |
-| 6.8: `Rate-limit key source` line in the server output | **not emitted** with uvicorn's default logging; emitted once root logging is at `INFO` (see 6.8) |
+| 6.8: `Rate-limit key source` line in the server output | **not emitted** with uvicorn's default logging (logged at `INFO`); fixed by the logging fix, see below |
 
 No output contained the key or a token.
+
+**Re-tested locally on 2026-11-27 with the logging fix** (the line is now logged at `WARNING`; same method: `uvicorn src.api.app:app --proxy-headers` with no logging flags, dummy secrets, `TRUSTED_PROXY_HOPS=1`, lifespan stubbed). Two `POST /auth/session` requests with `X-Forwarded-For: 198.51.100.7` and then `198.51.100.8` (both `200`) printed exactly one line on stderr:
+
+```text
+Rate-limit key source: peer=198.51.100.7 X-Forwarded-For='198.51.100.7' TRUSTED_PROXY_HOPS=1 -> key=198.51.100.7
+```
+
+Locally `peer` is the forwarded address because uvicorn's `--proxy-headers` trusts `127.0.0.1`; on Cloud Run it is Google's front end. No token or key appeared in the output.
 
 **History: tested locally on 2026-11-26 against `master` at `7fd108d`** (the original target; API auth only, before the widget, CORS and rate-limit work). The app was started with `uvicorn` with dummy secrets, the DB pool, checkpointer, LLM, embedder, vector store and Slack stubbed, and outbound network blocked (no outbound attempt was made). Tested with `websockets` 17.4 (via `uv`) and 15.0.1. Not run against Cloud Run. The script then had cases a–f only.
 
@@ -1033,7 +1041,7 @@ Run this **after** traffic is on the new revision (main URL). Before B, close ev
 
 **A. Record the rate-limit key source (PER-22 "Done when": what `request.client.host` and `X-Forwarded-For` contain on the deployed service).**
 
-Each app process is meant to log one line on its first rate-limited request (`POST /auth/session` or `POST /chat`). Read it, filtered to this service and the last 15 minutes:
+Each app process logs one line, at `WARNING`, on its first rate-limited request (`POST /auth/session` or `POST /chat`). Read it, filtered to this service and the last 15 minutes:
 
 ```bash
 gcloud logging read \
@@ -1042,7 +1050,9 @@ gcloud logging read \
   --format="value(timestamp,resource.labels.revision_name,textPayload)"
 ```
 
-When present, the line looks like this (format checked locally):
+The line goes to stderr as plain text, so filter on its text as above, not on severity: Cloud Run may not record a severity for plain-text lines **[inferred: not checked on Cloud Run]**. Each instance logs the line once, on its first keyed request; a revision that has only served `/health` has not logged it yet. The line needs a build that includes the logging fix (merged after `b4502fa`): on `b4502fa` itself it was logged at `INFO` and dropped, so make sure `DEPLOY_COMMIT` includes the fix.
+
+The line looks like this (checked locally on stderr, see the 6.4 results):
 
 ```text
 Rate-limit key source: peer=<peer address> X-Forwarded-For='<your public IP>' TRUSTED_PROXY_HOPS=1 -> key=<your public IP>
@@ -1052,19 +1062,6 @@ Record `peer`, `X-Forwarded-For` and `key` in your deploy notes (they are IP add
 
 * `key` equals **your own public IP** (the network you ran 6.3/6.4 from; your router shows it, or `curl -s https://checkip.amazonaws.com` **[inferred: third-party service]**);
 * `key` is **not** a Google address and not the same as `peer` (the peer is Google's front end). If `X-Forwarded-For` holds two entries and the last one is a Google address, the right value is `TRUSTED_PROXY_HOPS=2`: fix it with `--update-env-vars TRUSTED_PROXY_HOPS=2` (a new revision; not a rollback) and repeat. **[inferred: Cloud Run currently appends one entry]**
-
-> ⚠️ **Known gap on `b4502fa`: the line is not emitted.** Verified locally on 2026-11-27: with the Dockerfile's `CMD` (uvicorn's default logging), nothing configures the root logger, so `INFO` records from `src.api.app` are dropped; uvicorn configures only its own `uvicorn.*` loggers, and `--log-level` would not change that. The same request logs the line as soon as root logging is at `INFO`. So **on `b4502fa` the query above returns nothing. That is not a deploy failure: do not roll back.** It needs a small code fix (for example, configure logging for the `src` loggers at start-up), which is outside this deploy.
->
-> Until then, record this instead, which shows what Cloud Run saw as the client address of your requests (not the app's key itself; the app's key is proven by B):
->
-> ```bash
-> gcloud logging read \
->   'resource.type="cloud_run_revision" AND resource.labels.service_name="rag-demo" AND httpRequest.requestUrl:"/auth/session"' \
->   --freshness=15m --limit 5 \
->   --format="value(timestamp,resource.labels.revision_name,httpRequest.remoteIp,httpRequest.status)"
-> ```
->
-> Expect `remoteIp` to be your public IP. Write "key-source line not emitted on `b4502fa`" in your notes; PER-22's log-record item stays open until a build with the logging fix is deployed and A is repeated (8.3).
 
 **B. The 11th token request from one network gets `429`; a second network still succeeds (PER-22 "How to check").**
 
@@ -1121,7 +1118,7 @@ Do **not** roll back for these. They are expected, or fixable forward:
 - `scripts/eval.py` or another HTTP client gets `401`. Give it the new key (section 8).
 - A browser tab opened before the deploy shows "reconnecting" forever. Reload the page (it then shows the new sample page).
 - `POST /auth/session` returns `429` during repeated testing. Wait a minute.
-- The `Rate-limit key source` line is missing from the logs (known gap on `b4502fa`, 6.8 A).
+- The `Rate-limit key source` line is missing from the logs (6.8 A). Check that `DEPLOY_COMMIT` includes the logging fix and that the revision has had a keyed request; the rate limits themselves are proven by 6.8 B.
 - The 6.8 B test shows a shared bucket or no `429`. Same or better than before the deploy; fix `TRUSTED_PROXY_HOPS` forward with `--update-env-vars`, or record it as inconclusive.
 - A minor visual issue in the widget that does not stop it answering. Note it for a follow-up.
 
@@ -1213,12 +1210,12 @@ Nothing closes these tickets automatically. **You move each ticket to Done by ha
 | **PER-20** (docs + widget works on Cloud Run): **AC-17** | 6.5 A desktop and 6.5 B **375 × 667**: launcher bottom-right, a real question answered with citations in each; closed widget made no requests | "AC-17 verified on desktop and 375 × 667". The ticket's docs items were done in its PR; AC-17 was the last item. |
 | **PER-22** (per-visitor rate limits) | 6.8 A: the `Rate-limit key source` line recorded (peer, `X-Forwarded-For`, key = your public IP, not a Google address); **and** 6.8 B: 10 × `200`, 11th `429`, second network `200` | The log line's three values and the B result |
 
-**PER-22 on `b4502fa`:** the 6.8 B test can pass, but 6.8 A cannot (the line is not emitted; see 6.8). Record B and the `remoteIp` fallback in a comment, and **leave PER-22 open** until a build that logs the line is deployed and A is recorded. Then move it to Done.
+**PER-22:** needs a deploy that includes the logging fix (merged after `b4502fa`); on `b4502fa` itself 6.8 A cannot pass (the line was logged at `INFO` and dropped). If 6.8 A cannot be recorded, record B in a comment and **leave PER-22 open** until A is recorded.
 
 Then:
 
 1. Remove the `per12` tag if you used option A.
-2. Leave the out-of-scope TODOs as they are (Secret Manager, dedicated runtime service account, keep-alive YAML says 72 h vs live `*/10`). File follow-up tickets if they do not exist yet, including one for the missing `Rate-limit key source` log line.
+2. Leave the out-of-scope TODOs as they are (Secret Manager, dedicated runtime service account, keep-alive YAML says 72 h vs live `*/10`). File follow-up tickets if they do not exist yet.
 
 ---
 
@@ -1232,7 +1229,7 @@ Then:
 | Env var count after deploy (step 6) | `<10>`; `TRUSTED_PROXY_HOPS` = `1`; `CORS_ALLOWED_ORIGINS` absent |
 | `ws_smoke.py` (6.4) | `<n passed, 0 failed, n skipped; exit 0>` |
 | Widget (6.5) | desktop answered with citations `<yes/no>`; 375 × 667 `<yes/no>`; closed widget no requests `<yes/no>` |
-| Rate-limit key source (6.8 A) | `peer=<…>` `X-Forwarded-For=<…>` `key=<…>`, or "not emitted on `b4502fa`" + `remoteIp=<…>` |
+| Rate-limit key source (6.8 A) | `peer=<…>` `X-Forwarded-For=<…>` `key=<…>` |
 | 11-request test (6.8 B) | `<codes>`; second network `<200/429>` |
 | `PREV_REVISION` | `<rag-demo-xxxxx-xxx>` |
 | `PREV_DIGEST` | `<sha256:…>` |
@@ -1282,7 +1279,7 @@ Secret values go only into the password manager.
 - [ ] 6.5 B **375 × 667**: launcher visible; open panel fills the screen; a real question answered with citations
 - [ ] (option A) `update-traffic --to-latest` done; checks repeated on main URL
 - [ ] `rag-demo-keepalive` run → `/health` 200 on `NEW_REVISION`
-- [ ] 6.8 A: `Rate-limit key source` query run; peer / `X-Forwarded-For` / key recorded, key = my public IP (on `b4502fa`: "not emitted" + `remoteIp` recorded)
+- [ ] 6.8 A: `Rate-limit key source` query run; peer / `X-Forwarded-For` / key recorded, key = my public IP (needs a `DEPLOY_COMMIT` that includes the logging fix)
 - [ ] 6.8 B (after a 60 s pause, widget tabs closed): 10 × `200` then `429`; second network → `200`
 
 **Rollback (only if the decision checklist says so)**
@@ -1294,8 +1291,7 @@ Secret values go only into the password manager.
 - [ ] Developers' `.env` updated (server and `ingest.py`)
 - [ ] Other HTTP/WS clients found and updated; no unexpected 401s in logs
 - [ ] `per12` tag removed; shell variables unset; `/tmp/ws_smoke.py` deleted
-- [ ] Closing the tickets (8.3), each moved to Done **by hand**: PER-12 (comment with commit, digest, revisions, 10 env vars; no secrets); PER-20 (AC-17 on desktop and 375 × 667); PER-22 only once 6.8 A **and** B are recorded (on `b4502fa` A is not possible: comment with B, leave open)
-- [ ] Follow-up ticket filed for the missing `Rate-limit key source` log line (if not already)
+- [ ] Closing the tickets (8.3), each moved to Done **by hand**: PER-12 (comment with commit, digest, revisions, 10 env vars; no secrets); PER-20 (AC-17 on desktop and 375 × 667); PER-22 only once 6.8 A **and** B are recorded
 
 ---
 
@@ -1315,7 +1311,7 @@ Items 1–9 were found for `7fd108d` and still hold on `b4502fa` unless noted. I
 10. **PER-12 "The service lists 9 env vars" → 10.** PER-22 (merged after PER-12 was written) needs `TRUSTED_PROXY_HOPS=1` on Cloud Run, so this deploy adds three vars, not two. `CORS_ALLOWED_ORIGINS` stays unset (same-origin), so it does not add an 11th. Step 6, 6.6 and the checklist use 10.
 11. **PER-12 "The widget at the service URL answers a question"** and spec step 7 describe the old full-page chat. On `b4502fa`, `/` is a sample host page and the widget is a launcher that must be opened first; `static/index.html` and `static/widget.js` are gone. 6.5 checks the launcher, on desktop and at 375 × 667 (PER-20 AC-17).
 12. **The spec's rollback says nothing about the widget.** On `b4502fa`, rolling back to the pre-auth revision also removes the embedded widget and restores the old full-page chat (section 7).
-13. **`Rate-limit key source` log line not emitted (PER-22, `.env.example`, `ARCHITECTURE.md` §4).** `.env.example` says to check this line after deploying, `ARCHITECTURE.md` says the first keyed request logs it, and PER-22's "Done when" needs it. With the Dockerfile `CMD` (uvicorn's default logging), the root logger has no handler at `INFO`, so the line is dropped. Verified locally on `b4502fa` (6.4 results). Needs a code fix; until then 6.8 A records Cloud Run's `httpRequest.remoteIp` instead and PER-22 stays open (8.3).
+13. **`Rate-limit key source` log line not emitted on `b4502fa` (PER-22, `.env.example`, `ARCHITECTURE.md` §4). Fixed after `b4502fa`.** `.env.example` says to check this line after deploying, `ARCHITECTURE.md` says the first keyed request logs it, and PER-22's "Done when" needs it. On `b4502fa` it was logged at `INFO`, and with the Dockerfile `CMD` (uvicorn's default logging) nothing configures the root logger, so the line was dropped (6.4 results). The logging fix logs this one line at `WARNING`, which reaches stderr through Python's last-resort handler without any logging configuration; message and fields are unchanged, so the 6.8 A query matches it. Verified locally on stderr (6.4 results). Deploy a commit that includes the fix for 6.8 A to pass.
 14. **PER-20's note "if `/ws` refuses same-origin browsers, check that `--proxy-headers` is in the deployed image".** `--proxy-headers` is in the image, but it is not what makes the same-origin check work on Cloud Run: `/ws` builds its own origin from `X-Forwarded-Proto` and `Host` directly (`_ws_origin_allowed`; the Dockerfile comment says so too), and uvicorn ignores forwarded headers from Google's front end anyway (`--forwarded-allow-ips` defaults to `127.0.0.1`). If g2 fails, check `$URL` and the image digest (6.4, case g).
 15. **`--proxy-headers` does not give the client IP on Cloud Run** (PER-22 notes). That is why the rate-limit key uses `TRUSTED_PROXY_HOPS` instead. Do not "fix" it with `--forwarded-allow-ips '*'`: uvicorn would then take the leftmost, client-controlled `X-Forwarded-For` entry.
 16. **PER-22 assumes `--max-instances 1`.** Nothing in the repo (`cloudbuild.yaml`, `deploy/`, the docs) records it and this deploy does not set it, and the in-memory limits are per instance. 3.5 checks it (read-only); a higher value makes the 6.8 B result inconclusive, not failed.
