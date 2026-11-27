@@ -163,6 +163,104 @@ def test_launcher_opens_compact_panel_and_question_gets_answer_with_citations(
     ]
 
 
+MARKDOWN_ANSWER = {
+    "answer": (
+        "## Refund steps\n"
+        "\n"
+        "1. Open **Billing**\n"
+        "2. Choose *Request refund*\n"
+        "\n"
+        "- Annual plans\n"
+        "- Monthly plans\n"
+        "\n"
+        "See [the refund policy](https://example.com/refunds) for details.\n"
+        "\n"
+        "```\n"
+        "curl -X POST /refunds <b>not bold</b>\n"
+        "```\n"
+        "\n"
+        "Use `plan_id` from the invoice."
+    ),
+    "citations": ["refund_policy.md — Annual subscriptions"],
+    "refusal": False,
+    "escalated": False,
+}
+
+BUBBLE = "[...s.querySelectorAll('.message.assistant .bubble')].pop()"
+
+# What the vendored marked must produce, after DOMPurify, for MARKDOWN_ANSWER.
+MARKDOWN_PROBE = f"""(() => {{
+  const b = {BUBBLE};
+  const a = b.querySelector('a');
+  return {{
+    heading: [b.querySelector('h2')?.textContent, b.querySelectorAll('h1,h3,h4,h5,h6').length],
+    ol: [...b.querySelectorAll('ol > li')].map(li => li.textContent),
+    ul: [...b.querySelectorAll('ul > li')].map(li => li.textContent),
+    strong: b.querySelector('ol strong')?.textContent,
+    em: b.querySelector('ol em')?.textContent,
+    link: a && [a.textContent, a.getAttribute('href')],
+    code: b.querySelector('pre > code')?.textContent,
+    codeHasTags: !!b.querySelector('pre b'),
+    inlineCode: b.querySelector('p > code')?.textContent,
+  }};
+}})()"""
+
+
+def test_markdown_answer_renders_heading_lists_link_and_code(page, server_url):
+    FakeApi(page, MARKDOWN_ANSWER)
+    page.goto(server_url + "/")
+    wait_for_widget(page)
+
+    open_and_ask(page, "How do I get a refund?")
+
+    assert shadow_eval(page, MARKDOWN_PROBE) == {
+        "heading": ["Refund steps", 0],
+        "ol": ["Open Billing", "Choose Request refund"],
+        "ul": ["Annual plans", "Monthly plans"],
+        "strong": "Billing",
+        "em": "Request refund",
+        "link": ["the refund policy", "https://example.com/refunds"],
+        "code": "curl -X POST /refunds <b>not bold</b>\n",
+        "codeHasTags": False,
+        "inlineCode": "plan_id",
+    }
+    assert page.locator("#rag-widget-root .citation-chip").all_inner_texts() == (
+        MARKDOWN_ANSWER["citations"]
+    )
+
+
+def test_markdown_answer_with_embedded_html_runs_no_script(page, server_url):
+    hostile = {
+        "answer": (
+            '## Title <img src=x onerror="window.__xss=1">\n'
+            "\n"
+            "- item <script>window.__xss=2</script>\n"
+            '- [click](javascript:window.__xss=3)\n'
+            "\n"
+            '<div><img src=x onerror="window.__xss=4"></div>\n'
+        ),
+        "citations": [],
+        "refusal": False,
+        "escalated": False,
+    }
+    FakeApi(page, hostile)
+    page.goto(server_url + "/")
+    wait_for_widget(page)
+
+    open_and_ask(page, "Tell me something")
+    page.locator("#rag-widget-root .message.assistant .bubble a").last.click()
+    page.wait_for_timeout(300)  # give any injected handler a chance to run
+
+    assert page.evaluate("typeof window.__xss") == "undefined"
+    assert shadow_eval(page, f"{BUBBLE}.querySelector('h2') !== null") is True
+    assert shadow_eval(page, f"{BUBBLE}.querySelectorAll('ul > li').length") == 2
+    assert shadow_eval(page, f"{BUBBLE}.querySelector('script')") is None
+    assert shadow_eval(
+        page, f"[...{BUBBLE}.querySelectorAll('img')].some(i => i.hasAttribute('onerror'))"
+    ) is False
+    assert shadow_eval(page, f"{BUBBLE}.querySelector('a').hasAttribute('href')") is False
+
+
 # ── AC-4 ────────────────────────────────────────────────────────────────────
 
 
