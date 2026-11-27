@@ -28,8 +28,12 @@ import yaml
 # Phrases that indicate the LLM refused at generation layer rather than
 # the retrieval pipeline refusing (refusal_triggered=True).
 # Covers both straight (') and curly (’) apostrophes.
+# The "don't have" forms are a closed list on purpose: a bare "I don't have"
+# prefix would also match answers such as "I don't have to restart…".
 _GENERATION_REFUSAL_RE = re.compile(
-    r"^I (can['’]t|cannot|['’]m unable|am unable|don['’]t have access|won['’]t|will not)\b",
+    r"^I(?:['’]m unable| (?:can['’]t|cannot|am unable|won['’]t|will not"
+    r"|(?:don['’]t|do not) have (?:access"
+    r"|(?:that|this|the|those|any) (?:information|details|data))))\b",
     re.IGNORECASE,
 )
 
