@@ -213,6 +213,8 @@ uv run python main.py    # in one terminal
 uv run --env-file .env python scripts/eval.py --output data/eval/eval_results.json    # in another
 ```
 
+On Windows, start the server with `uv run python scripts/serve_local.py` instead of `main.py`. The app's async Postgres pool (psycopg) can't use the event loop uvicorn picks on Windows, so the app fails at startup. `serve_local.py` runs the same app on a loop that works, on `127.0.0.1:8000` without auto-reload (`--port` to change it).
+
 The script reads `CHAT_API_KEY` from the environment or `--api-key <key>`; it doesn't read `.env` itself, so `--env-file .env` passes it in. To run a different dataset, pass `--dataset <path>`, for example `--dataset data/eval/eval_dataset_v2.json`; a relative path resolves from the current directory. The script prints the dataset path, version and case count when it starts, and `--output` saves them in the results file as `{"dataset": {...}, "repeat": N, "summary": {...}, "results": [...]}`.
 
 **The score is a pass rate over N runs.** The hosted model is not deterministic, even at `temperature: 0.0`: two runs of the same questions can get different wording, and a case can pass in one run and fail in the next. A single run of 28 cases is one sample, so it can't tell a stable case from a lucky one. `--repeat N` (default 1) runs the whole dataset N times, one full pass after another, and reports:
@@ -273,7 +275,8 @@ config/config.yaml            # Runtime config (no secrets)
 
 scripts/
 ├── ingest.py                 # Corpus ingestion
-└── eval.py                   # Evaluation harness
+├── eval.py                   # Evaluation harness
+└── serve_local.py            # Local server that also works on Windows (no reload)
 
 data/
 ├── corpus/                   # 45 Markdown documents, one folder per corpus
