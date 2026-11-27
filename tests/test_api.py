@@ -859,3 +859,143 @@ def test_ws_refuses_cross_origin_when_list_is_empty(client, app_config, clock):
         ):
             pass
     assert exc_info.value.code == app_module.WS_CLOSE_POLICY_VIOLATION
+
+
+# ── Rate-limit key behind a proxy (PER-22) ───────────────────────────────────
+# The module is rebuilt with TRUSTED_PROXY_HOPS set, so the real limiter and key
+# function run. TestClient's peer address is always "testclient", so without a
+# trusted hop every request shares one bucket, as all visitors do behind Cloud
+# Run today.
+
+VISITOR_A = "203.0.113.7"
+VISITOR_B = "198.51.100.23"
+TOKEN_LIMIT = 10  # auth.token_requests_per_minute in the test config
+
+
+@pytest.fixture
+def app_with_hops(monkeypatch, app_config):
+    """Rebuild src.api.app with TRUSTED_PROXY_HOPS set; yields a factory."""
+
+    def build(value: str | None) -> TestClient:
+        if value is None:
+            monkeypatch.delenv("TRUSTED_PROXY_HOPS", raising=False)
+        else:
+            monkeypatch.setenv("TRUSTED_PROXY_HOPS", value)
+        importlib.reload(app_module)
+        app_module._app_state.update(
+            config=app_config, vector_store=MagicMock(), graph=MagicMock()
+        )
+        app_module.limiter.reset()
+        return TestClient(app_module.app)
+
+    yield build
+    monkeypatch.delenv("TRUSTED_PROXY_HOPS", raising=False)
+    importlib.reload(app_module)
+
+
+def _token_codes(client: TestClient, forwarded: list[str], n: int) -> list[int]:
+    """`n` token requests, each sent with the X-Forwarded-For header `forwarded[i]`
+    (cycled)."""
+    return [
+        client.post(
+            "/auth/session", json={"session_id": SID},
+            headers={"X-Forwarded-For": forwarded[i % len(forwarded)]},
+        ).status_code
+        for i in range(n)
+    ]
+
+
+def test_rate_limit_counts_each_visitor_separately_behind_one_proxy(app_with_hops, clock):
+    client = app_with_hops("1")
+    a = _token_codes(client, [VISITOR_A], TOKEN_LIMIT + 1)
+    assert a == [200] * TOKEN_LIMIT + [429]
+    # Visitor B, behind the same proxy, still has a full bucket.
+    assert _token_codes(client, [VISITOR_B], 1) == [200]
+
+
+def test_rate_limit_ignores_entries_the_client_sends(app_with_hops, clock):
+    """Changing the leftmost entries (client-controlled) does not escape the limit:
+    Cloud Run appends the real address last."""
+    client = app_with_hops("1")
+    spoofed = [f"10.0.0.{i}, {VISITOR_A}" for i in range(TOKEN_LIMIT + 1)]
+    assert _token_codes(client, spoofed, TOKEN_LIMIT + 1) == [200] * TOKEN_LIMIT + [429]
+    # A fake address equal to another visitor's does not use up that visitor's bucket.
+    assert _token_codes(client, [f"{VISITOR_B}, {VISITOR_A}"], 1) == [429]
+    assert _token_codes(client, [VISITOR_B], 1) == [200]
+
+
+def test_rate_limit_with_two_hops_uses_the_second_entry_from_the_right(app_with_hops, clock):
+    client = app_with_hops("2")
+    lb = "35.191.0.1"  # e.g. a load balancer in front of the service
+    assert _token_codes(client, [f"evil, {VISITOR_A}, {lb}"], TOKEN_LIMIT + 1)[-1] == 429
+    assert _token_codes(client, [f"{VISITOR_B}, {lb}"], 1) == [200]
+
+
+def test_rate_limit_combines_repeated_forwarded_headers(app_with_hops, clock):
+    """A client-sent X-Forwarded-For header and the one a proxy adds are read in
+    order, so the proxy's entry is still the last one."""
+    client = app_with_hops("1")
+    codes = [
+        client.post(
+            "/auth/session", json={"session_id": SID},
+            headers=[("X-Forwarded-For", f"10.9.9.{i}"), ("X-Forwarded-For", VISITOR_A)],
+        ).status_code
+        for i in range(TOKEN_LIMIT + 1)
+    ]
+    assert codes == [200] * TOKEN_LIMIT + [429]
+
+
+@pytest.mark.parametrize("value", [None, "0"])
+def test_rate_limit_without_trusted_hops_keys_on_the_peer(app_with_hops, clock, value):
+    """Locally (no proxy setting) X-Forwarded-For is ignored entirely."""
+    client = app_with_hops(value)
+    distinct = [f"203.0.113.{i}" for i in range(TOKEN_LIMIT + 1)]
+    assert _token_codes(client, distinct, TOKEN_LIMIT + 1)[-1] == 429
+
+
+@pytest.mark.parametrize("forwarded", ["", "not-an-ip", " , "])
+def test_rate_limit_falls_back_to_the_peer_without_a_usable_entry(
+    app_with_hops, clock, forwarded
+):
+    client = app_with_hops("1")
+    # Alternate with requests that send no header at all: both must land in the
+    # peer's bucket (an unusable entry is not a key of its own).
+    codes = [
+        client.post(
+            "/auth/session", json={"session_id": SID},
+            headers={"X-Forwarded-For": forwarded} if forwarded and i % 2 else {},
+        ).status_code
+        for i in range(TOKEN_LIMIT + 1)
+    ]
+    assert codes == [200] * TOKEN_LIMIT + [429], "all share the peer's bucket"
+
+
+def test_chat_rate_limit_uses_the_same_key(app_with_hops, app_config):
+    client = app_with_hops("1")
+    app_module._app_state["config"] = replace(
+        app_config, rate_limit=replace(app_config.rate_limit, requests_per_minute=2)
+    )
+
+    def chat(visitor: str) -> int:
+        return client.post(
+            "/chat", json={"query": "hi"},
+            headers={**bearer(app_config.chat_api_key), "X-Forwarded-For": f"1.2.3.4, {visitor}"},
+        ).status_code
+
+    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)):
+        assert [chat(VISITOR_A) for _ in range(3)] == [200, 200, 429]
+        assert chat(VISITOR_B) == 200
+
+
+def test_rate_limit_key_source_is_logged_once(app_with_hops, clock, caplog):
+    client = app_with_hops("1")
+    with caplog.at_level(logging.INFO, logger=app_module.__name__):
+        _token_codes(client, [f"10.0.0.1, {VISITOR_A}"], 3)
+    lines = [r.getMessage() for r in caplog.records if "Rate-limit key source" in r.getMessage()]
+    assert len(lines) == 1
+    assert "TRUSTED_PROXY_HOPS=1" in lines[0] and lines[0].endswith(f"key={VISITOR_A}")
+
+
+def test_bad_trusted_proxy_hops_fails_app_build(app_with_hops):
+    with pytest.raises(ValueError, match="TRUSTED_PROXY_HOPS"):
+        app_with_hops("-1")

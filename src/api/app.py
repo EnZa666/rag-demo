@@ -19,6 +19,7 @@ CORS headers are sent only to origins in CORS_ALLOWED_ORIGINS (none if empty).
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import os
 import uuid
@@ -50,7 +51,7 @@ from src.api.auth import (
 from src.api.models import ChatRequest, ChatResponse, SessionTokenRequest, SessionTokenResponse
 from src.channels.base import AgentInput
 from src.channels.web import WebChannelAdapter
-from src.config import load_config, parse_cors_allowed_origins
+from src.config import load_config, parse_cors_allowed_origins, parse_trusted_proxy_hops
 from src.escalation.handler import build_escalation_handler
 from src.gateway.router import build_llm
 from src.ingestion.parsers.markdown_parser import MarkdownParser
@@ -118,7 +119,40 @@ async def lifespan(app: FastAPI):
 
 # ── App ───────────────────────────────────────────────────────────────────────
 
-limiter = Limiter(key_func=get_remote_address)
+# Rate-limit key (PER-22). Behind Cloud Run the peer address is Google's front
+# end, so every visitor would share one bucket. With TRUSTED_PROXY_HOPS = N the
+# key is the Nth X-Forwarded-For entry from the right: the address the Nth
+# trusted proxy saw. Entries further left are whatever the client sent, so they
+# are never used. Parsed here, like CORS_ALLOWED_ORIGINS, because the key
+# function is fixed when the app is built.
+_TRUSTED_PROXY_HOPS = parse_trusted_proxy_hops(os.getenv("TRUSTED_PROXY_HOPS", ""))
+_key_source_logged = False
+
+
+def rate_limit_key(request: Request) -> str:
+    """The client address that per-IP rate limits count against."""
+    global _key_source_logged
+    peer = get_remote_address(request)
+    key = peer
+    forwarded = ",".join(request.headers.getlist("x-forwarded-for"))
+    if _TRUSTED_PROXY_HOPS:
+        entries = [e.strip() for e in forwarded.split(",") if e.strip()]
+        if len(entries) >= _TRUSTED_PROXY_HOPS:
+            try:
+                key = str(ipaddress.ip_address(entries[-_TRUSTED_PROXY_HOPS]))
+            except ValueError:
+                pass  # not an IP: keep the peer address
+    if not _key_source_logged:
+        # Once per process, so a deploy can confirm TRUSTED_PROXY_HOPS is right.
+        _key_source_logged = True
+        logger.info(
+            "Rate-limit key source: peer=%s X-Forwarded-For=%r TRUSTED_PROXY_HOPS=%d -> key=%s",
+            peer, forwarded, _TRUSTED_PROXY_HOPS, key,
+        )
+    return key
+
+
+limiter = Limiter(key_func=rate_limit_key)
 app = FastAPI(title="RAG Demo", lifespan=lifespan)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)

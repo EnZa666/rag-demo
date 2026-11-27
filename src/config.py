@@ -109,6 +109,29 @@ class AppConfig:
     # Browser origins allowed to call the API cross-origin (CORS_ALLOWED_ORIGINS).
     # Empty means same-origin only.
     cors_allowed_origins: list[str] = field(default_factory=list)
+    # How many proxies in front of the app append to X-Forwarded-For
+    # (TRUSTED_PROXY_HOPS). 0 means the rate-limit key is the peer address.
+    trusted_proxy_hops: int = 0
+
+
+MAX_TRUSTED_PROXY_HOPS = 5
+
+
+def parse_trusted_proxy_hops(value: str) -> int:
+    """Parse TRUSTED_PROXY_HOPS: a whole number from 0 to MAX_TRUSTED_PROXY_HOPS.
+
+    Empty means 0. Like parse_cors_allowed_origins, the app also calls this when
+    it is built, because the rate limiter's key function is fixed then.
+    """
+    value = value.strip()
+    if not value:
+        return 0
+    if not value.isdigit() or int(value) > MAX_TRUSTED_PROXY_HOPS:
+        raise ValueError(
+            f"TRUSTED_PROXY_HOPS must be a whole number from 0 to {MAX_TRUSTED_PROXY_HOPS}, "
+            f"got {value!r}. Use 1 on Cloud Run."
+        )
+    return int(value)
 
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
@@ -170,7 +193,8 @@ def load_config(config_path: Path | None = None) -> AppConfig:
 
     Raises ValueError if any required secret is missing, or if
     SESSION_TOKEN_SECRET is shorter than MIN_SESSION_TOKEN_SECRET_BYTES, or if
-    CORS_ALLOWED_ORIGINS is not a list of origins (see parse_cors_allowed_origins).
+    CORS_ALLOWED_ORIGINS is not a list of origins (see parse_cors_allowed_origins), or
+    if TRUSTED_PROXY_HOPS is not 0-5 (see parse_trusted_proxy_hops).
     """
     path = config_path or _ROOT / "config" / "config.yaml"
     with open(path) as f:
@@ -216,4 +240,5 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         langsmith_api_key=os.getenv("LANGSMITH_API_KEY", ""),
         langsmith_tracing=os.getenv("LANGSMITH_TRACING", "false").lower() == "true",
         cors_allowed_origins=parse_cors_allowed_origins(os.getenv("CORS_ALLOWED_ORIGINS", "")),
+        trusted_proxy_hops=parse_trusted_proxy_hops(os.getenv("TRUSTED_PROXY_HOPS", "")),
     )
