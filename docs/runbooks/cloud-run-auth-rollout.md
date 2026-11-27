@@ -1,15 +1,17 @@
-# PER-12 runbook: roll the API auth change out to Cloud Run
+# PER-12 runbook: roll current master out to Cloud Run (API auth, embedded widget, CORS, per-visitor rate limits)
 
-* Ticket: PER-12 – Roll the API auth change out to Cloud Run (Linear)
-* Source of truth: `docs/api-auth/spec.md` → "Risks and rollout" (Current GCP setup, Deployment steps 1–9, Rollback, Rotating a secret), acceptance criterion **AC-15**
-* Code checked: `master` at `7fd108d` (merge of PR #12, PER-11). CI (`pytest`) on that commit: **success** (push run finished 2026-11-26 20:06 Paris time).
-* Written: 2026-11-26. This runbook was prepared without running any cloud command. Every value marked `<…>` is a placeholder.
+* Tickets closed by this deploy (Linear): **PER-12** (roll the API auth change out to Cloud Run), **PER-20** AC-17 (the widget works on the deployed service, desktop and phone) and **PER-22** (rate limits count each visitor behind Cloud Run). See 8.3.
+* Sources of truth: `docs/api-auth/spec.md` → "Risks and rollout" (Current GCP setup, Deployment steps 1–9, Rollback, Rotating a secret), acceptance criterion **AC-15**; `docs/floating-widget/spec.md` (AC-17); `README.md` ("Embedding the chat widget", "Hosting setups", "Content Security Policy"); `ARCHITECTURE.md` §5.
+* Code checked: `master` at **`b4502fa`** (merge of PR #23, PER-22). CI (`pytest`, including the Playwright widget tests) on that commit: **success** (push run finished 2026-11-27 11:56 Paris time).
+* Written: 2026-11-26 for `7fd108d`; **updated 2026-11-27 for `b4502fa`**. This runbook was prepared without running any cloud command. Every value marked `<…>` is a placeholder.
+
+> **History.** The first version of this runbook targeted `master` at `7fd108d` (API auth only, PER-8 to PER-11) and was tested locally against that commit (see "History" under 6.4). PER-12 is still open: that version was not deployed. `master` has since gained the embedded widget, the CORS / `/ws` `Origin` check and per-visitor rate limits. **Deploy `b4502fa` or later, not `7fd108d`.**
 
 **How to read the markers**
 
 * No marker: read from the ticket, `docs/api-auth/spec.md` or the code.
 * **[inferred]**: my own reasoning or general Cloud Run / gcloud knowledge. It is not in the ticket or the repo. Check it before relying on it.
-* **[differs from ticket]**: the ticket or spec says something else, or misses something the merged code needs. See section 11 for the list.
+* **[differs from ticket]**: a ticket or spec says something else, or misses something the merged code needs. See section 11 for the list.
 
 ---
 
@@ -17,30 +19,48 @@
 
 ### What changes in production
 
-The `rag-demo` Cloud Run service moves from the pre-auth build to `master` at `7fd108d`, which contains:
+The `rag-demo` Cloud Run service moves from the pre-auth build to `master` at `b4502fa`, which contains:
 
 | Ticket | PR | Change in production |
 |---|---|---|
+| | | **API auth (the original scope of this runbook, `7fd108d`)** |
 | PER-8 | #5 (eval.py follow-ups in #6, #7; tests/CI in #8, #9) | `POST /chat` needs `Authorization: Bearer <CHAT_API_KEY>` (or a session token). Otherwise `401` with `WWW-Authenticate: Bearer` and `{"detail":"Not authenticated"}`. `scripts/eval.py` gets `--api-key`. `/admin/upload` key check becomes constant-time. |
 | PER-9 | #10 | `GET /health` stays open but returns `{"status":"ok","db":"error"}` with no error text when the DB fails. |
 | PER-10 | #11 | New `POST /auth/session` (no credential, 10 requests/min per IP) issues a 30-minute HMAC token bound to one `session_id`. `/chat` accepts that token only when the body's `session_id` matches. |
-| PER-11 | #12 | `WS /ws/{session_id}` needs subprotocols `["bearer", <token or API key>]`. With none, the handshake fails with `403`. Expired tokens close the socket with `4401`. The widget (now `static/widget/rag-widget.js`) gets a token and reconnects by itself. |
+| PER-11 | #12 | `WS /ws/{session_id}` needs subprotocols `["bearer", <token or API key>]`. With none, the handshake fails with `403`. Expired tokens close the socket with `4401`. The widget gets a token and reconnects by itself. |
+| | | **Added since `7fd108d`** |
+| PER-14, PER-16 to PER-19, PER-21 | #14, #16, #17, #18, #19, #22 | **Embedded widget.** `GET /` is now a sample host page ("Meridian Labs", `static/sample.html`) that loads the widget with one `<script type="module" src="/widget/rag-widget.js" data-rag-widget>` tag. A launcher button sits bottom-right; it opens a panel (`closed` / `compact` / `large`; below 640 px wide an open panel fills the screen; `Esc` steps down one level). The panel keeps the conversation and its state for the tab (`sessionStorage`), shows an unread dot for replies that arrive while closed, and reads `data-*` settings from the script tag. **A closed widget makes no API requests**; the chat socket is open only while the panel is open and the tab is visible (PER-21). New routes: `/widget/*` (the bundle, with vendored `marked` and `DOMPurify`, byte-identical to their official npm releases) and `/static/*` (the sample page's CSS). **Gone:** the old full-page chat (`static/index.html`) and `static/widget.js`. |
+| PER-15 | #15 | **Allowed origins.** Optional env var `CORS_ALLOWED_ORIGINS` (empty = same-origin only; no CORS headers at all). `/ws` now checks the handshake's `Origin`: none (non-browser), the service's own origin, or a listed origin; anything else is refused with `403` before the credential is checked. The Dockerfile `CMD` gains `--proxy-headers`. **Not set in this deploy** (see the decision box in 4.5). |
+| PER-20 | #21 | Docs only: `README.md` "Embedding the chat widget", "Hosting setups", "Content Security Policy"; `ARCHITECTURE.md` describes the embedded widget. Its AC-17 (the widget works on the deployed service, desktop and phone) is checked by this runbook (6.5). |
+| PER-22 | #23 | **Per-visitor rate limits.** Optional env var `TRUSTED_PROXY_HOPS` (0–5, default 0). With N > 0 the per-IP limits on `POST /auth/session` (10/min) and `POST /chat` (20/min) key on the Nth `X-Forwarded-For` entry from the right; entries further left (client-controlled) are never used; a missing or non-IP entry falls back to the peer address. Behind Cloud Run the peer is Google's front end, so without it every visitor shares one bucket. Each process is meant to log one line `Rate-limit key source: peer=… X-Forwarded-For=… TRUSTED_PROXY_HOPS=… -> key=…` (but see 6.8: on `b4502fa` it is not emitted). **This deploy sets `TRUSTED_PROXY_HOPS=1`.** |
 
-Two new **required** env vars: `CHAT_API_KEY` and `SESSION_TOKEN_SECRET` (at least 32 bytes). `src/config.py` `load_config()` raises `ValueError` at startup if either is missing or the secret is too short, so **the new image will not start without them**.
+Env vars this deploy adds (all with `--update-env-vars`, see step 5):
 
-Why: before this change anyone with the URL could spend the paid Ark LLM/embedding quota through `/chat` or `/ws`, write into any session's checkpoint thread, and read DB error text from `/health`.
+| Name | Value | Why |
+|---|---|---|
+| `CHAT_API_KEY` | new secret | **Required**: `load_config()` raises `ValueError` at startup without it. |
+| `SESSION_TOKEN_SECRET` | new secret, at least 32 bytes | **Required**, same as above. |
+| `TRUSTED_PROXY_HOPS` | `1` | Optional to the code, but needed on Cloud Run for per-visitor limits (PER-22). Anything but a whole number 0–5 makes start-up fail. |
+| `CORS_ALLOWED_ORIGINS` | **not set** | The sample page, the widget and the API are all served by this one service, so the widget is same-origin. See 4.5. |
+
+So **the new image will not start without `CHAT_API_KEY` and `SESSION_TOKEN_SECRET`**, and the service ends with **10** env vars (7 existing + 3 new; see step 6).
+
+Why: before this change anyone with the URL could spend the paid Ark LLM/embedding quota through `/chat` or `/ws`, write into any session's checkpoint thread, and read DB error text from `/health`. The widget work turns the demo into the embeddable widget clients will host, and PER-22 stops one visitor from using up the token limit for everyone.
 
 ### Expected downtime and risk
 
 * **Downtime: none expected for the service.** Cloud Run keeps the old revision serving until the new one is Ready. If the new revision fails to start (for example a missing env var), traffic stays on the old revision. **[inferred: standard Cloud Run behaviour]**
 * **Breaking change for clients, by design.** At the moment traffic moves:
   * `scripts/eval.py` and any other HTTP client without the new key get `401`.
-  * Browser tabs that loaded the **old** widget before the switch run the old `widget.js`, which opens `/ws` with no token. Their reconnects get `403`. Users must reload the page. Open WebSocket connections on the old revision drop when its instances shut down. **[inferred]**
-* **Risk: low to medium.** The code is tested (CI green). The main operational risks are:
+  * Browser tabs that loaded the **old** full-page chat before the switch run the old `widget.js`, which opens `/ws` with no token. Their reconnects get `403`. Users must reload the page, which then shows the new sample page with the launcher. Open WebSocket connections on the old revision drop when its instances shut down. **[inferred]**
+  * Anyone who bookmarked or linked `/static/index.html` or `/static/widget.js` gets `404`; `/` is the entry point now.
+* **Risk: low to medium.** The code is tested (CI green, including the Playwright widget tests). The main operational risks are:
   1. Using `--set-env-vars` by mistake, which wipes the 7 existing settings (Supabase, Ark, Slack, admin key) and breaks the service. See the warning in step 5.
   2. Leaking a secret into shell history, logs or a ticket.
   3. Deploying a different build than intended (`:latest` drift). This runbook deploys by digest.
-* Rollback is one command (section 7) and takes effect in seconds.
+  4. A wrong `TRUSTED_PROXY_HOPS` (for example a typo such as `l` instead of `1`) stops the new revision from starting. That is safe (traffic stays on the old revision) but blocks the deploy; fix the value and redeploy.
+  5. Setting `CORS_ALLOWED_ORIGINS` to a bad value (`*`, a path) also stops start-up. This deploy does not set it.
+* Rollback is one command (section 7) and takes effect in seconds. It also brings back the old full-page chat (no launcher).
 
 ---
 
@@ -53,6 +73,8 @@ Why: before this change anyone with the URL could spend the paid Ark LLM/embeddi
 * For the WebSocket tests (6.4):
   * [`uv`](https://docs.astral.sh/uv/), which fetches the `websockets` package for the 6.4 script (`uv run --no-project --with websockets …`), or Python with `websockets` (`pip install websockets` in a throwaway venv). **[inferred]**
   * Optional: [`websocat`](https://github.com/vi/websocat), for the untested alternative in 6.4.
+* For the widget check (6.5): a desktop browser with DevTools (Chrome or Edge: device toolbar for the 375 × 667 check). A real phone is a nice extra, not required.
+* For the rate-limit check (6.8): a **second network** for one request, for example a phone on mobile data (Wi-Fi off) or Cloud Shell.
 * A shell with bash syntax: Git Bash or Cloud Shell, as the spec says. All commands below are bash.
 * A password manager to store the two new secrets.
 
@@ -70,6 +92,8 @@ Why: before this change anyone with the URL could spend the paid Ark LLM/embeddi
 | Existing env vars (7) | `ARK_API_KEY`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_DB_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SLACK_WEBHOOK_URL`, `ADMIN_API_KEY` (all plain env vars) |
 | Secret Manager | **Not enabled**. Moving to it is out of scope for PER-12. |
 | Keep-alive | Cloud Scheduler job `rag-demo-keepalive`, `*/10 * * * *`, `GET …/health`, no auth header |
+| Max instances | `1` (PER-22 ticket: "The service runs with `--max-instances 1`"). The rate limits live in each instance's memory, so the 429 test in 6.8 assumes one instance. Checked in 3.5. |
+| Env vars after this deploy (10) | the 7 above + `CHAT_API_KEY`, `SESSION_TOKEN_SECRET`, `TRUSTED_PROXY_HOPS`. `CORS_ALLOWED_ORIGINS` stays unset. |
 
 ### IAM roles you need **[inferred]**
 
@@ -150,7 +174,7 @@ gcloud run services describe $SERVICE --region $REGION --format=json \
 
 Expected: 7 names, all `plain`, `count: 7`. If any shows `secret-ref`, Secret Manager is in use after all: stop and update the plan (see 4.3).
 
-Also note: `CHAT_API_KEY` and `SESSION_TOKEN_SECRET` must **not** be listed yet. If they are, someone already started this rollout. Stop and check.
+Also note: `CHAT_API_KEY`, `SESSION_TOKEN_SECRET`, `TRUSTED_PROXY_HOPS` and `CORS_ALLOWED_ORIGINS` must **not** be listed yet. If any of them is, someone already started this rollout (or set CORS on purpose). Stop and check.
 
 ### 3.3 Confirm master's CI is green
 
@@ -158,7 +182,7 @@ Also note: `CHAT_API_KEY` and `SESSION_TOKEN_SECRET` must **not** be listed yet.
 gh run list --repo EnZa666/rag-demo --branch master --workflow CI --limit 3
 ```
 
-The top row must be `completed  success` for the commit you will deploy. At the time of writing, that is `7fd108d` "Merge pull request #12 from EnZa666/per-11-fix" (CI passed). You can also check the Actions tab on GitHub.
+The top row must be `completed  success` for the commit you will deploy. At the time of writing, that is `b4502fa` "Merge pull request #23 …" (CI passed 2026-11-27, 11:56 Paris time). You can also check the Actions tab on GitHub. (When this runbook was first written, the target was `7fd108d`, "Merge pull request #12"; that is no longer the commit to deploy.)
 
 ### 3.4 Confirm which commit will be built
 
@@ -169,20 +193,35 @@ git fetch origin
 git switch master
 git pull --ff-only
 git status --porcelain          # must print nothing (no local changes, no stray files)
-git rev-parse HEAD              # must equal the commit whose CI is green (7fd108d… at time of writing)
+git rev-parse HEAD              # must equal the commit whose CI is green (b4502fa… at time of writing)
 git log --oneline -1
 DEPLOY_COMMIT=$(git rev-parse HEAD)
 ```
 
-Check the commit includes all four tickets:
+Check the commit includes the auth tickets, the widget work, the origin check and the rate-limit fix:
 
 ```bash
-git log --oneline -12 | grep -E "PER-(8|9|10|11)"
+git log --oneline -60 | grep -oE "PER-(8|9|10|11|14|15|16|17|18|19|20|21|22)\b" | sort -u -t- -k2n | tr '\n' ' '
+# expect: PER-8 PER-9 PER-10 PER-11 PER-14 PER-15 PER-16 PER-17 PER-18 PER-19 PER-20 PER-21 PER-22
+grep "^CMD" deploy/Dockerfile | grep -c -- "--proxy-headers"   # 1
+ls static/widget/rag-widget.js static/sample.html       # both exist
+ls static/index.html static/widget.js 2>&1 | grep -c "No such file"   # 2 (old chat gone)
 ```
 
-The ticket's warning applies: **do not deploy a commit between PER-8 and PER-11**. Only `7fd108d` or later.
+The ticket's warning applies: **do not deploy a commit between PER-8 and PER-11**. Only `b4502fa` or later. (`7fd108d`, the original target, would deploy the API auth without the widget, the origin check or the rate-limit fix.)
 
 Note: there is no `.gcloudignore`, so gcloud uses `.gitignore` to decide what to upload. `.env` is in `.gitignore`, and the Dockerfile only copies `src/`, `static/`, `config/`, `main.py`, `pyproject.toml` and `README.md`, so no local secret reaches the image. **[inferred: gcloud's default `.gitignore` handling]**
+
+### 3.5 Confirm the service runs at most one instance (for the rate-limit test)
+
+Read-only. The limits are kept in memory per instance, so with more than one instance the 11-request test in 6.8 may not reach `429` on the instance that serves it.
+
+```bash
+gcloud run services describe $SERVICE --region $REGION --format=json \
+| python -c "import sys,json; a=json.load(sys.stdin)['spec']['template']['metadata'].get('annotations',{}); print('maxScale:', a.get('autoscaling.knative.dev/maxScale','(not set)'))"
+```
+
+Expected: `maxScale: 1`. If it is higher or not set, **do not change it in this deploy**; just note it, and treat a missing `429` in 6.8 as inconclusive rather than a failure. **[inferred: Cloud Run annotation name]**
 
 ---
 
@@ -240,6 +279,17 @@ Why this is safe in shell history: history records the command text, `CHAT_API_K
 
 Caveat **[inferred]**: values passed on a command line (`--update-env-vars …=$CHAT_API_KEY`, `curl -H "Authorization: Bearer $CHAT_API_KEY"`) are visible to other processes on your machine while the command runs. That is acceptable on your own workstation. Do not run this on a shared host.
 
+### 4.5 The two non-secret settings
+
+**`TRUSTED_PROXY_HOPS=1`.** Not a secret. On Cloud Run, Google's front end is the one proxy that appends the visitor's address to `X-Forwarded-For`, so 1 makes the rate-limit key the visitor's IP (`ARCHITECTURE.md` §5, `.env.example`). Use exactly `1`: anything but a whole number 0–5 stops the container from starting. Add one per extra proxy only if a client later puts its own reverse proxy in front of this service (not the case for this deploy).
+
+> **Decision box: `CORS_ALLOWED_ORIGINS` — leave it UNSET for this deploy.**
+>
+> * **Why unset:** the sample page (`/`), the widget bundle (`/widget/…`) and the API (`/auth/session`, `/chat`, `/ws`) are all served by this one Cloud Run service, so the widget's calls are same-origin. Same-origin needs no CORS headers, and `/ws` always accepts the service's own origin. Empty means "same-origin only": no CORS headers are sent at all.
+> * **When to set it:** only when a client hosts the widget page on **another origin** that calls this service directly (the README's "subdomain" setup, for example `https://www.client.com` calling `https://api.client.com`). With a reverse proxy that keeps `Host` and sets `X-Forwarded-Proto`, the widget is same-origin again and it stays unset (README "Hosting setups").
+> * **Format** (`parse_cors_allowed_origins` in `src/config.py`): a comma-separated list of exact origins, `scheme://host[:port]`, `http` or `https` only, for example `https://www.client.com,https://client.com`. **`*` is rejected. Paths (even a trailing `/`), queries, fragments and `user@` credentials are rejected.** A bad value makes the app fail at start-up (`ValueError`), so a bad deploy never becomes Ready and traffic stays on the old revision.
+> * **How, later:** a separate change with `--update-env-vars CORS_ALLOWED_ORIGINS=…`. Because the value contains commas, use gcloud's alternate delimiter: `--update-env-vars '^;^CORS_ALLOWED_ORIGINS=https://www.client.com,https://client.com'` **[inferred: gcloud escaping syntax]**. Setting it adds an 11th env var.
+
 ---
 
 ## 5. Build and deploy
@@ -266,29 +316,29 @@ gcloud builds list --limit=1 --format="value(id,createTime,status,results.images
 
 The status must be `SUCCESS` and the digest must equal `$DIGEST`. If not (someone else built at the same time), take the digest from your build's row instead. Write `DEPLOY_COMMIT` and `DIGEST` in your deploy notes.
 
-Alternatively, if the right image is already in Artifact Registry, skip the build and set `DIGEST` to that image's `sha256:…` digest. Make sure it was built from `7fd108d` or later.
+Alternatively, if the right image is already in Artifact Registry, skip the build and set `DIGEST` to that image's `sha256:…` digest. Make sure it was built from `b4502fa` or later (an image built from `7fd108d` lacks the widget, the origin check and `TRUSTED_PROXY_HOPS`).
 
-### Step 5 (spec): deploy the image and the two env vars in one command
+### Step 5 (spec): deploy the image and the three env vars in one command
 
 > ## ⚠️ `--update-env-vars` ONLY. NEVER `--set-env-vars`.
 >
 > `--set-env-vars` **replaces the whole list**. It would delete `ARK_API_KEY`, the four `SUPABASE_*` values, `SLACK_WEBHOOK_URL` and `ADMIN_API_KEY`. The new revision would then fail to start (missing Supabase vars) or, worse, run without Ark/Slack. Also do not use `--env-vars-file`, `--clear-env-vars` or `--remove-env-vars` in this rollout.
 
-The ticket requires the image and both env vars in **one** `gcloud run deploy`, so the new code never runs without its secrets. Two ways to do that:
+The ticket requires the image and both secrets in **one** `gcloud run deploy`, so the new code never runs without them. `TRUSTED_PROXY_HOPS=1` goes in the same command, so per-visitor limits are on from the first request. `CORS_ALLOWED_ORIGINS` is **not** passed (4.5). Two ways to do that:
 
 **Option A, recommended: deploy with no traffic, smoke-test a tagged URL, then shift. [inferred; compatible with the ticket]**
 
-This is still a single `gcloud run deploy` with the image and both env vars, as the ticket requires. It only adds a test step before users see the change.
+This is still a single `gcloud run deploy` with the image and the env vars, as the ticket requires. It only adds a test step before users see the change.
 
 ```bash
 gcloud run deploy $SERVICE --region $REGION \
   --image $IMAGE@$DIGEST \
-  --update-env-vars CHAT_API_KEY=$CHAT_API_KEY,SESSION_TOKEN_SECRET=$SESSION_TOKEN_SECRET \
+  --update-env-vars CHAT_API_KEY=$CHAT_API_KEY,SESSION_TOKEN_SECRET=$SESSION_TOKEN_SECRET,TRUSTED_PROXY_HOPS=1 \
   --no-traffic \
   --tag per12
 ```
 
-* If the revision fails to become Ready, the command fails and nothing changes for users. Check the revision's logs (`gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="rag-demo" AND severity>=ERROR' --limit 20 --freshness=15m`). A `ValueError` about `CHAT_API_KEY` / `SESSION_TOKEN_SECRET` means the vars did not get through.
+* If the revision fails to become Ready, the command fails and nothing changes for users. Check the revision's logs (`gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="rag-demo" AND severity>=ERROR' --limit 20 --freshness=15m`). A `ValueError` about `CHAT_API_KEY` / `SESSION_TOKEN_SECRET` means the vars did not get through; one about `TRUSTED_PROXY_HOPS` means its value is not `1`; one about `CORS_ALLOWED_ORIGINS` means it was set (it should not be).
 * Get the new revision name and the tag URL:
 
   ```bash
@@ -300,14 +350,14 @@ gcloud run deploy $SERVICE --region $REGION \
   ```
 
   The tag URL looks like `https://per12---rag-demo-<SERVICE_HASH>-uc.a.run.app`.
-* Run section 6 checks 6.1–6.6 against `URL=$TAG_URL`. All must pass.
+* Run section 6 checks 6.1–6.6 against `URL=$TAG_URL`. All must pass. (The widget on the tag URL is same-origin with the tag URL, so 6.5 works there too.)
 * Then send all traffic to the new revision and make the service follow the latest revision again:
 
   ```bash
   gcloud run services update-traffic $SERVICE --region $REGION --to-latest
   ```
 
-* Run section 6 again with `URL=` the main service URL, including 6.7 (keep-alive).
+* Run section 6 again with `URL=` the main service URL, including 6.7 (keep-alive) and 6.8 (rate limits).
 * Optional cleanup once done: `gcloud run services update-traffic $SERVICE --region $REGION --remove-tags per12`.
 
 **Option B: the spec's command as written (traffic moves immediately when Ready).**
@@ -315,19 +365,40 @@ gcloud run deploy $SERVICE --region $REGION \
 ```bash
 gcloud run deploy $SERVICE --region $REGION \
   --image $IMAGE@$DIGEST \
-  --update-env-vars CHAT_API_KEY=$CHAT_API_KEY,SESSION_TOKEN_SECRET=$SESSION_TOKEN_SECRET
+  --update-env-vars CHAT_API_KEY=$CHAT_API_KEY,SESSION_TOKEN_SECRET=$SESSION_TOKEN_SECRET,TRUSTED_PROXY_HOPS=1
 ```
 
 Then run all of section 6 against the main URL.
 
-### Step 6 (spec): check the service has all 9 env vars
+### Step 6 (spec): check the service has all 10 env vars
 
 ```bash
 gcloud run services describe $SERVICE --region $REGION \
   --format="value(spec.template.spec.containers[0].env[].name)"
 ```
 
-Expected: the 7 names from 3.2 **plus** `CHAT_API_KEY` and `SESSION_TOKEN_SECRET`, 9 in total. Also confirm the image:
+Expected: the 7 names from 3.2 **plus** `CHAT_API_KEY`, `SESSION_TOKEN_SECRET` and `TRUSTED_PROXY_HOPS`, **10 in total**, and **no** `CORS_ALLOWED_ORIGINS`. For the count and a plain/secret check without values, re-run the `python` one-liner from 3.2: expect `count: 10`, all `plain`.
+
+Why 10 (it was 9 when this runbook targeted `7fd108d`):
+
+| | Count |
+|---|---|
+| Existing on the service (3.2): `ARK_API_KEY`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_DB_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SLACK_WEBHOOK_URL`, `ADMIN_API_KEY` | 7 |
+| Added for API auth (required by `load_config()`): `CHAT_API_KEY`, `SESSION_TOKEN_SECRET` | +2 |
+| Added for per-visitor rate limits (PER-22): `TRUSTED_PROXY_HOPS=1` | +1 |
+| `CORS_ALLOWED_ORIGINS`: not set, same-origin deploy (4.5) | +0 |
+| `PORT`: set by Cloud Run itself (the Dockerfile's `ENV PORT` is in the image), never listed in the service's env | +0 |
+| **Total** | **10** |
+
+Also confirm the value of the one non-secret var (safe to print):
+
+```bash
+gcloud run services describe $SERVICE --region $REGION --format=json \
+| python -c "import sys,json; env=json.load(sys.stdin)['spec']['template']['spec']['containers'][0].get('env',[]); print([e.get('value') for e in env if e['name']=='TRUSTED_PROXY_HOPS'])"
+# expect ['1']
+```
+
+Also confirm the image:
 
 ```bash
 gcloud run revisions describe $NEW_REVISION --region $REGION --format="value(status.imageDigest)"   # equals $DIGEST
@@ -335,11 +406,20 @@ gcloud run revisions describe $NEW_REVISION --region $REGION --format="value(sta
 
 (With option B, set `NEW_REVISION` as in option A first.)
 
-Note: `ARCHITECTURE.md` speaks of "seven required variables". That is a **different** set of seven (the four `SUPABASE_*`, `ADMIN_API_KEY`, `CHAT_API_KEY`, `SESSION_TOKEN_SECRET`, which `load_config()` enforces). `ARK_API_KEY` and `SLACK_WEBHOOK_URL` are optional to `load_config()` but the service needs them at runtime. The target on Cloud Run is the **9** listed above.
+Note: `ARCHITECTURE.md` speaks of "seven required variables". That is a **different** set of seven (the four `SUPABASE_*`, `ADMIN_API_KEY`, `CHAT_API_KEY`, `SESSION_TOKEN_SECRET`, which `load_config()` enforces). `ARK_API_KEY` and `SLACK_WEBHOOK_URL` are optional to `load_config()` but the service needs them at runtime; `TRUSTED_PROXY_HOPS` is optional to `load_config()` but needed on Cloud Run. The target on Cloud Run is the **10** listed above. (PER-12's "Done when" still says 9; it predates PER-22. See section 11.)
 
 ---
 
-## 6. Verification (AC-15 plus the PER-10/PER-11 paths)
+## 6. Verification (AC-15, the PER-10/PER-11 paths, the widget's AC-17, the PER-15 origin check and PER-22)
+
+| Check | What | Re-confirmed on `b4502fa` |
+|---|---|---|
+| 6.1–6.3 | `/health`, `/chat`, `/auth/session` (API auth) | Unchanged by the widget work. `/auth/session` and `/chat` now key their limits on `TRUSTED_PROXY_HOPS`; the expected codes are the same. `pytest` covers them on `b4502fa`. |
+| 6.4 | `/ws` auth (`ws_smoke.py` a–f) **+ new case g, the `/ws` `Origin` check** | Run locally against `b4502fa` with stubs: all pass (see the results table in 6.4). |
+| 6.5 | **New:** the launcher on `/`, desktop and 375 × 667 (PER-20 AC-17), panel states, no requests while closed | Replaces the old full-page widget check. |
+| 6.6 | **10** env vars (was 9) | |
+| 6.7 | Keep-alive `200` | Unchanged. |
+| 6.8 | **New:** per-visitor rate limits (PER-22): key source and the 11th-request `429` | The 429 behaviour was run locally against `b4502fa`; the log line was found **not** to be emitted (see 6.8). |
 
 Set the target URL first:
 
@@ -404,11 +484,11 @@ curl -s -o /dev/null -w "%{http_code}\n" -X POST "$URL/chat" \
   -d '{"query":"hi"}'                                                            # 401
 ```
 
-Note: `POST /auth/session` is limited to 10 requests per minute per IP. Running these checks many times in a row can give `429`; wait a minute.
+Note: `POST /auth/session` is limited to 10 requests per minute per IP (per visitor IP, with `TRUSTED_PROXY_HOPS=1`). Running these checks many times in a row can give `429`; wait a minute. The widget (6.5) also calls it once per (re)connect.
 
-### 6.4 `/ws` refuses no token, accepts the bearer subprotocol with a token (PER-11) [differs from ticket: neither the ticket nor the spec's steps test `/ws`]
+### 6.4 `/ws` refuses no token, accepts the bearer subprotocol with a token (PER-11), and checks `Origin` (PER-15) [differs from ticket: neither the ticket nor the spec's steps test `/ws`]
 
-One self-contained Python script, `ws_smoke.py`, runs every `/ws` case and prints `PASS`, `FAIL` or `SKIPPED` for each, with the observed HTTP status or close code. **[inferred: script written for this runbook, not in the repo]**
+One self-contained Python script, `ws_smoke.py`, runs every `/ws` case and prints `PASS`, `FAIL` or `SKIPPED` for each, with the observed HTTP status or close code. **[inferred: script written for this runbook, not in the repo]** Case g (the `Origin` check) was added for `b4502fa`; a–f are unchanged.
 
 | Case | What it does | Expected |
 |---|---|---|
@@ -418,11 +498,13 @@ One self-contained Python script, `ws_smoke.py`, runs every `/ws` case and print
 | d | `CHAT_API_KEY` instead of a token; sends one question | accepted with `bearer`; one answer |
 | e | **Opt-in** (`--expiry`). Holds a socket open past the token's expiry, sends a message (e1), then reconnects with the expired token (e2) | e1: close `4401`; e2: `HTTP 403`. Without the flag: `SKIPPED` |
 | f | Error text is generic. On production: passive (see below) | `PASS` if a server error happened and the reply was only the generic text; `SKIPPED` if no error happened |
+| g1 | **Origin (PER-15).** Handshake with `Origin: https://origin-check.invalid` and the valid `CHAT_API_KEY` | refused, `HTTP 403` (only the Origin can cause it, since the key is valid) |
+| g2 | **Origin (PER-15).** Handshake with `Origin: $URL` (the service's own origin) and the token for `$SID`; **no question sent** | accepted with `bearer` |
 
 What it costs and touches:
 
-* **One** `POST /auth/session` call (the token is reused for b, c and e). That endpoint allows 10 calls per minute per IP. On `429` the script stops with `SETUP ERROR: … Wait 60 s, then run the script again.` and exit code 2.
-* **Two real questions** to production: one in c and one in d, each the short question `How do I reset my password?`. They run the LLM twice (a few cents of Ark quota) and write checkpoints under `$SID`. Case e's message is refused before the LLM runs, so it costs nothing.
+* **One** `POST /auth/session` call (the token is reused for b, c, e and g2). That endpoint allows 10 calls per minute per IP. On `429` the script stops with `SETUP ERROR: … Wait 60 s, then run the script again.` and exit code 2.
+* **Two real questions** to production: one in c and one in d, each the short question `How do I reset my password?`. They run the LLM twice (a few cents of Ark quota) and write checkpoints under `$SID`. Case e's message is refused before the LLM runs, and g sends no message, so they cost nothing.
 * It never prints `CHAT_API_KEY` or a token. The key is read **only** from the environment, never from an argument. Every output line goes through a filter that replaces the key and the token with `<redacted>`, and the script never prints a traceback: an unexpected error prints only its type and the filtered message.
 
 **Save it outside the repo** (a stray file in the checkout would break the clean-checkout check in 3.4 and could be uploaded by `gcloud builds submit`). In Git Bash, `/tmp` is your Windows temp folder:
@@ -440,7 +522,9 @@ Cases: a no credential -> 403; b token for another session_id -> 403;
 c token for SID -> 'bearer' + answer; d API key -> 'bearer' + answer;
 e (opt-in --expiry) token expiry -> close 4401, then handshake 403;
 f error text is generic (passive on production; forced only with
---expect-server-error, LOCAL ONLY).
+--expect-server-error, LOCAL ONLY);
+g Origin check (PER-15): g1 a foreign Origin with a valid key -> 403;
+g2 the service's own Origin with the token -> 'bearer' (no question sent).
 
 Calls POST /auth/session once. Sends 2 real questions (cases c and d).
 Never prints CHAT_API_KEY or tokens, not even in error messages.
@@ -475,6 +559,8 @@ GENERIC_ERROR = "Sorry, something went wrong. Please try again."
 LEAK_MARKERS = ("Traceback", 'File "', "psycopg", "postgresql://", "postgres://", "sqlalchemy")
 QUESTION = "How do I reset my password?"
 CORPUS = "customer_support"
+# Never a real site (.invalid is reserved), so it is never in CORS_ALLOWED_ORIGINS.
+FOREIGN_ORIGIN = "https://origin-check.invalid"
 OPEN_TIMEOUT = 20
 ANSWER_TIMEOUT = 120
 EXPIRY_MARGIN = 5
@@ -550,9 +636,11 @@ def mint_token(http_url: str, sid: str) -> tuple[str, int, float]:
     return token, int(body["expires_at"]), skew
 
 
-async def expect_refused(case: str, url: str, subprotocols: list[str] | None) -> None:
+async def expect_refused(case: str, url: str, subprotocols: list[str] | None,
+                         origin: str | None = None) -> None:
     try:
-        async with websockets.connect(url, subprotocols=subprotocols, open_timeout=OPEN_TIMEOUT) as conn:
+        async with websockets.connect(url, subprotocols=subprotocols, origin=origin,
+                                      open_timeout=OPEN_TIMEOUT) as conn:
             record(case, "FAIL", f"accepted (subprotocol {conn.subprotocol!r}); expected HTTP 403")
     except Exception as exc:
         observed = describe(exc)
@@ -626,6 +714,24 @@ def check_errors(replies: list[str], expect_error: bool) -> None:
                                 "(forcing one is local-only: --expect-server-error)")
 
 
+async def check_origin(ws_base: str, http_url: str, sid: str, token: str, key: str) -> None:
+    """Case g (PER-15). g1 sends a valid key, so only the Origin can cause the 403."""
+    url = f"{ws_base}/ws/{sid}"
+    await expect_refused("g1 foreign Origin + valid key -> 403", url, ["bearer", key],
+                         origin=FOREIGN_ORIGIN)
+    case = "g2 own Origin + token -> bearer"
+    try:
+        async with websockets.connect(url, subprotocols=["bearer", token], origin=http_url,
+                                      open_timeout=OPEN_TIMEOUT) as conn:
+            ok = conn.subprotocol == "bearer"
+            record(case, "PASS" if ok else "FAIL",
+                   f"accepted with subprotocol {conn.subprotocol!r} for Origin {http_url}"
+                   + ("" if ok else "; expected 'bearer'"))
+    except Exception as exc:
+        record(case, "FAIL", f"refused with {describe(exc)} for Origin {http_url}; "
+                             "same-origin must be accepted (see 6.4, case g)")
+
+
 async def check_expiry(ws_base: str, sid: str, token: str, expires_at: int, skew: float) -> None:
     case1, case2 = "e1 held socket after expiry -> 4401", "e2 expired token handshake -> 403"
     url = f"{ws_base}/ws/{sid}"
@@ -696,6 +802,7 @@ async def run(args: argparse.Namespace, key: str) -> None:
         if raw is not None:
             replies.append(raw)
     check_errors(replies, args.expect_server_error)
+    await check_origin(ws_base, http_url, sid, token, key)
     if args.expiry:
         await check_expiry(ws_base, sid, token, expires_at, skew)
     else:
@@ -758,7 +865,7 @@ echo "exit=$?"     # 0 = every non-skipped case passed; 1 = a case failed; 2 = s
 * Without `uv`: `pip install websockets` (in a throwaway venv), then `python /tmp/ws_smoke.py` (or `py` on Windows).
 * `--url` and `--sid` override `$URL` and `$SID`. With no `SID`, the script uses `smoke-ws-<epoch>`.
 
-Expected output (default run; `f` prints before `e` because e runs last):
+Expected output (default run; `f` and `g` print before `e` because e runs last):
 
 ```text
 Target https://…  session_id smoke-…  websockets 17.4
@@ -768,11 +875,35 @@ Got a session token from POST /auth/session (1 call); it expires in about 1800 s
 [PASS] c  token for SID -> bearer + answer: accepted with 'bearer'; one message answered (… chars, refusal=False, escalated=False)
 [PASS] d  API key -> bearer + answer: accepted with 'bearer'; one message answered (… chars, refusal=False, escalated=False)
 [SKIPPED] f  error text is generic: no server error happened, so there was no error text to check (forcing one is local-only: --expect-server-error)
+[PASS] g1 foreign Origin + valid key -> 403: refused with HTTP 403
+[PASS] g2 own Origin + token -> bearer: accepted with subprotocol 'bearer' for Origin https://…
 [SKIPPED] e  token expiry -> 4401: opt-in; rerun with --expiry (waits about 1805 s)
-Summary: 4 passed, 0 failed, 2 skipped
+Summary: 6 passed, 0 failed, 2 skipped
 ```
 
-`d` failing with `HTTP 403` means the `CHAT_API_KEY` in your shell is not the one on the service.
+`d` failing with `HTTP 403` means the `CHAT_API_KEY` in your shell is not the one on the service. g1 is only meaningful when d passes (with a wrong key, g1 gets `403` for the key, not the Origin).
+
+**Case g, the Origin check.** g2 failing with `HTTP 403` means the service does not recognise its own origin. `/ws` builds it from `X-Forwarded-Proto` (`https` on Cloud Run) and `Host`, so it does not depend on `--proxy-headers`; check that `$URL` is exactly `https://<host>` with no path or trailing slash, and that the revision runs `b4502fa` (`DIGEST`). It also means browsers on the sample page cannot chat (6.5 fails too): do not shift traffic. g1 failing (accepted) means the foreign origin got through: check that `CORS_ALLOWED_ORIGINS` is unset (step 6).
+
+**Separate one-off command for the Origin check** (same as g1, if you only want this case; needs `CHAT_API_KEY` and `WSURL`):
+
+```bash
+uv run --no-project --with websockets python - <<'EOF'
+import asyncio, os, websockets
+async def main():
+    try:
+        async with websockets.connect(os.environ["WSURL"] + "/ws/origin-check",
+                                      origin="https://origin-check.invalid",
+                                      subprotocols=["bearer", os.environ["CHAT_API_KEY"]]):
+            print("FAIL: accepted a foreign Origin")
+    except Exception as exc:
+        code = getattr(getattr(exc, "response", None), "status_code", None) or getattr(exc, "status_code", None)
+        print("PASS: refused with HTTP", code if code else type(exc).__name__)
+asyncio.run(main())
+EOF
+```
+
+Expect `PASS: refused with HTTP 403`. (`export WSURL CHAT_API_KEY` first.)
 
 **Case e, token expiry (opt-in, about 30 minutes).** Production cannot shorten the token lifetime: it is `auth.session_token_ttl_seconds: 1800` (30 min) in `config/config.yaml`, which `src/config.py` `load_config()` reads; it is baked into the image and no env var overrides it. The script reads the real expiry from the `/auth/session` response, prints the wait up front, and waits until 5 s past it: about **1805 s**. Run it once, for example in a second terminal while you do 6.5–6.7:
 
@@ -792,9 +923,23 @@ If it is below about 1806, the platform drops the held socket before the token e
 
 **Case f, error text.** Production cannot be made to fail safely: forcing a server error means breaking its DB or LLM settings, which is a production change and shows errors to real users. So on production f is **passive**: if c or d got a server error, f checks that the reply is exactly `Sorry, something went wrong. Please try again.` (`WS_ERROR_ANSWER` in `src/api/app.py`) with no internal text (`Traceback`, `psycopg`, `postgresql://`, …), and c/d themselves fail, because the service is up but cannot answer (check the logs; see the rollback decision checklist). If no error happened, f is `SKIPPED`. The forced-error proof is **local-only**: `--expect-server-error` makes c and d expect the generic reply. **Never use that flag against production**; c and d would fail there.
 
-**Tested locally** on 2026-11-26 against `master` at `7fd108d`. The app was started with `uvicorn` with dummy secrets, the DB pool, checkpointer, LLM, embedder, vector store and Slack stubbed, and outbound network blocked (no outbound attempt was made). Tested with `websockets` 17.4 (via `uv`) and 15.0.1. Not run against Cloud Run.
+**Tested locally on 2026-11-27 against `master` at `b4502fa`** (same method as the history below): the real app from `b4502fa` started with `uvicorn` (default logging and `--proxy-headers`, as in the Dockerfile `CMD`), dummy secrets, `TRUSTED_PROXY_HOPS=1`, `CORS_ALLOWED_ORIGINS` unset, and the lifespan (DB pool, checkpointer, LLM, embedder, vector store, Slack) and graph stubbed; no outbound calls. Plain `http://127.0.0.1`, so no TLS and no Cloud Run front end. Not run against Cloud Run.
 
-| Local run | Result |
+| Local run on `b4502fa` | Result |
+|---|---|
+| The script as it was for `7fd108d` (a–f), unchanged, `websockets` 17.4 | a, b, c, d `PASS`; e, f `SKIPPED`; exit 0. The API auth checks still hold on the new master. |
+| The script above (with case g), `websockets` 17.4, 15.0.1 and 13.1 | a, b, c, d, g1, g2 `PASS`; e, f `SKIPPED`; "6 passed, 0 failed, 2 skipped"; exit 0 on all three versions |
+| `GET /` and `GET /widget/rag-widget.js` | both `200` (the sample page and the widget bundle are served) |
+| 6.8 rate limit: 11 × `POST /auth/session` with `X-Forwarded-For: <network A>` | 10 × `200`, then `429` |
+| 6.8: then one request with `X-Forwarded-For: <network B>` | `200` (separate bucket) |
+| 6.8: then `X-Forwarded-For: <spoofed>, <network A>` | `429` (the client-sent left entry is ignored) |
+| 6.8: `Rate-limit key source` line in the server output | **not emitted** with uvicorn's default logging; emitted once root logging is at `INFO` (see 6.8) |
+
+No output contained the key or a token.
+
+**History: tested locally on 2026-11-26 against `master` at `7fd108d`** (the original target; API auth only, before the widget, CORS and rate-limit work). The app was started with `uvicorn` with dummy secrets, the DB pool, checkpointer, LLM, embedder, vector store and Slack stubbed, and outbound network blocked (no outbound attempt was made). Tested with `websockets` 17.4 (via `uv`) and 15.0.1. Not run against Cloud Run. The script then had cases a–f only.
+
+| Local run on `7fd108d` (history) | Result |
 |---|---|
 | Default | a, b, c, d `PASS`; e, f `SKIPPED`; exit 0 |
 | `--expiry`, TTL set to 20 s in the local config | a–d `PASS`; e1 close `4401` `PASS`; e2 `HTTP 403` `PASS`; f `SKIPPED`; exit 0 |
@@ -824,16 +969,39 @@ echo '{"query":"How do I reset my password?","corpus_id":"customer_support"}' \
 #   expect one JSON line: {"answer": "...", "citations": [...], "refusal": false, ...}
 ```
 
-### 6.5 The widget answers in a browser (AC-15)
+### 6.5 The embedded widget answers in a browser, on desktop and at phone size (AC-15, PER-20 AC-17)
 
-1. Open `$URL` in a **fresh** browser tab (or a private window, so no old `widget.js` is cached).
-2. Open DevTools → Network.
-3. Ask a starter question. It must be answered.
-4. In Network, check: a `POST /auth/session` returning `200`; the `/ws/<session_id>` request with status `101` and request header `Sec-WebSocket-Protocol: bearer, <token>`; **no token in the URL**.
+This replaces the old full-page chat check: `/` is now the sample "Meridian Labs" page, with the widget as a launcher in the corner. Use a **private window** for each run, so no old `widget.js` is cached and no saved panel state (`sessionStorage`) is restored. Every open/reconnect calls `POST /auth/session` (10/min per IP), so do not toggle the panel more than a few times a minute.
 
-### 6.6 The service has all 9 env vars (AC-15)
+**A. Desktop** (a normal-size window):
 
-Already done in step 6 (section 5). Re-run it after the traffic shift if you used option A. The count must be 9.
+1. Open DevTools → Network (tick "Preserve log"), then open `$URL/`.
+2. **Closed widget makes no requests.** The page shows the Meridian Labs site with a round **launcher button bottom-right** (20 px from the edges). In Network, only static files have loaded: `/`, `/static/sample.css`, `/widget/rag-widget.js`, `/widget/rag-widget.css`, `/widget/vendor/marked.esm.js`, `/widget/vendor/purify.es.js`. There is **no** `/auth/session` request and **no** `/ws` request. Wait 10 s; still none. The Console shows no errors (a `rag-widget:` warning would mean a bad `data-*` setting).
+3. **Open it.** Click the launcher. The panel opens in its **compact** size above the launcher, the input has focus, and Network now shows one `POST /auth/session` → `200`, then `/ws/<uuid>` → `101` with request header `Sec-WebSocket-Protocol: bearer, <token>` and **no token in the URL**. The header status reads `Connected`.
+4. **Ask a real question** with the "Customer Support" corpus, for example `How do I reset my password?`. Expect an answer rendered as text (not raw Markdown) **with citations** (citation chips under the answer). A refusal, the generic "Sorry, something went wrong", or a status of `Can't reach support — retrying…` is a failure.
+5. **Panel states.**
+   * Click enlarge: the panel becomes **large**; the button's label changes to "Shrink". Click it: back to **compact**.
+   * Enlarge again, then press `Esc` twice: large → compact → **closed** (launcher only).
+   * Reopen, then click minimise (the `—` button): **closed**. In Network, the `/ws` connection ends (PER-21: the socket closes when the panel is minimised). Reopen: a new `/auth/session` + `/ws` `101`, and the earlier conversation is still there.
+   * With the panel open, switch to another browser tab for a few seconds and come back: the socket closes while the tab is hidden and reconnects when it is shown.
+   * Reload the page with the panel open: it comes back open with the conversation (same tab, `sessionStorage`).
+6. Minimise, then open a new private window on `$URL/` and leave the widget closed for 10 s: again no `/auth/session` and no `/ws` (a closed widget makes no requests).
+
+**B. Phone size, 375 × 667** (PER-20 AC-17):
+
+1. In a new private window, DevTools → device toolbar → "Responsive", set **375 × 667**, then open `$URL/` (reload after resizing).
+2. The launcher is visible bottom-right and does not cover the page text badly; nothing overflows horizontally.
+3. Tap the launcher: the open panel **fills the screen** (below 640 px wide, by design), and the launcher and the enlarge button are hidden. The minimise button and the input are usable.
+4. Ask a real question; expect an answer **with citations**, readable without horizontal scrolling.
+5. Minimise: back to the page with the launcher.
+
+Optional: repeat B on a real phone (that also gives you the "second network" for 6.8 if it is on mobile data).
+
+Record in your deploy notes: desktop answered with citations (yes/no), 375 × 667 answered with citations (yes/no), closed widget made no requests (yes/no). These close PER-20 AC-17 (8.3).
+
+### 6.6 The service has all 10 env vars (AC-15, updated)
+
+Already done in step 6 (section 5). Re-run it after the traffic shift if you used option A. The count must be **10** (7 existing + `CHAT_API_KEY`, `SESSION_TOKEN_SECRET`, `TRUSTED_PROXY_HOPS`; no `CORS_ALLOWED_ORIGINS`). PER-12's ticket says 9 because it predates PER-22.
 
 ### 6.7 `rag-demo-keepalive` still gets 200 (AC-15, spec step 8)
 
@@ -859,7 +1027,72 @@ gcloud scheduler jobs describe rag-demo-keepalive --location $REGION \
 
 `status` empty or code `0` means the last attempt succeeded. **[inferred]**
 
-### 6.8 Clean up the shell
+### 6.8 Rate limits count each visitor separately (PER-22)
+
+Run this **after** traffic is on the new revision (main URL). Before B, close every widget tab and wait **at least 60 s** after your last `POST /auth/session` (6.3, 6.4 and 6.5 all make some), because those count against the same 10-per-minute bucket.
+
+**A. Record the rate-limit key source (PER-22 "Done when": what `request.client.host` and `X-Forwarded-For` contain on the deployed service).**
+
+Each app process is meant to log one line on its first rate-limited request (`POST /auth/session` or `POST /chat`). Read it, filtered to this service and the last 15 minutes:
+
+```bash
+gcloud logging read \
+  'resource.type="cloud_run_revision" AND resource.labels.service_name="rag-demo" AND textPayload:"Rate-limit key source"' \
+  --freshness=15m --limit 5 \
+  --format="value(timestamp,resource.labels.revision_name,textPayload)"
+```
+
+When present, the line looks like this (format checked locally):
+
+```text
+Rate-limit key source: peer=<peer address> X-Forwarded-For='<your public IP>' TRUSTED_PROXY_HOPS=1 -> key=<your public IP>
+```
+
+Record `peer`, `X-Forwarded-For` and `key` in your deploy notes (they are IP addresses, not secrets, but keep them out of public places). Pass when:
+
+* `key` equals **your own public IP** (the network you ran 6.3/6.4 from; your router shows it, or `curl -s https://checkip.amazonaws.com` **[inferred: third-party service]**);
+* `key` is **not** a Google address and not the same as `peer` (the peer is Google's front end). If `X-Forwarded-For` holds two entries and the last one is a Google address, the right value is `TRUSTED_PROXY_HOPS=2`: fix it with `--update-env-vars TRUSTED_PROXY_HOPS=2` (a new revision; not a rollback) and repeat. **[inferred: Cloud Run currently appends one entry]**
+
+> ⚠️ **Known gap on `b4502fa`: the line is not emitted.** Verified locally on 2026-11-27: with the Dockerfile's `CMD` (uvicorn's default logging), nothing configures the root logger, so `INFO` records from `src.api.app` are dropped; uvicorn configures only its own `uvicorn.*` loggers, and `--log-level` would not change that. The same request logs the line as soon as root logging is at `INFO`. So **on `b4502fa` the query above returns nothing. That is not a deploy failure: do not roll back.** It needs a small code fix (for example, configure logging for the `src` loggers at start-up), which is outside this deploy.
+>
+> Until then, record this instead, which shows what Cloud Run saw as the client address of your requests (not the app's key itself; the app's key is proven by B):
+>
+> ```bash
+> gcloud logging read \
+>   'resource.type="cloud_run_revision" AND resource.labels.service_name="rag-demo" AND httpRequest.requestUrl:"/auth/session"' \
+>   --freshness=15m --limit 5 \
+>   --format="value(timestamp,resource.labels.revision_name,httpRequest.remoteIp,httpRequest.status)"
+> ```
+>
+> Expect `remoteIp` to be your public IP. Write "key-source line not emitted on `b4502fa`" in your notes; PER-22's log-record item stays open until a build with the logging fix is deployed and A is repeated (8.3).
+
+**B. The 11th token request from one network gets `429`; a second network still succeeds (PER-22 "How to check").**
+
+Check 3.5 first: with more than one instance, a missing `429` is inconclusive. Then, from your machine, within a few seconds:
+
+```bash
+for i in $(seq 1 11); do
+  curl -s -o /dev/null -w "%{http_code} " -X POST "$URL/auth/session" \
+    -H "Content-Type: application/json" -d "{\"session_id\":\"rl-check-$i\"}"
+done; echo
+# expect: 200 200 200 200 200 200 200 200 200 200 429
+```
+
+Then, **within the same minute**, from a **second network**:
+
+* Cloud Shell: set `URL` there and run the same `curl` once (`… -d '{"session_id":"rl-check-b"}'`) → expect `200`; or
+* a phone on mobile data (Wi-Fi off): open `$URL/` and open the widget → it connects (`Connected`) and can answer, which needs a `200` from `/auth/session`.
+
+| Result | Meaning |
+|---|---|
+| 10 × `200`, then `429`; second network `200` | **Pass.** Each visitor has its own bucket. |
+| `429` before the 11th | Earlier requests from your network were still in the window. Wait 60 s and repeat. |
+| No `429` at all | More than one instance (3.5), or more than a minute elapsed. Repeat quickly; if it persists, record as inconclusive. |
+| Second network also `429` | All visitors share one bucket: `TRUSTED_PROXY_HOPS` is not in effect. Check its value (step 6) and A. Not a rollback reason (the old code shared one bucket too), but PER-22 is not done. |
+
+This costs 11 token mints and no LLM calls. Your network cannot get a widget token for up to a minute afterwards. Record the code sequence and the second-network result in your deploy notes.
+
+### 6.9 Clean up the shell
 
 ```bash
 unset TOKEN
@@ -876,17 +1109,21 @@ unset TOKEN
 Roll back **now** if any of these is true after traffic moved to the new revision:
 
 - [ ] `/chat` with the correct `CHAT_API_KEY` does not return `200` (6.2).
-- [ ] The widget in a fresh tab cannot answer a question (6.5), and reloading does not help.
+- [ ] `/` does not show the launcher, or the widget in a fresh private window cannot answer a question (6.5, desktop or 375 × 667), and reloading does not help.
+- [ ] `/ws` refuses the service's own origin (6.4 g2 fails): browsers cannot chat.
 - [ ] `/health` does not return `200`, or keep-alive calls fail (6.1, 6.7).
 - [ ] Error logs on the new revision show a spike of 5xx or exceptions.
-- [ ] Fewer than 9 env vars, or any of the original 7 is missing (someone used `--set-env-vars`). Roll back first, then fix.
+- [ ] Fewer than 10 env vars, or any of the original 7 is missing (someone used `--set-env-vars`). Roll back first, then fix.
 - [ ] `/chat` or `/ws` **accepts** a request with no credential (the old code is live by mistake). Check `NEW_REVISION` and `DIGEST`; this is a wrong-image problem, not a reason to keep the deploy.
 
-Do **not** roll back for these. They are expected:
+Do **not** roll back for these. They are expected, or fixable forward:
 
 - `scripts/eval.py` or another HTTP client gets `401`. Give it the new key (section 8).
-- A browser tab opened before the deploy shows "reconnecting" forever. Reload the page.
+- A browser tab opened before the deploy shows "reconnecting" forever. Reload the page (it then shows the new sample page).
 - `POST /auth/session` returns `429` during repeated testing. Wait a minute.
+- The `Rate-limit key source` line is missing from the logs (known gap on `b4502fa`, 6.8 A).
+- The 6.8 B test shows a shared bucket or no `429`. Same or better than before the deploy; fix `TRUSTED_PROXY_HOPS` forward with `--update-env-vars`, or record it as inconclusive.
+- A minor visual issue in the widget that does not stop it answering. Note it for a follow-up.
 
 With option A, if checks fail on the **tag URL**, nothing has reached users. Do not shift traffic. No rollback is needed; just investigate.
 
@@ -898,9 +1135,13 @@ gcloud run services update-traffic $SERVICE --region $REGION --to-revisions=$PRE
 
 If this shell is gone, set `SERVICE`, `REGION` and `PREV_REVISION` again from your deploy notes.
 
+This still applies unchanged on `b4502fa`: the rollback only moves traffic, and `PREV_REVISION` is the pre-auth build recorded in 3.1.
+
+**What users see after a rollback.** Rolling back removes **everything** in the overview table, not only the auth change: the launcher, the sample page and `/widget/*` disappear, and **the old full-page chat returns at `/`** (old `static/index.html` + `static/widget.js`, no token). `/chat` and `/ws` are open again without a credential, the `/ws` `Origin` check is gone, and the rate limits are back to one shared bucket. Browser tabs that had the new widget open lose their socket; after a reload they get the old full-page chat. The `rag_widget.*` `sessionStorage` keys left in those tabs are harmless (the old page does not read them).
+
 ### What to do about the new env vars and secrets
 
-* **Leave them.** The spec says the old code ignores `CHAT_API_KEY` and `SESSION_TOKEN_SECRET`. They live on the new revision; the old revision keeps its own 7 vars.
+* **Leave them.** The spec says the old code ignores `CHAT_API_KEY` and `SESSION_TOKEN_SECRET`; it also ignores `TRUSTED_PROXY_HOPS` (it has no code that reads it). They live on the new revision; the old revision keeps its own 7 vars.
 * Do **not** run `gcloud run services update --remove-env-vars …` as part of a rollback. It creates yet another revision from the **new** image without its secrets, which would fail to start. **[inferred]**
 * Keep the values in the password manager, so the next attempt can reuse them. If they were exposed during the incident, generate new ones for the next attempt.
 
@@ -914,9 +1155,10 @@ curl -s "$URL/health"     # use the main service URL; expect status ok
 # Old behaviour is back: /chat without a credential answers again (this runs the LLM once).
 curl -s -o /dev/null -w "%{http_code}\n" -X POST "$URL/chat" \
   -H "Content-Type: application/json" -d '{"query":"hi"}'      # 200 on the old code
+curl -s -o /dev/null -w "%{http_code}\n" "$URL/widget/rag-widget.js"   # 404: the new widget is gone
 ```
 
-Then open the widget in a fresh tab and ask a question.
+Then open `$URL` in a fresh private window: expect the **old full-page chat** (no launcher), and ask a question.
 
 ### After a rollback: traffic is now pinned **[differs from ticket]**
 
@@ -961,14 +1203,22 @@ Again `--update-env-vars`, never `--set-env-vars`. This makes a new revision wit
 * Rotating `CHAT_API_KEY` breaks eval runs until operators get the new key. Update the password manager.
 * Rotating `SESSION_TOKEN_SECRET` signs every widget out once; the widget reconnects by itself (4401 → new token).
 
-### 8.3 Close the ticket
+### 8.3 Closing the tickets (after the deploy)
 
-When every AC-15 item in section 6 passed on the main URL:
+Nothing closes these tickets automatically. **You move each ticket to Done by hand** in Linear, once its checks below passed on the **main URL** (not only the tag URL). Add a comment to each with: deploy time (Paris time), `DEPLOY_COMMIT`, `DIGEST`, `NEW_REVISION`, `PREV_REVISION` and the results listed. **No secret values, no tokens.**
 
-1. Add a comment to PER-12 with: deploy time (Paris time), `DEPLOY_COMMIT`, `DIGEST`, `NEW_REVISION`, `PREV_REVISION`, and "AC-15 verified". **No secret values.**
-2. Move PER-12 to **Done**.
-3. Remove the `per12` tag if you used option A.
-4. Leave the out-of-scope TODOs as they are (Secret Manager, dedicated runtime service account, keep-alive YAML says 72 h vs live `*/10`). File follow-up tickets if they do not exist yet.
+| Ticket | Closes when these passed | Put in the comment |
+|---|---|---|
+| **PER-12** (roll the API auth change out) | 6.1 `/health`; 6.2 `/chat` no credential → `401`, `CHAT_API_KEY` → `200`; 6.3 session token; 6.4 `ws_smoke.py` exit 0 (a–d, g PASS); 6.5 the widget at `/` answers; 6.6 **10** env vars (the ticket says 9; it predates `TRUSTED_PROXY_HOPS`); 6.7 keep-alive `200` | "AC-15 verified", the env var count (10) and why it is not 9 |
+| **PER-20** (docs + widget works on Cloud Run): **AC-17** | 6.5 A desktop and 6.5 B **375 × 667**: launcher bottom-right, a real question answered with citations in each; closed widget made no requests | "AC-17 verified on desktop and 375 × 667". The ticket's docs items were done in its PR; AC-17 was the last item. |
+| **PER-22** (per-visitor rate limits) | 6.8 A: the `Rate-limit key source` line recorded (peer, `X-Forwarded-For`, key = your public IP, not a Google address); **and** 6.8 B: 10 × `200`, 11th `429`, second network `200` | The log line's three values and the B result |
+
+**PER-22 on `b4502fa`:** the 6.8 B test can pass, but 6.8 A cannot (the line is not emitted; see 6.8). Record B and the `remoteIp` fallback in a comment, and **leave PER-22 open** until a build that logs the line is deployed and A is recorded. Then move it to Done.
+
+Then:
+
+1. Remove the `per12` tag if you used option A.
+2. Leave the out-of-scope TODOs as they are (Secret Manager, dedicated runtime service account, keep-alive YAML says 72 h vs live `*/10`). File follow-up tickets if they do not exist yet, including one for the missing `Rate-limit key source` log line.
 
 ---
 
@@ -977,7 +1227,13 @@ When every AC-15 item in section 6 passed on the main URL:
 | Name | Value |
 |---|---|
 | Deployer / date / start time (Paris) | `<…>` |
-| `DEPLOY_COMMIT` | `<sha>` (expected `7fd108d…` or later, CI green) |
+| `DEPLOY_COMMIT` | `<sha>` (expected `b4502fa…` or later, CI green) |
+| Max instances (3.5) | `<1 / other>` |
+| Env var count after deploy (step 6) | `<10>`; `TRUSTED_PROXY_HOPS` = `1`; `CORS_ALLOWED_ORIGINS` absent |
+| `ws_smoke.py` (6.4) | `<n passed, 0 failed, n skipped; exit 0>` |
+| Widget (6.5) | desktop answered with citations `<yes/no>`; 375 × 667 `<yes/no>`; closed widget no requests `<yes/no>` |
+| Rate-limit key source (6.8 A) | `peer=<…>` `X-Forwarded-For=<…>` `key=<…>`, or "not emitted on `b4502fa`" + `remoteIp=<…>` |
+| 11-request test (6.8 B) | `<codes>`; second network `<200/429>` |
 | `PREV_REVISION` | `<rag-demo-xxxxx-xxx>` |
 | `PREV_DIGEST` | `<sha256:…>` |
 | `DIGEST` (new) | `<sha256:…>` |
@@ -995,35 +1251,42 @@ Secret values go only into the password manager.
 - [ ] `gcloud` logged in as me; project `<PROJECT_ID>`; `rag-demo` visible in `us-central1`
 - [ ] I have the IAM roles in section 2 (or Owner/Editor)
 - [ ] `uv` (or Python with `websockets`) available for the 6.4 script; password manager open
+- [ ] Desktop browser with DevTools (device toolbar) for 6.5; a second network (phone on mobile data, or Cloud Shell) for 6.8
 
 **Pre-flight**
 - [ ] `PREV_REVISION`, `PREV_DIGEST` recorded; traffic 100% on `PREV_REVISION`
-- [ ] Env var names listed: exactly the 7 expected, all plain, no `CHAT_API_KEY` / `SESSION_TOKEN_SECRET` yet
+- [ ] Env var names listed: exactly the 7 expected, all plain, no `CHAT_API_KEY` / `SESSION_TOKEN_SECRET` / `TRUSTED_PROXY_HOPS` / `CORS_ALLOWED_ORIGINS` yet
 - [ ] Master CI green on the commit to deploy
-- [ ] Clean checkout; `git rev-parse HEAD` = that commit (`7fd108d` or later)
+- [ ] Clean checkout; `git rev-parse HEAD` = that commit (`b4502fa` or later, **not** `7fd108d`); PER-8…11 and PER-14…22 in the log; `CMD` has `--proxy-headers`; old `static/index.html` and `static/widget.js` gone
+- [ ] Max instances recorded (3.5); expect 1
 
-**Secrets**
+**Secrets and settings**
 - [ ] `CHAT_API_KEY` and `SESSION_TOKEN_SECRET` generated in variables, length 64 each, never printed
 - [ ] Both saved in the password manager; clipboard cleared
+- [ ] `TRUSTED_PROXY_HOPS=1` ready; `CORS_ALLOWED_ORIGINS` deliberately **not** set (decision box in 4.5)
 
 **Build and deploy**
 - [ ] `gcloud builds submit --config cloudbuild.yaml .` succeeded
 - [ ] `DIGEST` recorded and matches my build
-- [ ] ONE `gcloud run deploy` with `--image $IMAGE@$DIGEST` and `--update-env-vars` (**not** `--set-env-vars`), with `--no-traffic --tag per12` (option A) or without (option B)
-- [ ] 9 env vars on the service; new revision's digest = `DIGEST`
+- [ ] ONE `gcloud run deploy` with `--image $IMAGE@$DIGEST` and `--update-env-vars CHAT_API_KEY=…,SESSION_TOKEN_SECRET=…,TRUSTED_PROXY_HOPS=1` (**not** `--set-env-vars`), with `--no-traffic --tag per12` (option A) or without (option B)
+- [ ] **10** env vars on the service (7 + 3; `count: 10`, all plain); `TRUSTED_PROXY_HOPS` = `1`; no `CORS_ALLOWED_ORIGINS`; new revision's digest = `DIGEST`
 
-**Verify (on tag URL, then on main URL after `--to-latest`)**
+**Verify (6.1–6.6 on tag URL, then everything on main URL after `--to-latest`)**
 - [ ] `/health` → `{"status":"ok","db":"ok"}`, no `detail`
 - [ ] `/chat` no credential → 401 (+ `WWW-Authenticate: Bearer`); wrong key → 401; `CHAT_API_KEY` → 200
 - [ ] `/auth/session` → token; `/chat` with token + matching `session_id` → 200; other / empty `session_id` → 401
-- [ ] 6.4 script saved to `/tmp/ws_smoke.py` (outside the repo) and exits 0: a no credential → 403; b token for another session → 403; c token → `bearer` + answer; d `CHAT_API_KEY` → `bearer` + answer; f `SKIPPED` (or `PASS`); no `FAIL`
+- [ ] 6.4 script saved to `/tmp/ws_smoke.py` (outside the repo) and exits 0: a no credential → 403; b token for another session → 403; c token → `bearer` + answer; d `CHAT_API_KEY` → `bearer` + answer; f `SKIPPED` (or `PASS`); **g1 foreign Origin → 403; g2 own Origin → `bearer`**; no `FAIL`
 - [ ] (optional, once, ~30 min, instead of the default run) 6.4 with `--expiry`: e1 → `4401` `PASS`, or `SKIPPED` (inconclusive) if the Cloud Run request timeout is below ~1806 s; e2 expired token → 403 `PASS`
-- [ ] Widget in a fresh tab answers; DevTools shows token request and subprotocol, no token in URL
+- [ ] 6.5 A desktop: launcher bottom-right; closed widget makes no `/auth/session` or `/ws` requests; opening it → token `200`, `/ws` `101` with `bearer` subprotocol, no token in URL; a real question answered **with citations**
+- [ ] 6.5 A panel states: enlarge/shrink, `Esc` steps down, minimise closes the socket, hidden tab closes it, reopen/reload restores the conversation
+- [ ] 6.5 B **375 × 667**: launcher visible; open panel fills the screen; a real question answered with citations
 - [ ] (option A) `update-traffic --to-latest` done; checks repeated on main URL
 - [ ] `rag-demo-keepalive` run → `/health` 200 on `NEW_REVISION`
+- [ ] 6.8 A: `Rate-limit key source` query run; peer / `X-Forwarded-For` / key recorded, key = my public IP (on `b4502fa`: "not emitted" + `remoteIp` recorded)
+- [ ] 6.8 B (after a 60 s pause, widget tabs closed): 10 × `200` then `429`; second network → `200`
 
 **Rollback (only if the decision checklist says so)**
-- [ ] `update-traffic --to-revisions=$PREV_REVISION=100`; traffic verified; `/health` and widget OK
+- [ ] `update-traffic --to-revisions=$PREV_REVISION=100`; traffic verified; `/health` OK; `/widget/rag-widget.js` → 404; old full-page chat at `/` answers
 - [ ] New env vars left in place; note that the next deploy needs `--to-latest`
 
 **Aftercare**
@@ -1031,11 +1294,14 @@ Secret values go only into the password manager.
 - [ ] Developers' `.env` updated (server and `ingest.py`)
 - [ ] Other HTTP/WS clients found and updated; no unexpected 401s in logs
 - [ ] `per12` tag removed; shell variables unset; `/tmp/ws_smoke.py` deleted
-- [ ] PER-12 comment with commit, digest, revisions (no secrets); PER-12 moved to Done
+- [ ] Closing the tickets (8.3), each moved to Done **by hand**: PER-12 (comment with commit, digest, revisions, 10 env vars; no secrets); PER-20 (AC-17 on desktop and 375 × 667); PER-22 only once 6.8 A **and** B are recorded (on `b4502fa` A is not possible: comment with B, leave open)
+- [ ] Follow-up ticket filed for the missing `Rate-limit key source` log line (if not already)
 
 ---
 
-## 11. Where the ticket and spec are out of date with the merged code
+## 11. Where the tickets and specs are out of date with the merged code
+
+Items 1–9 were found for `7fd108d` and still hold on `b4502fa` unless noted. Items 10–16 are new for `b4502fa`.
 
 1. **No `/ws` check in the rollout.** PER-11 (merged after PER-12 was written) makes `WS /ws/{session_id}` refuse handshakes without the `["bearer", <credential>]` subprotocols (403) and close expired tokens with 4401. The ticket's "Done when", AC-15 and spec step 7 never test `/ws`. Added as 6.4 and in the browser check 6.5.
 2. **Session token minted but never used.** Spec step 7 calls `POST /auth/session` but does not use the token on `/chat`. The code accepts a token only when `body.session_id` equals the token's `sid`, and rejects an empty `session_id`. Added as 6.3.
@@ -1043,6 +1309,13 @@ Secret values go only into the password manager.
 4. **Spec step 9 omits `scripts/ingest.py`.** It also calls `load_config()`, so it now needs `CHAT_API_KEY` and `SESSION_TOKEN_SECRET` too (`.env.example` says so).
 5. **Spec step 8's log query** has no service or time filter, so it can show `200`s from before the deploy. Section 6.7 filters by service and the last 10 minutes and shows the revision.
 6. **Spec step 4 builds from the local directory** without saying it must be a clean checkout of the CI-green commit. Added 3.4.
-7. **"9 env vars" vs "seven required variables".** `ARCHITECTURE.md` (§5) counts the seven variables `load_config()` requires, which differ from the "7 existing" on the service (`ARK_API_KEY` and `SLACK_WEBHOOK_URL` are optional to `load_config()`). Not a contradiction, but easy to confuse. Clarified in step 6.
+7. **"9 env vars" vs "seven required variables".** `ARCHITECTURE.md` (§5) counts the seven variables `load_config()` requires, which differ from the "7 existing" on the service (`ARK_API_KEY` and `SLACK_WEBHOOK_URL` are optional to `load_config()`). Not a contradiction, but easy to confuse. Clarified in step 6. **On `b4502fa` the target is 10, not 9** (item 10).
 8. **Keep-alive schedule** (known, out of scope): `deploy/cloud-scheduler-keepalive.yaml` and `ARCHITECTURE.md` say every 72 h; the live job runs every 10 minutes.
 9. Minor, not a conflict: the secret-length hint in `src/config.py`'s error message uses `token_urlsafe(32)` (43 chars); the ticket uses `token_urlsafe(48)` (64 chars). Both meet the 32-byte minimum.
+10. **PER-12 "The service lists 9 env vars" → 10.** PER-22 (merged after PER-12 was written) needs `TRUSTED_PROXY_HOPS=1` on Cloud Run, so this deploy adds three vars, not two. `CORS_ALLOWED_ORIGINS` stays unset (same-origin), so it does not add an 11th. Step 6, 6.6 and the checklist use 10.
+11. **PER-12 "The widget at the service URL answers a question"** and spec step 7 describe the old full-page chat. On `b4502fa`, `/` is a sample host page and the widget is a launcher that must be opened first; `static/index.html` and `static/widget.js` are gone. 6.5 checks the launcher, on desktop and at 375 × 667 (PER-20 AC-17).
+12. **The spec's rollback says nothing about the widget.** On `b4502fa`, rolling back to the pre-auth revision also removes the embedded widget and restores the old full-page chat (section 7).
+13. **`Rate-limit key source` log line not emitted (PER-22, `.env.example`, `ARCHITECTURE.md` §4).** `.env.example` says to check this line after deploying, `ARCHITECTURE.md` says the first keyed request logs it, and PER-22's "Done when" needs it. With the Dockerfile `CMD` (uvicorn's default logging), the root logger has no handler at `INFO`, so the line is dropped. Verified locally on `b4502fa` (6.4 results). Needs a code fix; until then 6.8 A records Cloud Run's `httpRequest.remoteIp` instead and PER-22 stays open (8.3).
+14. **PER-20's note "if `/ws` refuses same-origin browsers, check that `--proxy-headers` is in the deployed image".** `--proxy-headers` is in the image, but it is not what makes the same-origin check work on Cloud Run: `/ws` builds its own origin from `X-Forwarded-Proto` and `Host` directly (`_ws_origin_allowed`; the Dockerfile comment says so too), and uvicorn ignores forwarded headers from Google's front end anyway (`--forwarded-allow-ips` defaults to `127.0.0.1`). If g2 fails, check `$URL` and the image digest (6.4, case g).
+15. **`--proxy-headers` does not give the client IP on Cloud Run** (PER-22 notes). That is why the rate-limit key uses `TRUSTED_PROXY_HOPS` instead. Do not "fix" it with `--forwarded-allow-ips '*'`: uvicorn would then take the leftmost, client-controlled `X-Forwarded-For` entry.
+16. **PER-22 assumes `--max-instances 1`.** Nothing in the repo (`cloudbuild.yaml`, `deploy/`, the docs) records it and this deploy does not set it, and the in-memory limits are per instance. 3.5 checks it (read-only); a higher value makes the 6.8 B result inconclusive, not failed.
