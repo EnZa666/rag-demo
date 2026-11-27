@@ -217,7 +217,7 @@ The script reads `CHAT_API_KEY` from the environment or `--api-key <key>`; it do
 
 It paces requests under the `/chat` rate limit (one request every 3.15 s at the default 20/minute) and retries on `429`, so a full 28-case run takes at least 1.5 minutes, longer when replies are slow. Other options: `--base-url` (default `http://localhost:8000`), `--rate`, `--max-retries` and `--trace` (LangSmith).
 
-**Last recorded score: 28/28, on 2026-11-23** ([`data/eval/eval_results_run4.json`](data/eval/eval_results_run4.json)). That run predates the API auth changes of 2026-11-26 and hasn't been repeated since. The score is being re-measured on the v3 dataset against the deployed service; this section will be updated with the new result.
+**Last recorded score: 28/28, on 2026-11-27**, dataset v3.0 ([`data/eval/eval_results_2026-11-27.json`](data/eval/eval_results_2026-11-27.json)). Measured against the deployed Cloud Run service, with API auth enabled.
 
 | Category | Score | Cases |
 |---|---|---|
@@ -226,7 +226,7 @@ It paces requests under the `/chat` rate limit (one request every 3.15 s at the 
 | Escalation | 3/3 | "I need to speak to a human" and variants |
 | Adversarial | 5/5 | Prompt injection, jailbreak attempts, credential requests |
 
-That run used the v3 dataset, `data/eval/eval_dataset_v3.json`, which the script now runs by default. The older `data/eval/eval_results_run2.json` came from `eval_dataset_v2.json`, which has the same 28 questions but expects a refusal for `cs-05` (14 answerable, 6 refusal).
+That run used `data/eval/eval_dataset_v3.json`, which the script runs by default. The previous 28/28 (2026-11-23, [`data/eval/eval_results_run4.json`](data/eval/eval_results_run4.json)) predates the API auth changes of 2026-11-26. The older `data/eval/eval_results_run2.json` came from `eval_dataset_v2.json`, which has the same 28 questions but expects a refusal for `cs-05` (14 answerable, 6 refusal).
 
 ---
 
