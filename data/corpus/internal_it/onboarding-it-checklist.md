@@ -38,7 +38,7 @@ If any item is not ready by the morning of the start date, IT escalates to the P
   - Download from IT Self-Service portal
   - Connect to `vpn.meridianapp.com`
   - Verify you can reach internal resources (try `backstage.meridian.internal`)
-- [ ] Enable MFA on Google (hardware key preferred; TOTP minimum)
+- [ ] Enable MFA on Google (hardware key preferred, or Google Prompt; see the Password & MFA Policy)
 - [ ] Enable MFA on GitHub
 - [ ] Install **Kolide** (endpoint compliance agent)
   - Download from IT Self-Service portal; follow setup wizard
