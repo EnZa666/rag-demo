@@ -42,7 +42,7 @@ vector_store:
   provider: "supabase"
   table_name: "chunks"
   query_name: "match_chunks"  # search RPC; experiments use a copy pointing at their own table
-  chunking: "section"         # how ingestion chunks documents for this table (src/ingestion/chunker.py)
+  chunking: "titled"          # how ingestion chunks documents for this table (src/ingestion/chunker.py); live since PER-41
 
 escalation:
   backend: "slack"
@@ -50,7 +50,7 @@ escalation:
 
 retrieval:
   confidence_threshold: 0.25
-  top_k: 8  # PER-31: smallest K with stable recall in the PER-30 retrieval eval
+  top_k: 12  # PER-41: with titled chunking, K=12 finds every gold section for 14/15 answerable cases
 
 rate_limit:
   requests_per_minute: 20

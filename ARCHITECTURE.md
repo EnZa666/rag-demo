@@ -261,7 +261,7 @@ sequenceDiagram
 
 Chunk metadata written to `chunks.metadata`: `doc_id`, `corpus_id`, `source_filename`, `section_title`, `chunk_index`. The `corpus_id` comes from the document's YAML frontmatter key `corpus:`, not from the `--corpus-id` flag. The flag only picks the folder.
 
-`vector_store.chunking` in `config/config.yaml` sets how documents are chunked, for `scripts/ingest.py` and `/admin/upload` alike. `section` (the live setting) puts the section title before each chunk and makes an `Overview` chunk from the text before the first `##` heading, even when that text is only the `# Title` line. `titled` (PER-41) starts every chunk with `Document Title — Section` and makes no chunk from a heading-only preamble. A table holds one style, so trying another means ingesting into a separate table with its own copy of the search function, and pointing `vector_store.table_name` and `vector_store.query_name` at them. `RAG_CONFIG_PATH` names an alternative config file for such experiments.
+`vector_store.chunking` in `config/config.yaml` sets how documents are chunked, for `scripts/ingest.py` and `/admin/upload` alike. `section` (the live setting until PER-41) puts the section title before each chunk and makes an `Overview` chunk from the text before the first `##` heading, even when that text is only the `# Title` line. `titled` (PER-41, the live setting) starts every chunk with `Document Title — Section` and makes no chunk from a heading-only preamble. A table holds one style, so trying another means ingesting into a separate table with its own copy of the search function, and pointing `vector_store.table_name` and `vector_store.query_name` at them. `RAG_CONFIG_PATH` names an alternative config file for such experiments.
 
 ### 3.4 Agent state
 
@@ -379,7 +379,8 @@ The seven required variables are checked by `load_config()`, which raises an err
 | `embedder.dimension` / `embedder.output_dimensionality` | `1024` / `1024` | `output_dimensionality` is passed to the API as `dimensions` |
 | `embedder.api_base_url` | BytePlus Ark endpoint | Custom embeddings endpoint |
 | `vector_store.provider` / `vector_store.table_name` | `supabase` / `chunks` | Vector store factory and table |
-| `retrieval.top_k` | `8` | Chunks per query (the only `top_k` setting). 8 is the smallest K with stable recall in the PER-30 retrieval eval (PER-31). |
+| `vector_store.query_name` / `vector_store.chunking` | `match_chunks` / `titled` | Search RPC, and how ingestion chunks documents (PER-41) |
+| `retrieval.top_k` | `12` | Chunks per query (the only `top_k` setting). PER-41: with `titled` chunks, K=12 finds every gold section for 14 of 15 answerable cases in the retrieval eval (was 8, from PER-31). |
 | `retrieval.confidence_threshold` | `0.25` | Relevance gate; the fallback floor is `0.6 ×` this value (0.15) |
 | `escalation.backend` | `slack` | `stub` or `slack` |
 | `escalation.demo_workspace_join_url` | placeholder URL | Loaded; not used in the server code |
