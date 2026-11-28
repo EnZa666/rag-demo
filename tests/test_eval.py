@@ -25,6 +25,8 @@ RECORD = {
     "query": "How do returns work?",
     "corpus_id": "customer_support",
     "expect_citations": False,
+    # Judging is on by default, and a judged run needs a gold answer per answerable case.
+    "gold_answer": "Returns are accepted within 30 days.",
 }
 
 
@@ -443,10 +445,10 @@ def test_default_dataset_is_v3(eval_module):
     assert eval_module.DEFAULT_DATASET_PATH == _REPO_ROOT / "data" / "eval" / "eval_dataset_v3.json"
     assert eval_module.resolve_dataset_path(None) == eval_module.DEFAULT_DATASET_PATH
     loaded = eval_module.load_dataset()
-    assert loaded.version == "3.0"
+    assert loaded.version == "3.1"
     assert len(loaded.items) == 28
     assert loaded.describe() == {
-        "path": "data/eval/eval_dataset_v3.json", "version": "3.0", "cases": 28,
+        "path": "data/eval/eval_dataset_v3.json", "version": "3.1", "cases": 28,
     }
 
 
@@ -454,7 +456,7 @@ def test_main_runs_v3_by_default(eval_module, ok_transport, monkeypatch, capsys)
     _run(eval_module, monkeypatch, "--rate", "0")
     assert len(ok_transport) == 28
     out = capsys.readouterr().out
-    assert "Dataset: data/eval/eval_dataset_v3.json (version 3.0, 28 cases)" in out
+    assert "Dataset: data/eval/eval_dataset_v3.json (version 3.1, 28 cases)" in out
 
 
 def test_dataset_flag_loads_another_file(eval_module, ok_transport, monkeypatch, capsys, tmp_path):
@@ -526,7 +528,7 @@ def test_results_file_records_dataset(eval_module, ok_transport, monkeypatch, tm
     _run(eval_module, monkeypatch, "--rate", "0", "--output", str(out))
     saved = json.loads(out.read_text(encoding="utf-8"))
     assert saved["dataset"] == {
-        "path": "data/eval/eval_dataset_v3.json", "version": "3.0", "cases": 28,
+        "path": "data/eval/eval_dataset_v3.json", "version": "3.1", "cases": 28,
     }
     assert len(saved["results"]) == 28
     assert {r["id"] for r in saved["results"]} == {
@@ -802,9 +804,10 @@ def test_repeat_output_saves_every_attempt_and_summary(eval_module, per_case, mo
     _run(eval_module, monkeypatch, "--repeat", "2", "--rate", "0", "--output", str(out))
     saved = json.loads(out.read_text(encoding="utf-8"))
     assert set(saved) == {"dataset", "repeat", "judge", "summary", "results"}
-    # Judging is on, but these cases have no gold answer, so nothing was sent.
-    assert saved["judge"] == {"model": "claude-opus-5-5", "effort": "low", "calls": 0,
-                              "errors": 0, "input_tokens": 0, "output_tokens": 0}
+    # Judging is on: the 3 attempts that pass the checks are judged (fake: correct).
+    assert saved["judge"] == {"model": "claude-opus-5-5", "effort": "low", "calls": 3,
+                              "errors": 0, "input_tokens": 3 * FAKE_INPUT_TOKENS,
+                              "output_tokens": 3 * FAKE_OUTPUT_TOKENS}
     assert saved["dataset"] == {"path": "stub.json", "version": "test", "cases": 3}
     assert saved["repeat"] == 2
     assert [(r["run"], r["id"], r["pass"]) for r in saved["results"]] == [
@@ -1352,15 +1355,46 @@ def test_configured_judge_reads_yaml_and_falls_back(eval_module, tmp_path):
     assert eval_module.configured_judge(missing) == eval_module.DEFAULT_JUDGE_CONFIG
 
 
-# Cases with no gold_answer (cs-05 in v3) can't be graded: they keep the checks'
-# result and record why they weren't judged. AC-3 still holds for them.
+# cs-05 gets its gold answer in v3.1, and a judged run requires a gold answer
+# for every answerable case (AC-7). score_record still records a skip for a
+# case without one, which only --rescore can reach now.
 
-def test_cs_05_has_no_gold_answer(eval_module):
-    assert _v3_case(eval_module, "cs-05").get("gold_answer") is None
+CS_05_GOLD = (
+    "The documentation does not describe how to cancel a subscription, so the user "
+    "should contact Meridian support for the steps. What is documented is the effect of "
+    "cancelling: on a monthly plan, the plan stays active until the end of the current "
+    "billing cycle and no partial refund is issued. On an annual plan, the user gets a "
+    "prorated refund for unused full months, calculated as annual amount paid × "
+    "(months remaining ÷ 12); cancellations with fewer than 30 days remaining get no "
+    "refund. Refunds are requested by emailing support@meridianapp.com with the subject "
+    "'Refund Request — [Workspace Name]' and the invoice number."
+)
+_V1_DATASET = _REPO_ROOT / "data" / "eval" / "eval_dataset.json"
+
+
+def test_cs_05_has_its_gold_answer(eval_module):
+    cs_05 = _v3_case(eval_module, "cs-05")
+    assert cs_05["gold_answer"] == CS_05_GOLD
+    assert cs_05["expected_citation_docs"] == ["cs-refund-policy"]
+    assert cs_05["expected_answer_contains"] == ["cancel", "refund", "billing"]
+    assert (cs_05["category"], cs_05["expect_refusal"]) == ("answerable", False)
+
+
+def test_every_answerable_v3_case_has_a_gold_answer(eval_module):
+    assert eval_module.cases_missing_gold_answer(eval_module.load_dataset().items) == []
+
+
+def test_cases_missing_gold_answer_ignores_refusal_and_escalation(eval_module):
+    no_gold = {k: v for k, v in JUDGED.items() if k != "gold_answer"}
+    items = [
+        dict(no_gold, id="a"), dict(JUDGED, id="b", gold_answer="  "), dict(JUDGED, id="c"),
+        dict(no_gold, id="r", expect_refusal=True), dict(no_gold, id="e", expect_escalation=True),
+    ]
+    assert eval_module.cases_missing_gold_answer(items) == ["a", "b"]
 
 
 def test_answerable_case_without_gold_answer_is_not_judged(eval_module):
-    cs_05 = _v3_case(eval_module, "cs-05")
+    cs_05 = {k: v for k, v in _v3_case(eval_module, "cs-05").items() if k != "gold_answer"}
     old = _repeat5_attempt("cs-05", 1)
     response = _response(old["answer"], old["citations"])
     result = eval_module.score_record(cs_05, response, _never_called)
@@ -1382,20 +1416,57 @@ def test_case_without_gold_answer_failing_checks_has_no_judge_field(eval_module)
     assert "judge" not in result
 
 
-def test_main_skips_cases_without_gold_answer(eval_module, per_case, fake_claude,
-                                              monkeypatch, capsys, tmp_path):
+def test_judged_run_without_gold_answer_exits_before_any_request(
+        eval_module, per_case, fake_claude, monkeypatch, capsys):
+    """AC-7: a judged run on a dataset missing a gold answer exits 2 and names the cases."""
     no_gold = {k: v for k, v in JUDGED.items() if k != "gold_answer"}
-    _stub_dataset(eval_module, monkeypatch, [dict(no_gold, id="g0"), dict(JUDGED, id="g1")])
-    per_case["plan"] = {"g0": [GOOD_BODY], "g1": [GOOD_BODY]}
-    out = tmp_path / "results.json"
-    _run(eval_module, monkeypatch, "--rate", "0", "--output", str(out))
-    assert len(fake_claude.requests) == 1  # only g1 has a gold answer
-    saved = json.loads(out.read_text(encoding="utf-8"))
-    assert [r.get("judge") for r in saved["results"]] == [
-        {"skipped": "no gold_answer"},
-        {"verdict": "correct", "reasoning": "Matches the gold answer."},
-    ]
-    assert "(not judged: no gold_answer)" in capsys.readouterr().out
+    _stub_dataset(eval_module, monkeypatch, [
+        dict(no_gold, id="g0"), dict(JUDGED, id="g1"), dict(no_gold, id="g2", gold_answer=""),
+        dict(no_gold, id="r1", expect_refusal=True),
+    ])
+    per_case["plan"] = {"g0": [GOOD_BODY], "g1": [GOOD_BODY], "g2": [GOOD_BODY]}
+    with pytest.raises(SystemExit) as exc:
+        _run(eval_module, monkeypatch, "--rate", "0")
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "without a gold_answer: g0, g2." in err and "--no-judge" in err
+    assert per_case["sent"] == []
+    assert fake_claude.requests == []
+
+
+def test_judged_v1_run_exits_before_any_request(eval_module, ok_transport, fake_claude,
+                                               monkeypatch, capsys):
+    """AC-7: v1 has no gold answers, so a judged run on it stops early."""
+    with pytest.raises(SystemExit) as exc:
+        _run(eval_module, monkeypatch, "--rate", "0", "--dataset", str(_V1_DATASET))
+    assert exc.value.code == 2
+    assert "cs-01, cs-02" in capsys.readouterr().err
+    assert ok_transport == []
+    assert fake_claude.requests == []
+
+
+def test_gold_answer_check_runs_before_the_key_checks(eval_module, transport, monkeypatch,
+                                                      capsys):
+    """The missing gold answer is reported even when no key is set."""
+    monkeypatch.delenv("CHAT_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    _stub_dataset(eval_module, monkeypatch, [{k: v for k, v in RECORD.items()
+                                               if k != "gold_answer"}])
+    with pytest.raises(SystemExit) as exc:
+        _run(eval_module, monkeypatch)
+    assert exc.value.code == 2
+    assert "without a gold_answer: q1." in capsys.readouterr().err
+    assert transport == []
+
+
+def test_v1_runs_with_no_judge(eval_module, ok_transport, fake_claude, monkeypatch, capsys):
+    """AC-7: with --no-judge, v1 (no gold answers) still loads and runs."""
+    _run(eval_module, monkeypatch, "--no-judge", "--rate", "0", "--dataset", str(_V1_DATASET))
+    assert len(ok_transport) == 28
+    assert fake_claude.requests == []
+    out = capsys.readouterr().out
+    assert "(version 1.0, 28 cases)" in out
+    assert "Unjudged run (--no-judge)" in out
 
 
 # ── Verdict counts, judge errors and judge cost (PER-37) ──────────────────
