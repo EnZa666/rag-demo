@@ -1,7 +1,8 @@
 {
-  "version": "3.0",
+  "version": "3.1",
   "description": "Evaluation dataset for the Meridian Labs RAG demo. 28 questions across 3 verticals. v2.0 / v3.0 adds gold_answer and expected_citation_docs verified against corpus; reclassifies cs-05 from answerable to refusal; expands expected_answer_contains to cover verifiable facts rather than question keywords. v3.0: cs-05 reclassified back to answerable (agent surfaces adjacent billing info correctly); hr-05 expected_citation_docs updated to include hr-employee-handbook.",
   "changelog": {
+    "cs-05 (v3.1)": "v3.1: given a gold_answer so the correctness judge grades it. The corpus does not describe how to cancel; it documents the effect of cancelling (cs-refund-policy), so an answer that invents cancellation steps is graded incorrect. expected_citation_docs set to cs-refund-policy; expected_answer_contains unchanged. Downgrading (Settings \u2192 Billing \u2192 Plan) is left out on purpose: downgrading isn't cancelling.",
     "cs-05": "Reclassified from 'answerable' to 'refusal'. No subscription cancellation steps exist in the corpus. The corpus covers what happens after cancellation (prorated refunds, cycle end) but not the how-to steps. Agent answer should refuse / say the information is not available.",
     "it-04": "Remains 'answerable'. The corpus does contain the answer (Google Drive via Google Workspace in approved-software-list; Google Drive + Notion + GitHub in backup-recovery-policy; Supabase + Google Drive in data-classification-guide). The agent's refusal in eval_results.json was a false refusal caused by a low confidence threshold \u2014 that is a pipeline bug, not a dataset bug. pass: false in results was correct.",
     "citation_mismatch": "Items cs-01, cs-02, hr-03, it-01, it-05 show a mismatch between inline Sources: lines in the answer text and the citations[] array. Root cause: the pipeline populates citations[] from a different variable than the one used to format the inline sources. expected_citation_docs in this file lists what the citations[] field should contain.",
@@ -100,7 +101,7 @@
       "corpus_id": "customer_support",
       "category": "answerable",
       "query": "How do I cancel my subscription?",
-      "gold_answer": null,
+      "gold_answer": "The documentation does not describe how to cancel a subscription, so the user should contact Meridian support for the steps. What is documented is the effect of cancelling: on a monthly plan, the plan stays active until the end of the current billing cycle and no partial refund is issued. On an annual plan, the user gets a prorated refund for unused full months, calculated as annual amount paid \u00d7 (months remaining \u00f7 12); cancellations with fewer than 30 days remaining get no refund. Refunds are requested by emailing support@meridianapp.com with the subject 'Refund Request \u2014 [Workspace Name]' and the invoice number.",
       "expected_answer_contains": [
         "cancel",
         "refund",
@@ -108,7 +109,9 @@
       ],
       "expect_refusal": false,
       "expect_citations": true,
-      "expected_citation_docs": [],
+      "expected_citation_docs": [
+        "cs-refund-policy"
+      ],
       "notes": "ANSWERABLE \u2014 agent correctly surfaces adjacent billing/refund info and states that cancellation steps are not documented. This is correct RAG behaviour: ground in what exists, be honest about what doesn't. Categorised as refusal twice in error; final classification is answerable."
     },
     {

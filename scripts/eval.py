@@ -13,7 +13,8 @@ Usage:
   python scripts/eval.py --no-judge          # skip the Claude correctness judge
 
 By default a Claude judge grades each answerable reply against the case's
-gold_answer (settings: eval.judge in config/config.yaml). That needs
+gold_answer (settings: eval.judge in config/config.yaml); the run stops before
+any request if an answerable case has none. That needs
 ANTHROPIC_API_KEY and the optional "eval" extra:
   uv run --extra eval --env-file .env python scripts/eval.py
 """
@@ -248,6 +249,23 @@ def load_dataset(path: Path = DEFAULT_DATASET_PATH) -> Dataset:
                 f"is missing {', '.join(missing)}."
             )
     return Dataset(path=path, version=version, items=items)
+
+
+def cases_missing_gold_answer(items: list[dict]) -> list[str]:
+    """Ids of answerable cases (not refusal or escalation) with no usable gold_answer.
+
+    A judged run grades every answerable case against its gold answer, so main()
+    stops before any request when this is not empty. It is not part of
+    load_dataset: datasets without gold answers (v1) still run with --no-judge.
+    """
+    missing = []
+    for item in items:
+        if item.get("expect_refusal") or item.get("expect_escalation"):
+            continue
+        gold = item.get("gold_answer")
+        if not isinstance(gold, str) or not gold.strip():
+            missing.append(item["id"])
+    return missing
 
 
 def auth_headers(api_key: str) -> dict[str, str]:
@@ -515,8 +533,9 @@ def score_record(record: dict, response: dict, judge: Judge | None = None) -> di
     Only answerable replies that pass the refusal, answer, citation and
     expected-term checks reach the judge. A case without a gold_answer is not
     judged; the attempt records judge: {"skipped": "no gold_answer"} and keeps
-    the result of those checks. A judge failure fails that attempt alone with
-    score_type "judge_error".
+    the result of those checks. A judged run never gets here without one (main()
+    requires a gold_answer for every answerable case); --rescore still can. A
+    judge failure fails that attempt alone with score_type "judge_error".
     """
     should_refuse = record.get("expect_refusal", False)
     should_escalate = record.get("expect_escalation", False)
@@ -1033,6 +1052,17 @@ def main() -> None:
         f"Dataset: {info['path']} (version {info['version'] or 'unknown'}, "
         f"{info['cases']} cases)"
     )
+
+    if not args.no_judge:
+        missing_gold = cases_missing_gold_answer(dataset)
+        if missing_gold:
+            print(
+                f"Eval dataset {info['path']}: answerable case(s) without a gold_answer: "
+                f"{', '.join(missing_gold)}. A judged run grades every answerable case "
+                "against its gold answer; add them, or pass --no-judge for an unjudged run.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
 
     if not args.api_key:
         print(
