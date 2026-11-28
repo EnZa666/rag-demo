@@ -804,3 +804,214 @@ def test_full_v3_repeat_5_at_default_rate_stays_under_20_per_minute(eval_module,
         assert sum(1 for u in starts[i:] if u - t < 60.0) <= 20
     # Minimum wall time with instant replies: 139 gaps of 3.15 s = 437.85 s (about 7.3 minutes).
     assert starts[-1] == pytest.approx(437.85)
+
+
+# ── Answerable cases must contain their expected content (PER-34) ─────────
+
+_REPEAT5_RESULTS = _REPO_ROOT / "data" / "eval" / "eval_results_k8_repeat5.json"
+
+
+def _v3_case(eval_module, case_id: str) -> dict:
+    return next(r for r in eval_module.load_dataset().items if r["id"] == case_id)
+
+
+def _repeat5_attempt(case_id: str, run: int) -> dict:
+    saved = json.loads(_REPEAT5_RESULTS.read_text(encoding="utf-8"))
+    return next(r for r in saved["results"] if r["id"] == case_id and r["run"] == run)
+
+
+def _score_saved(eval_module, case_id: str, run: int) -> dict:
+    old = _repeat5_attempt(case_id, run)
+    return eval_module.score_record(
+        _v3_case(eval_module, case_id), _response(old["answer"], old["citations"])
+    )
+
+
+@pytest.mark.parametrize("run", [1, 3, 5])
+def test_answerable_with_citations_but_no_expected_terms_fails(eval_module, run):
+    """it-04's "information isn't available" replies cite documents but don't answer."""
+    old = _repeat5_attempt("it-04", run)
+    assert old["citations"] and old["pass"] is True  # passed under the old scorer
+    result = _score_saved(eval_module, "it-04", run)
+    assert result["score_type"] == "answerable"
+    assert result["pass"] is False
+
+
+def test_answerable_with_expected_terms_passes(eval_module):
+    assert _score_saved(eval_module, "it-04", 2)["pass"] is True
+
+
+@pytest.mark.parametrize(
+    "answer",
+    ["Use GOOGLE DRIVE for work files.", "use google drive for work files.", "Files go in notion."],
+)
+def test_expected_terms_match_case_insensitively(eval_module, answer):
+    result = eval_module.score_record(
+        _v3_case(eval_module, "it-04"),
+        _response(answer, ["it-backup-recovery-policy — Laptop Data"]),
+    )
+    assert result["pass"] is True
+
+
+def test_one_expected_term_is_enough(eval_module):
+    """hr-05 run 1: a correct, short answer that names only one of six terms."""
+    assert _score_saved(eval_module, "hr-05", 1)["pass"] is True
+
+
+@pytest.mark.parametrize("run", [1, 2, 3, 4])
+def test_cs_05_steps_not_documented_answers_pass(eval_module, run):
+    assert _score_saved(eval_module, "cs-05", run)["pass"] is True
+
+
+def test_cs_05_style_answer_passes(eval_module):
+    answer = (
+        "I don't have the cancellation steps in the documentation. What I can tell you: "
+        "annual plans get a prorated refund, and billing stops at the end of the cycle."
+    )
+    result = eval_module.score_record(
+        _v3_case(eval_module, "cs-05"), _response(answer, ["cs-refund-policy — Annual Plans"])
+    )
+    assert result["pass"] is True
+
+
+def test_answerable_without_expected_terms_is_not_content_checked(eval_module):
+    result = eval_module.score_record(dict(RECORD), _response("Anything at all.", []))
+    assert result["pass"] is True
+
+
+def test_answerable_with_terms_but_refused_still_fails(eval_module):
+    result = eval_module.score_record(
+        _v3_case(eval_module, "it-04"), _response("Google Drive.", ["x"], refusal=True)
+    )
+    assert result["pass"] is False
+
+
+_TERMS = ["Google Drive", "Notion"]
+_ESC = {"id": "esc-x", "query": "human please", "corpus_id": "customer_support",
+        "category": "escalation", "expect_escalation": True, "expected_answer_contains": _TERMS}
+
+
+@pytest.mark.parametrize(
+    ("record", "response", "expected"),
+    [
+        # Refusal/adversarial: a decline passes even though it has none of the terms.
+        (dict(ADV_05, expected_answer_contains=_TERMS),
+         _response("I don't have that information.", ["it-network-access-policy — Network Segments"]),
+         True),
+        # Refusal/adversarial: an answer that has the terms but doesn't decline still fails.
+        (dict(ADV_05, expected_answer_contains=_TERMS), _response("Google Drive and Notion.", []), False),
+        # Escalation: scored on the escalated flag only.
+        (_ESC, {"answer": "Connecting you.", "citations": [], "refusal": False, "escalated": True}, True),
+        (_ESC, {"answer": "Google Drive and Notion.", "citations": [], "refusal": False,
+                "escalated": False}, False),
+    ],
+    ids=["refusal-decline", "refusal-answer", "escalated", "not-escalated"],
+)
+def test_non_answerable_scoring_ignores_expected_terms(eval_module, record, response, expected):
+    assert eval_module.score_record(record, response)["pass"] is expected
+
+
+def test_it_04_expected_citation_docs_drop_data_classification_guide(eval_module):
+    assert _v3_case(eval_module, "it-04")["expected_citation_docs"] == [
+        "it-approved-software-list", "it-backup-recovery-policy",
+    ]
+
+
+# ── --rescore: score a saved results file again, offline (PER-34) ─────────
+
+
+@pytest.fixture
+def no_network(eval_module, monkeypatch):
+    def refuse(**_kw):
+        raise AssertionError("--rescore must not open an HTTP client")
+
+    monkeypatch.setattr(eval_module.httpx, "Client", refuse)
+    monkeypatch.delenv("CHAT_API_KEY", raising=False)
+
+
+def _rescore(eval_module, monkeypatch, *argv: str) -> int:
+    with pytest.raises(SystemExit) as exc:
+        _run(eval_module, monkeypatch, "--rescore", *argv)
+    return exc.value.code
+
+
+def test_rescore_repeat5_results_only_changes_it_04(eval_module, no_network, monkeypatch, capsys):
+    before = _REPEAT5_RESULTS.read_bytes()
+    assert _rescore(eval_module, monkeypatch, str(_REPEAT5_RESULTS)) == 0
+    assert _REPEAT5_RESULTS.read_bytes() == before  # the results file is not rewritten
+
+    out = capsys.readouterr().out
+    assert "no requests sent" in out
+    assert "it-04        answerable   1/5       20%" in out
+    assert "cs-05        answerable   4/5       80%" in out
+    assert "answerable     70/75" in out
+    assert "Overall        135/140 (96%)" in out
+    changes = out.split("changed on re-scoring")[1]
+    assert changes.count(" → ") == 3
+    for run in (1, 3, 5):
+        assert f"it-04 run {run}: pass → fail" in changes
+
+
+def test_rescore_matches_saved_summary_except_it_04(eval_module):
+    saved = json.loads(_REPEAT5_RESULTS.read_text(encoding="utf-8"))
+    records = eval_module.load_dataset().items
+    summary = eval_module.summarize(records, eval_module.rescore_results(records, saved["results"]), 5)
+    old = {c["id"]: c["passes"] for c in saved["summary"]["cases"]}
+    new = {c["id"]: c["passes"] for c in summary["cases"]}
+    assert {k for k in old if old[k] != new[k]} == {"it-04"}
+    assert (old["it-04"], new["it-04"]) == (4, 1)
+
+
+def test_rescore_saves_output_and_keeps_runs_and_errors(eval_module, no_network, monkeypatch, tmp_path):
+    dataset = _write_dataset(tmp_path / "ds.json", [
+        dict(RECORD, id="a", expect_citations=True, expected_answer_contains=["30 days"]),
+    ])
+    attempt = {"id": "a", "pass": True, "score_type": "answerable", "citations": ["c"],
+               "refused": False, "escalated": False}
+    results = tmp_path / "results.json"
+    results.write_text(json.dumps({"repeat": 3, "results": [
+        dict(attempt, run=1, answer="Within 30 days."),
+        dict(attempt, run=2, answer="I don't have that information."),
+        dict(attempt, run=3, answer="", citations=[], score_type="error", error="boom", **{"pass": False}),
+    ]}), encoding="utf-8")
+    out = tmp_path / "rescored.json"
+    assert _rescore(eval_module, monkeypatch, str(results), "--dataset", str(dataset),
+                    "--output", str(out)) == 0
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert [(r["run"], r["pass"], r["score_type"]) for r in saved["results"]] == [
+        (1, True, "answerable"), (2, False, "answerable"), (3, False, "error"),
+    ]
+    assert saved["summary"]["overall"]["passes"] == 1
+    assert saved["repeat"] == 3
+
+
+def test_rescore_refuses_to_overwrite_its_input(eval_module, no_network, monkeypatch, capsys, tmp_path):
+    copy = tmp_path / "results.json"
+    copy.write_bytes(_REPEAT5_RESULTS.read_bytes())
+    code = _rescore(eval_module, monkeypatch, str(copy), "--dataset",
+                    str(eval_module.DEFAULT_DATASET_PATH), "--output", str(copy))
+    assert code == 2
+    assert "must not be the results file" in capsys.readouterr().err
+    assert copy.read_bytes() == _REPEAT5_RESULTS.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        (None, "Results file not found"),
+        ("not json", "not valid JSON"),
+        (json.dumps({"results": []}), 'no "results" list'),
+        (json.dumps({"results": [{"id": "nope", "answer": "x"}]}), "'nope'"),
+    ],
+    ids=["missing", "invalid", "empty", "unknown-case"],
+)
+def test_rescore_bad_results_file_gives_clear_error(
+    eval_module, no_network, monkeypatch, capsys, tmp_path, content, message
+):
+    path = tmp_path / "results.json"
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    code = _rescore(eval_module, monkeypatch, str(path), "--dataset",
+                    str(eval_module.DEFAULT_DATASET_PATH))
+    assert code == 2
+    assert message in capsys.readouterr().err
