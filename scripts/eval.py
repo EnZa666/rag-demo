@@ -10,6 +10,12 @@ Usage:
   python scripts/eval.py --rate 10           # max requests/minute (default: config)
   python scripts/eval.py --repeat 5          # run each case 5 times, report pass rates
   python scripts/eval.py --rescore results.json  # re-score saved replies, no requests
+  python scripts/eval.py --no-judge          # skip the Claude correctness judge
+
+By default a Claude judge grades each answerable reply against the case's
+gold_answer (settings: eval.judge in config/config.yaml). That needs
+ANTHROPIC_API_KEY and the optional "eval" extra:
+  uv run --extra eval --env-file .env python scripts/eval.py
 """
 from __future__ import annotations
 
@@ -294,7 +300,161 @@ def contains_expected_content(answer: str, expected: list[str] | None) -> bool:
     return any(term.casefold() in text for term in expected)
 
 
-def score_record(record: dict, response: dict) -> dict[str, Any]:
+# ── Correctness judge ─────────────────────────────────────────────────────
+# A Claude judge grades answerable replies against the case's gold_answer.
+# `anthropic` is an optional extra ("eval") and is imported only when a judged
+# run starts, so the server and --no-judge runs never need it.
+
+JUDGE_VERDICTS = ("correct", "partial", "incorrect")
+DEFAULT_JUDGE_CONFIG: dict[str, Any] = {
+    "model": "claude-opus-5-5",
+    "effort": "low",
+    "max_tokens": 16000,
+}
+JUDGE_API_KEY_ENV = "ANTHROPIC_API_KEY"
+
+JUDGE_SYSTEM_PROMPT = """\
+You grade a support agent's answer against a gold answer written by the \
+person who built the eval. You get the user's question, the gold answer and \
+the agent's answer. Grade only whether the answer is correct; don't judge \
+citations or style.
+
+Verdicts:
+- correct: the answer states every key fact of the gold answer that bears on \
+the question, and contradicts none. Different wording, order or extra detail \
+that doesn't contradict the gold answer is fine.
+- partial: nothing in the answer contradicts the gold answer, but at least one \
+key fact is missing.
+- incorrect: the answer contradicts the gold answer, answers a different \
+question, or misses the main point.
+
+Write your reasoning first, briefly, then the verdict."""
+
+# reasoning comes first so the model reasons before it commits to a verdict.
+JUDGE_OUTPUT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "reasoning": {"type": "string"},
+        "verdict": {"type": "string", "enum": list(JUDGE_VERDICTS)},
+    },
+    "required": ["reasoning", "verdict"],
+    "additionalProperties": False,
+}
+
+# A judge is any callable (question, gold_answer, answer) -> {"verdict", "reasoning"}
+# that raises on failure. Tests inject a fake one.
+Judge = Callable[[str, str, str], dict[str, str]]
+
+
+class JudgeError(Exception):
+    """The judge returned no usable verdict (refusal, max_tokens, bad JSON)."""
+
+
+def configured_judge(config_path: Path = _CONFIG_PATH) -> dict[str, Any]:
+    """eval.judge from config.yaml, with defaults for missing or invalid values."""
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            raw = yaml.safe_load(f) or {}
+        section = raw.get("eval", {}).get("judge", {}) or {}
+    except (OSError, AttributeError, yaml.YAMLError):
+        section = {}
+    if not isinstance(section, dict):
+        section = {}
+    config = dict(DEFAULT_JUDGE_CONFIG)
+    if isinstance(section.get("model"), str) and section["model"]:
+        config["model"] = section["model"]
+    if isinstance(section.get("effort"), str) and section["effort"]:
+        config["effort"] = section["effort"]
+    max_tokens = section.get("max_tokens")
+    if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 0:
+        config["max_tokens"] = max_tokens
+    return config
+
+
+def build_judge_request(
+    config: dict[str, Any], question: str, gold_answer: str, answer: str
+) -> dict[str, Any]:
+    """Keyword arguments for client.messages.create for one judged answer.
+
+    Sends the question, gold answer and answer only (never the expected terms).
+    No temperature and no thinking setting: effort is the only depth control.
+    """
+    user = (
+        f"<question>\n{question}\n</question>\n\n"
+        f"<gold_answer>\n{gold_answer}\n</gold_answer>\n\n"
+        f"<answer>\n{answer}\n</answer>"
+    )
+    return {
+        "model": config["model"],
+        "max_tokens": config["max_tokens"],
+        "system": JUDGE_SYSTEM_PROMPT,
+        "messages": [{"role": "user", "content": user}],
+        "output_config": {
+            "effort": config["effort"],
+            "format": {"type": "json_schema", "schema": JUDGE_OUTPUT_SCHEMA},
+        },
+    }
+
+
+def parse_judge_response(response: Any) -> dict[str, str]:
+    """{"verdict", "reasoning"} from a Messages API response, or JudgeError.
+
+    stop_reason is checked before the content is read: a refusal or a reply cut
+    off at max_tokens has no complete verdict.
+    """
+    stop_reason = getattr(response, "stop_reason", None)
+    if stop_reason == "refusal":
+        details = getattr(response, "stop_details", None)
+        category = getattr(details, "category", None) if details is not None else None
+        suffix = f" (category: {category})" if category else ""
+        raise JudgeError(f"judge refused to grade{suffix}")
+    if stop_reason == "max_tokens":
+        raise JudgeError("judge reply hit max_tokens before a complete verdict")
+    blocks = getattr(response, "content", None) or []
+    text = next((b.text for b in blocks if getattr(b, "type", None) == "text"), None)
+    if text is None:
+        raise JudgeError(f"judge reply has no text block (stop_reason: {stop_reason})")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise JudgeError(f"judge reply is not valid JSON: {exc}") from None
+    if not isinstance(data, dict):
+        raise JudgeError("judge reply is not a JSON object")
+    verdict, reasoning = data.get("verdict"), data.get("reasoning")
+    if verdict not in JUDGE_VERDICTS:
+        raise JudgeError(f"judge returned an unknown verdict: {verdict!r}")
+    if not isinstance(reasoning, str):
+        raise JudgeError("judge reply has no reasoning string")
+    return {"verdict": verdict, "reasoning": reasoning}
+
+
+def anthropic_client() -> Any:
+    """The SDK client, keyed only from ANTHROPIC_API_KEY. Imports anthropic lazily."""
+    import anthropic  # optional "eval" extra
+
+    return anthropic.Anthropic(api_key=os.environ[JUDGE_API_KEY_ENV])
+
+
+def make_claude_judge(config: dict[str, Any], client: Any = None) -> Judge:
+    """A Judge that calls Claude through the official SDK."""
+    client = client if client is not None else anthropic_client()
+
+    def judge(question: str, gold_answer: str, answer: str) -> dict[str, str]:
+        request = build_judge_request(config, question, gold_answer, answer)
+        return parse_judge_response(client.messages.create(**request))
+
+    return judge
+
+
+def score_record(record: dict, response: dict, judge: Judge | None = None) -> dict[str, Any]:
+    """Score one reply. With a judge, answerable replies must also be graded correct.
+
+    Only answerable replies that pass the refusal, answer, citation and
+    expected-term checks reach the judge. A case without a gold_answer is not
+    judged; the attempt records judge: {"skipped": "no gold_answer"} and keeps
+    the result of those checks. A judge failure fails that attempt alone with
+    score_type "judge_error".
+    """
     should_refuse = record.get("expect_refusal", False)
     should_escalate = record.get("expect_escalation", False)
     expect_citations = record.get("expect_citations", False)
@@ -330,10 +490,30 @@ def score_record(record: dict, response: dict) -> dict[str, Any]:
         # and must contain at least one of the expected terms.
         citation_ok = (not expect_citations) or bool(citations)
         content_ok = contains_expected_content(answer, record.get("expected_answer_contains"))
-        result["pass"] = not actual_refused and bool(answer) and citation_ok and content_ok
+        checks_ok = not actual_refused and bool(answer) and citation_ok and content_ok
+        result["pass"] = checks_ok
         result["score_type"] = "answerable"
+        if checks_ok and judge is not None:
+            _apply_judge(result, record, answer, judge)
 
     return result
+
+
+def _apply_judge(result: dict[str, Any], record: dict, answer: str, judge: Judge) -> None:
+    gold_answer = record.get("gold_answer")
+    if not isinstance(gold_answer, str) or not gold_answer.strip():
+        # Nothing to grade against: keep the checks' result, say it wasn't judged.
+        result["judge"] = {"skipped": "no gold_answer"}
+        return
+    try:
+        graded = judge(record["query"], gold_answer, answer)
+    except Exception as exc:  # any judge failure fails this attempt only
+        result["pass"] = False
+        result["score_type"] = "judge_error"
+        result["judge"] = {"error": str(exc) or type(exc).__name__}
+        return
+    result["judge"] = {"verdict": graded["verdict"], "reasoning": graded["reasoning"]}
+    result["pass"] = graded["verdict"] == "correct"
 
 
 def error_result(record: dict, exc: Exception) -> dict[str, Any]:
@@ -433,7 +613,7 @@ def print_table(results: list[dict[str, Any]]) -> None:
         cites = "; ".join(r["citations"][:2]) if r["citations"] else (r["answer"][:40] + "…" if r["answer"] else "—")
         print(f"{r['id']:<12} {r['score_type']:<12} {icon:<6} {cites}")
 
-    types = ["answerable", "refusal", "escalation"]
+    types = ["answerable", "refusal", "escalation", "judge_error"]
     print("\n── Sub-scores ──────────────────────────────")
     for t in types:
         subset = [r for r in results if r["score_type"] == t]
@@ -532,6 +712,12 @@ def rescore_main(results_arg: str, dataset_arg: str | None, output: str | None) 
     results_path = Path(results_arg).expanduser().resolve()
     try:
         saved = load_results(results_path)
+        if is_judged_results(saved):
+            raise ResultsError(
+                f"Results file {results_path} is from a judged run. --rescore can't "
+                "grade answers with the judge, so its numbers would be keyword-only "
+                "scores. Re-score results from a --no-judge run, or run the eval again."
+            )
         loaded = load_dataset(rescore_dataset_path(saved, dataset_arg))
         results = rescore_results(loaded.items, saved["results"])
     except (ResultsError, DatasetError) as exc:
@@ -560,12 +746,25 @@ def rescore_main(results_arg: str, dataset_arg: str | None, output: str | None) 
         out_path = Path(output)
         with open(out_path, "w") as f:
             json.dump(
-                {"dataset": info, "repeat": repeat, "summary": summary, "results": results},
+                {
+                    "dataset": info,
+                    "repeat": repeat,
+                    "judge": None,  # re-scoring never calls the judge
+                    "summary": summary,
+                    "results": results,
+                },
                 f,
                 indent=2,
             )
         print(f"\nResults saved to {out_path}")
     return 0
+
+
+def is_judged_results(saved: dict[str, Any]) -> bool:
+    """True when a results file came from a judged run (top-level or per-attempt judge)."""
+    if saved.get("judge") is not None:
+        return True
+    return any(isinstance(r, dict) and "judge" in r for r in saved["results"])
 
 
 def main() -> None:
@@ -616,7 +815,16 @@ def main() -> None:
         help="Re-score a results file saved with --output, using the current "
         "scoring rules, and print the same summary. Sends no requests and "
         "needs no API key. Scores against --dataset if given, else the dataset "
-        "the results file records. The file itself is not changed.",
+        "the results file records. The file itself is not changed. Results "
+        "from a judged run are refused: re-scoring can't call the judge.",
+    )
+    parser.add_argument(
+        "--no-judge",
+        action="store_true",
+        help="Don't grade answerable replies with the Claude judge; score them "
+        "with the citation and expected-term checks only. Without this flag the "
+        f"run needs {JUDGE_API_KEY_ENV} and the 'eval' extra "
+        "(uv run --extra eval ...).",
     )
     args = parser.parse_args()
     make_output_safe()
@@ -644,6 +852,33 @@ def main() -> None:
         )
         sys.exit(2)
 
+    judge: Judge | None = None
+    judge_info: dict[str, Any] | None = None
+    if args.no_judge:
+        print("Unjudged run (--no-judge): answerable replies are scored by the "
+              "citation and expected-term checks only.")
+    else:
+        if not os.environ.get(JUDGE_API_KEY_ENV):
+            print(
+                f"No {JUDGE_API_KEY_ENV}. The Claude judge grades answerable replies "
+                f"and needs it; set {JUDGE_API_KEY_ENV}, or pass --no-judge for an "
+                "unjudged run.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        judge_info = configured_judge()
+        try:
+            judge = make_claude_judge(judge_info)
+        except ImportError:
+            print(
+                "The judge needs the 'anthropic' package from the optional 'eval' "
+                "extra: run with `uv run --extra eval ...`, or pass --no-judge.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        print(f"Judging answerable replies with {judge_info['model']} "
+              f"(effort {judge_info['effort']}).")
+
     if args.trace:
         os.environ["LANGSMITH_TRACING"] = "true"
 
@@ -666,9 +901,9 @@ def main() -> None:
                     response = send_question(
                         client, args.base_url, record, max_retries=args.max_retries
                     )
-                    scored = score_record(record, response)
+                    scored = score_record(record, response, judge)
                     icon = "✓" if scored["pass"] else "✗"
-                    print(f"           {icon} {scored['score_type']}")
+                    print(f"           {icon} {scored['score_type']}{_judge_note(scored)}")
                 except Exception as exc:
                     print(f"    ERROR: {exc}", file=sys.stderr)
                     scored = error_result(record, exc)
@@ -685,11 +920,30 @@ def main() -> None:
         out_path = Path(args.output)
         with open(out_path, "w") as f:
             json.dump(
-                {"dataset": info, "repeat": repeat, "summary": summary, "results": results},
+                {
+                    "dataset": info,
+                    "repeat": repeat,
+                    # null for an unjudged run; else the judge settings used.
+                    "judge": judge_info,
+                    "summary": summary,
+                    "results": results,
+                },
                 f,
                 indent=2,
             )
         print(f"\nResults saved to {out_path}")
+
+
+def _judge_note(scored: dict[str, Any]) -> str:
+    """Console suffix describing the judge's outcome for one attempt."""
+    judged = scored.get("judge")
+    if not judged:
+        return ""
+    if "verdict" in judged:
+        return f" (judge: {judged['verdict']})"
+    if "error" in judged:
+        return f" ({judged['error']})"
+    return f" (not judged: {judged['skipped']})"
 
 
 if __name__ == "__main__":

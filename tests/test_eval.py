@@ -1,17 +1,19 @@
 """scripts/eval.py: --api-key handling (PER-8), rate-limit pacing / 429 retry, cp1252-safe output,
-dataset selection (PER-25)."""
+dataset selection (PER-25), correctness judge (PER-36)."""
 from __future__ import annotations
 
 import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import textwrap
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -32,11 +34,66 @@ def eval_module(monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     monkeypatch.setattr(module.time, "sleep", lambda _s: None)
+    # No test may reach the real Anthropic API: building the SDK client fails,
+    # and a developer's own key never leaks into a test run.
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+    def no_real_client():
+        raise AssertionError("tests must not build a real Anthropic client")
+
+    monkeypatch.setattr(module, "anthropic_client", no_real_client)
     return module
 
 
+def _claude_reply(text: str | None, stop_reason: str = "end_turn", category=None):
+    """A Messages API response shaped like the SDK's (thinking block, then text)."""
+    content = [SimpleNamespace(type="thinking", thinking="")]
+    if text is not None:
+        content.append(SimpleNamespace(type="text", text=text))
+    details = None
+    if stop_reason == "refusal":
+        details = SimpleNamespace(type="refusal", category=category)
+    return SimpleNamespace(stop_reason=stop_reason, stop_details=details, content=content)
+
+
+def _verdict_reply(verdict: str, reasoning: str = "Matches the gold answer."):
+    return _claude_reply(json.dumps({"reasoning": reasoning, "verdict": verdict}))
+
+
+class FakeClaude:
+    """Stands in for anthropic.Anthropic: records requests, replays scripted replies.
+
+    A reply is a verdict string, a response object, or an exception to raise.
+    With no scripted reply left it answers "correct".
+    """
+
+    def __init__(self) -> None:
+        self.requests: list[dict] = []
+        self.replies: list = []
+        self.messages = self
+
+    def create(self, **kwargs):
+        self.requests.append(kwargs)
+        reply = self.replies.pop(0) if self.replies else "correct"
+        if isinstance(reply, Exception):
+            raise reply
+        return _verdict_reply(reply) if isinstance(reply, str) else reply
+
+
+_FAKE_ANTHROPIC_KEY = "sk-ant-test-not-a-real-key"
+
+
 @pytest.fixture
-def transport(eval_module, monkeypatch):
+def fake_claude(eval_module, monkeypatch):
+    """Judging on, as by default: a key is set and the SDK client is a FakeClaude."""
+    fake = FakeClaude()
+    monkeypatch.setenv("ANTHROPIC_API_KEY", _FAKE_ANTHROPIC_KEY)
+    monkeypatch.setattr(eval_module, "anthropic_client", lambda: fake)
+    return fake
+
+
+@pytest.fixture
+def transport(eval_module, fake_claude, monkeypatch):
     """Route every httpx.Client the script builds through a recording mock transport."""
     sent: list[httpx.Request] = []
 
@@ -103,7 +160,7 @@ OK_BODY = {"answer": "Within 30 days.", "citations": [], "refusal": False,
 
 
 @pytest.fixture
-def scripted(eval_module, monkeypatch):
+def scripted(eval_module, fake_claude, monkeypatch):
     """Mock transport replaying scripted responses; records requests and sleeps (no real sleeps)."""
     state: dict = {"responses": [], "sent": [], "sleeps": []}
 
@@ -353,7 +410,7 @@ _REPO_ROOT = Path(__file__).parent.parent
 
 
 @pytest.fixture
-def ok_transport(eval_module, monkeypatch):
+def ok_transport(eval_module, fake_claude, monkeypatch):
     """Mock /chat transport that does NOT stub load_dataset, so real files are read."""
     sent: list[httpx.Request] = []
 
@@ -618,7 +675,7 @@ REPEAT_RECORDS = [
 
 
 @pytest.fixture
-def per_case(eval_module, monkeypatch):
+def per_case(eval_module, fake_claude, monkeypatch):
     """Fake /chat answering per case: plan[case_id] is the body for each run in order.
 
     A plan entry of None answers 500. Records every request and pacer sleep.
@@ -737,7 +794,8 @@ def test_repeat_output_saves_every_attempt_and_summary(eval_module, per_case, mo
     out = tmp_path / "results.json"
     _run(eval_module, monkeypatch, "--repeat", "2", "--rate", "0", "--output", str(out))
     saved = json.loads(out.read_text(encoding="utf-8"))
-    assert set(saved) == {"dataset", "repeat", "summary", "results"}
+    assert set(saved) == {"dataset", "repeat", "judge", "summary", "results"}
+    assert saved["judge"] == {"model": "claude-opus-5-5", "effort": "low", "max_tokens": 16000}
     assert saved["dataset"] == {"path": "stub.json", "version": "test", "cases": 3}
     assert saved["repeat"] == 2
     assert [(r["run"], r["id"], r["pass"]) for r in saved["results"]] == [
@@ -762,12 +820,13 @@ def test_repeat_1_matches_default_and_legacy_report(eval_module, per_case, monke
     plan = {"flaky": [FAIL_BODY], "broken": [OK_BODY]}
     per_case["plan"] = {k: list(v) for k, v in plan.items()}
     default_out = tmp_path / "default.json"
-    _run(eval_module, monkeypatch, "--rate", "0", "--output", str(default_out))
+    _run(eval_module, monkeypatch, "--no-judge", "--rate", "0", "--output", str(default_out))
     default_stdout = capsys.readouterr().out
 
     per_case["plan"] = {k: list(v) for k, v in plan.items()}
     repeat_out = tmp_path / "repeat1.json"
-    _run(eval_module, monkeypatch, "--rate", "0", "--repeat", "1", "--output", str(repeat_out))
+    _run(eval_module, monkeypatch, "--no-judge", "--rate", "0", "--repeat", "1",
+         "--output", str(repeat_out))
     repeat_stdout = capsys.readouterr().out
 
     assert len(per_case["sent"]) == 6  # 3 cases, once each, in both runs
@@ -1015,3 +1074,380 @@ def test_rescore_bad_results_file_gives_clear_error(
                     str(eval_module.DEFAULT_DATASET_PATH))
     assert code == 2
     assert message in capsys.readouterr().err
+
+
+# ── Correctness judge (PER-36) ────────────────────────────────────────────
+
+GOLD = "Returns are accepted within 30 days of purchase with the original receipt."
+JUDGED = dict(
+    RECORD, id="j1", category="answerable", expect_citations=True,
+    expected_answer_contains=["30 days"], gold_answer=GOLD,
+)
+GOOD_BODY = {"answer": "You can return items within 30 days.", "citations": ["cs-returns"],
+             "refusal": False, "escalated": False, "request_id": "r"}
+
+
+def _fake_judge(*verdicts: str):
+    """A Judge callable replaying verdicts; records each (question, gold, answer)."""
+    calls: list[tuple[str, str, str]] = []
+    queue = list(verdicts)
+
+    def judge(question: str, gold_answer: str, answer: str) -> dict[str, str]:
+        calls.append((question, gold_answer, answer))
+        return {"verdict": queue.pop(0), "reasoning": "because"}
+
+    judge.calls = calls
+    return judge
+
+
+def _never_called(*_a):
+    raise AssertionError("the judge must not be called")
+
+
+@pytest.mark.parametrize(
+    ("verdict", "passed"), [("correct", True), ("partial", False), ("incorrect", False)]
+)
+def test_only_correct_verdicts_pass(eval_module, verdict, passed):
+    """AC-1."""
+    judge = _fake_judge(verdict)
+    result = eval_module.score_record(JUDGED, GOOD_BODY, judge)
+    assert result["pass"] is passed
+    assert result["score_type"] == "answerable"
+    assert result["judge"] == {"verdict": verdict, "reasoning": "because"}
+    assert judge.calls == [(JUDGED["query"], GOLD, GOOD_BODY["answer"])]
+
+
+def test_main_judged_run_passes_only_correct_attempts(eval_module, per_case, fake_claude,
+                                                       monkeypatch, capsys, tmp_path):
+    """AC-1 end to end: judging is on by default and goes through the SDK client."""
+    _stub_dataset(eval_module, monkeypatch, [JUDGED])
+    per_case["plan"] = {"j1": [GOOD_BODY] * 3}
+    fake_claude.replies = ["correct", "partial", "incorrect"]
+    out = tmp_path / "results.json"
+    _run(eval_module, monkeypatch, "--repeat", "3", "--rate", "0", "--output", str(out))
+
+    assert len(fake_claude.requests) == 3
+    stdout = capsys.readouterr().out
+    assert "Judging answerable replies with claude-opus-5-5 (effort low)" in stdout
+    assert "(judge: partial)" in stdout
+    text = out.read_text(encoding="utf-8")
+    assert _FAKE_ANTHROPIC_KEY not in text
+    saved = json.loads(text)
+    assert saved["judge"] == {"model": "claude-opus-5-5", "effort": "low", "max_tokens": 16000}
+    assert [(r["pass"], r["judge"]["verdict"]) for r in saved["results"]] == [
+        (True, "correct"), (False, "partial"), (False, "incorrect"),
+    ]
+    assert all(r["judge"]["reasoning"] == "Matches the gold answer." for r in saved["results"])
+    assert saved["summary"]["overall"] == {
+        "passes": 1, "runs": 3, "pass_rate": pytest.approx(1 / 3),
+    }
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        dict(GOOD_BODY, refusal=True),
+        dict(GOOD_BODY, answer=""),
+        dict(GOOD_BODY, citations=[]),
+        dict(GOOD_BODY, answer="Please contact the store."),
+    ],
+    ids=["refused", "empty-answer", "no-citation", "no-expected-word"],
+)
+def test_attempts_failing_the_checks_are_never_judged(eval_module, response):
+    """AC-3."""
+    result = eval_module.score_record(JUDGED, response, _never_called)
+    assert result["pass"] is False
+    assert result["score_type"] == "answerable"
+    assert "judge" not in result
+
+
+@pytest.mark.parametrize(
+    "record",
+    [dict(JUDGED, expect_refusal=True), dict(JUDGED, expect_escalation=True)],
+    ids=["refusal", "escalation"],
+)
+def test_refusal_and_escalation_cases_are_not_judged(eval_module, record):
+    """Refusal, escalation and adversarial scoring don't change."""
+    response = dict(GOOD_BODY, refusal=True, escalated=True)
+    result = eval_module.score_record(record, response, _never_called)
+    assert result["pass"] is True
+    assert "judge" not in result
+
+
+def test_no_judge_makes_no_calls_and_records_null(eval_module, per_case, fake_claude,
+                                                  monkeypatch, capsys, tmp_path):
+    """AC-4."""
+    _stub_dataset(eval_module, monkeypatch, [JUDGED])
+    per_case["plan"] = {"j1": [GOOD_BODY]}
+    out = tmp_path / "results.json"
+    _run(eval_module, monkeypatch, "--no-judge", "--rate", "0", "--output", str(out))
+
+    assert fake_claude.requests == []
+    assert "Unjudged run (--no-judge)" in capsys.readouterr().out
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert "judge" in saved and saved["judge"] is None
+    assert saved["results"][0]["pass"] is True
+    assert "judge" not in saved["results"][0]
+
+
+def test_no_judge_needs_no_anthropic_key_or_client(eval_module, transport, monkeypatch, capsys):
+    """AC-4: --no-judge never builds the SDK client."""
+    def no_client():
+        raise AssertionError("--no-judge must not build a client")
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    monkeypatch.setattr(eval_module, "anthropic_client", no_client)
+    monkeypatch.setenv("CHAT_API_KEY", "k")
+    _run(eval_module, monkeypatch, "--no-judge")
+    assert len(transport) == 1
+    assert "Total          1/1" in capsys.readouterr().out
+
+
+def test_missing_anthropic_key_exits_before_any_chat_request(eval_module, transport,
+                                                             monkeypatch, capsys):
+    """AC-5."""
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    monkeypatch.setenv("CHAT_API_KEY", "k")
+    with pytest.raises(SystemExit) as exc:
+        _run(eval_module, monkeypatch)
+    assert exc.value.code != 0
+    err = capsys.readouterr().err
+    assert "ANTHROPIC_API_KEY" in err and "--no-judge" in err
+    assert transport == []
+
+
+def test_missing_eval_extra_exits_before_any_chat_request(eval_module, transport,
+                                                          monkeypatch, capsys):
+    """Without the 'eval' extra, a judged run stops early and says how to fix it."""
+    def no_sdk():
+        raise ImportError("No module named 'anthropic'")
+
+    monkeypatch.setattr(eval_module, "anthropic_client", no_sdk)
+    monkeypatch.setenv("CHAT_API_KEY", "k")
+    with pytest.raises(SystemExit) as exc:
+        _run(eval_module, monkeypatch)
+    assert exc.value.code != 0
+    err = capsys.readouterr().err
+    assert "--extra eval" in err and "--no-judge" in err
+    assert transport == []
+
+
+@pytest.mark.parametrize(
+    ("reply", "message"),
+    [
+        (RuntimeError("Connection error."), "Connection error."),
+        (_claude_reply(None, stop_reason="refusal", category="cyber"), "refused"),
+        (_claude_reply('{"reasoning": "The answer', stop_reason="max_tokens"), "max_tokens"),
+        (_claude_reply("not json"), "not valid JSON"),
+        (_claude_reply(json.dumps({"reasoning": "r", "verdict": "maybe"})), "unknown verdict"),
+        (_claude_reply(None), "no text block"),
+    ],
+    ids=["raises", "refusal", "max-tokens", "bad-json", "bad-verdict", "no-text"],
+)
+def test_judge_error_fails_only_that_attempt(eval_module, reply, message):
+    """AC-6, through the real SDK judge with a fake client."""
+    client = FakeClaude()
+    client.replies = [reply, "correct"]
+    judge = eval_module.make_claude_judge(eval_module.configured_judge(), client=client)
+
+    failed = eval_module.score_record(JUDGED, GOOD_BODY, judge)
+    assert failed["pass"] is False
+    assert failed["score_type"] == "judge_error"
+    assert set(failed["judge"]) == {"error"}
+    assert message in failed["judge"]["error"]
+
+    after = eval_module.score_record(JUDGED, GOOD_BODY, judge)
+    assert (after["pass"], after["score_type"]) == (True, "answerable")
+
+
+def test_main_run_finishes_after_judge_errors(eval_module, per_case, fake_claude,
+                                              monkeypatch, capsys, tmp_path):
+    """AC-6: the run goes on after judge errors and reports them per attempt."""
+    _stub_dataset(eval_module, monkeypatch, [dict(JUDGED, id=f"j{i}") for i in range(3)])
+    per_case["plan"] = {f"j{i}": [GOOD_BODY] for i in range(3)}
+    fake_claude.replies = [RuntimeError("overloaded"), _claude_reply("{", "max_tokens"), "correct"]
+    out = tmp_path / "results.json"
+    _run(eval_module, monkeypatch, "--rate", "0", "--output", str(out))
+
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert [(r["id"], r["score_type"], r["pass"]) for r in saved["results"]] == [
+        ("j0", "judge_error", False), ("j1", "judge_error", False), ("j2", "answerable", True),
+    ]
+    assert saved["results"][0]["judge"] == {"error": "overloaded"}
+    assert "max_tokens" in saved["results"][1]["judge"]["error"]
+    assert saved["results"][2]["judge"]["verdict"] == "correct"
+    stdout = capsys.readouterr().out
+    assert "judge_error    0/2" in stdout
+    assert "Total          1/3" in stdout
+
+
+def test_judge_request_from_real_rubric_and_config(eval_module):
+    """AC-9: model from config.yaml, structured {reasoning, verdict}, the three inputs."""
+    client = FakeClaude()
+    config = eval_module.configured_judge()
+    assert config == {"model": "claude-opus-5-5", "effort": "low", "max_tokens": 16000}
+    judge = eval_module.make_claude_judge(config, client=client)
+    assert judge("How do returns work?", GOLD, "Within 30 days, with a receipt.") == {
+        "verdict": "correct", "reasoning": "Matches the gold answer.",
+    }
+
+    [request] = client.requests
+    assert request["model"] == "claude-opus-5-5"
+    assert request["max_tokens"] == 16000
+    assert "temperature" not in request and "thinking" not in request
+    assert request["system"] == eval_module.JUDGE_SYSTEM_PROMPT
+    for rubric_term in ("correct:", "partial:", "incorrect:", "don't judge citations or style"):
+        assert rubric_term in request["system"]
+    assert request["output_config"]["effort"] == "low"
+    fmt = request["output_config"]["format"]
+    assert fmt["type"] == "json_schema"
+    schema = fmt["schema"]
+    assert list(schema["properties"]) == ["reasoning", "verdict"]
+    assert schema["properties"]["verdict"]["enum"] == ["correct", "partial", "incorrect"]
+    assert schema["required"] == ["reasoning", "verdict"]
+    assert schema["additionalProperties"] is False
+    [message] = request["messages"]
+    assert message["role"] == "user"
+    for part in ("How do returns work?", GOLD, "Within 30 days, with a receipt."):
+        assert part in message["content"]
+
+
+def test_judge_input_leaves_out_expected_terms(eval_module, fake_claude):
+    record = dict(JUDGED, expected_answer_contains=["30 days", "zz-marker-term"])
+    judge = eval_module.make_claude_judge(eval_module.configured_judge())
+    eval_module.score_record(record, dict(GOOD_BODY, answer="Within 30 days."), judge)
+    [request] = fake_claude.requests
+    assert "zz-marker-term" not in json.dumps(request)
+
+
+def test_configured_judge_reads_yaml_and_falls_back(eval_module, tmp_path):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "eval:\n  judge:\n    model: other-model\n    effort: high\n    max_tokens: 500\n",
+        encoding="utf-8",
+    )
+    assert eval_module.configured_judge(cfg) == {
+        "model": "other-model", "effort": "high", "max_tokens": 500,
+    }
+    cfg.write_text("rate_limit:\n  requests_per_minute: 20\n", encoding="utf-8")
+    assert eval_module.configured_judge(cfg) == eval_module.DEFAULT_JUDGE_CONFIG
+    missing = tmp_path / "missing.yaml"
+    assert eval_module.configured_judge(missing) == eval_module.DEFAULT_JUDGE_CONFIG
+
+
+# Cases with no gold_answer (cs-05 in v3) can't be graded: they keep the checks'
+# result and record why they weren't judged. AC-3 still holds for them.
+
+def test_cs_05_has_no_gold_answer(eval_module):
+    assert _v3_case(eval_module, "cs-05").get("gold_answer") is None
+
+
+def test_answerable_case_without_gold_answer_is_not_judged(eval_module):
+    cs_05 = _v3_case(eval_module, "cs-05")
+    old = _repeat5_attempt("cs-05", 1)
+    response = _response(old["answer"], old["citations"])
+    result = eval_module.score_record(cs_05, response, _never_called)
+    assert result["pass"] is True
+    assert result["score_type"] == "answerable"
+    assert result["judge"] == {"skipped": "no gold_answer"}
+
+
+@pytest.mark.parametrize("gold", ["", "   "])
+def test_blank_gold_answer_is_not_judged(eval_module, gold):
+    result = eval_module.score_record(dict(JUDGED, gold_answer=gold), GOOD_BODY, _never_called)
+    assert (result["pass"], result["judge"]) == (True, {"skipped": "no gold_answer"})
+
+
+def test_case_without_gold_answer_failing_checks_has_no_judge_field(eval_module):
+    record = {k: v for k, v in JUDGED.items() if k != "gold_answer"}
+    result = eval_module.score_record(record, dict(GOOD_BODY, citations=[]), _never_called)
+    assert result["pass"] is False
+    assert "judge" not in result
+
+
+def test_main_skips_cases_without_gold_answer(eval_module, per_case, fake_claude,
+                                              monkeypatch, capsys, tmp_path):
+    no_gold = {k: v for k, v in JUDGED.items() if k != "gold_answer"}
+    _stub_dataset(eval_module, monkeypatch, [dict(no_gold, id="g0"), dict(JUDGED, id="g1")])
+    per_case["plan"] = {"g0": [GOOD_BODY], "g1": [GOOD_BODY]}
+    out = tmp_path / "results.json"
+    _run(eval_module, monkeypatch, "--rate", "0", "--output", str(out))
+    assert len(fake_claude.requests) == 1  # only g1 has a gold answer
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert [r.get("judge") for r in saved["results"]] == [
+        {"skipped": "no gold_answer"},
+        {"verdict": "correct", "reasoning": "Matches the gold answer."},
+    ]
+    assert "(not judged: no gold_answer)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"judge": {"model": "claude-opus-5-5", "effort": "low", "max_tokens": 16000}},
+        {"judge": None, "attempt_judge": {"verdict": "incorrect", "reasoning": "wrong"}},
+        {"attempt_judge": {"skipped": "no gold_answer"}},
+    ],
+    ids=["top-level", "attempt-verdict", "attempt-skipped"],
+)
+def test_rescore_refuses_judged_results(eval_module, no_network, monkeypatch, capsys,
+                                        tmp_path, extra):
+    """Re-scoring a judged file would drop verdicts and print keyword-only numbers."""
+    attempt = {"id": "j1", "run": 1, "pass": False, "score_type": "answerable",
+               "answer": GOOD_BODY["answer"], "citations": GOOD_BODY["citations"],
+               "refused": False, "escalated": False}
+    if "attempt_judge" in extra:
+        attempt["judge"] = extra["attempt_judge"]
+    body = {"repeat": 1, "results": [attempt]}
+    if "judge" in extra:
+        body["judge"] = extra["judge"]
+    results = tmp_path / "judged.json"
+    results.write_text(json.dumps(body), encoding="utf-8")
+    dataset = _write_dataset(tmp_path / "ds.json", [JUDGED])
+    out = tmp_path / "rescored.json"
+
+    code = _rescore(eval_module, monkeypatch, str(results), "--dataset", str(dataset),
+                    "--output", str(out))
+    assert code == 2
+    captured = capsys.readouterr()
+    assert "from a judged run" in captured.err and "--no-judge" in captured.err
+    assert "Overall" not in captured.out and "Total" not in captured.out
+    assert not out.exists()
+
+
+def test_rescore_of_unjudged_results_writes_judge_null(eval_module, no_network, monkeypatch,
+                                                       tmp_path):
+    results = tmp_path / "unjudged.json"
+    results.write_text(json.dumps({"repeat": 1, "judge": None, "results": [
+        {"id": "j1", "run": 1, "pass": True, "score_type": "answerable",
+         "answer": GOOD_BODY["answer"], "citations": GOOD_BODY["citations"],
+         "refused": False, "escalated": False},
+    ]}), encoding="utf-8")
+    dataset = _write_dataset(tmp_path / "ds.json", [JUDGED])
+    out = tmp_path / "rescored.json"
+    assert _rescore(eval_module, monkeypatch, str(results), "--dataset", str(dataset),
+                    "--output", str(out)) == 0
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert "judge" in saved and saved["judge"] is None
+    assert saved["results"][0]["pass"] is True and "judge" not in saved["results"][0]
+
+
+# ── The server and an unjudged eval don't need anthropic ──────────────────
+
+
+def test_server_code_does_not_import_anthropic():
+    src = Path(__file__).parent.parent / "src"
+    pattern = re.compile(r"^\s*(?:import anthropic\b|from anthropic\b)", re.MULTILINE)
+    offenders = [p for p in src.rglob("*.py") if pattern.search(p.read_text(encoding="utf-8"))]
+    assert offenders == []
+
+
+def test_importing_eval_script_does_not_import_anthropic():
+    code = textwrap.dedent(f"""
+        import importlib.util, sys
+        spec = importlib.util.spec_from_file_location("eval_script", {str(_EVAL_PATH)!r})
+        spec.loader.exec_module(importlib.util.module_from_spec(spec))
+        assert "anthropic" not in sys.modules, "eval.py imported anthropic at load time"
+    """)
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
