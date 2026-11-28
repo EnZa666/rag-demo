@@ -1,18 +1,27 @@
-"""Retrieval-only eval (PER-30).
+"""Retrieval-only eval (PER-30, sections added in PER-41).
 
 For each answerable case with expected_citation_docs, embed the query, search
 its corpus the same way the retrieve node does, and report where the expected
-documents rank. No model calls: only embedding requests and match_chunks
-searches (read-only, anon key).
+documents rank. No model calls: only embedding requests and searches through
+the configured match RPC (read-only, anon key).
 
-Two scores per case and K:
+Document scores per case and K:
   any-hit      at least one expected document is in the top K passages
                (the model can answer). This is the primary number.
   full recall  the share of expected documents in the top K passages.
 
+Section scores (cases with expected_sections, each "doc-id — Section"):
+  all-hit      every expected section has a passage in the top K, so the
+               model sees every key fact.
+  recall       the share of expected sections in the top K passages.
+
 One search per run at the largest K gives the scores for every K. Each query
 runs --runs times (default 3); a case whose top-K documents differ between
 runs, at any K, is flagged unstable. Scores come from run 1.
+
+The search uses config/config.yaml, or the YAML file named by RAG_CONFIG_PATH,
+so an experimental table (vector_store.table_name / query_name) can be scored
+without touching the live one.
 
 Usage (owner-run; needs .env with the Supabase and embedding settings):
   python scripts/retrieval_eval.py
@@ -37,9 +46,21 @@ sys.path.insert(0, str(_ROOT))
 DEFAULT_KS: tuple[int, ...] = (5, 8, 10, 20)
 DEFAULT_RUNS = 3
 
-# A search takes (query, corpus_id, k) and returns the doc_id of each passage,
-# best first.
+# A search takes (query, corpus_id, k) and returns a label for each passage,
+# best first: "doc-id — Section" (the citation format), or a bare doc_id.
 Search = Callable[[str, str, int], list[str]]
+
+SECTION_SEP = " — "
+
+
+def passage_label(doc_id: str, section_title: str) -> str:
+    """The passage's citation label, "doc-id — Section" (bare doc_id with no section)."""
+    return f"{doc_id}{SECTION_SEP}{section_title}" if section_title else doc_id
+
+
+def doc_of(label: str) -> str:
+    """The doc_id part of a passage label."""
+    return label.split(SECTION_SEP, 1)[0]
 
 
 def _load_eval_module():
@@ -109,15 +130,29 @@ def unstable_ks(runs: Sequence[Sequence[str]], ks: Sequence[int]) -> list[int]:
     return unstable
 
 
+def section_score_at_k(ranks: dict[str, int | None], k: int) -> dict[str, Any]:
+    """All-hit and recall of the expected sections at one K."""
+    found = [s for s, r in ranks.items() if r is not None and r <= k]
+    return {
+        "all_hit": len(found) == len(ranks),
+        "recall": len(found) / len(ranks) if ranks else 0.0,
+        "missing": [s for s in ranks if s not in found],
+    }
+
+
 def score_case(
     case: dict, runs: Sequence[Sequence[str]], ks: Sequence[int] = DEFAULT_KS
 ) -> dict[str, Any]:
-    """Score one case from its runs' ranked doc_ids. Scores use run 1."""
+    """Score one case from its runs' ranked passage labels. Scores use run 1.
+
+    Document ranks and stability use each passage's doc_id. Section scores
+    are added when the case has expected_sections.
+    """
     expected = list(case["expected_citation_docs"])
-    primary = runs[0]
-    ranks = first_ranks(expected, primary)
-    unstable = unstable_ks(runs, ks)
-    return {
+    doc_runs = [[doc_of(label) for label in run] for run in runs]
+    ranks = first_ranks(expected, doc_runs[0])
+    unstable = unstable_ks(doc_runs, ks)
+    result: dict[str, Any] = {
         "id": case["id"],
         "corpus_id": case["corpus_id"],
         "query": case["query"],
@@ -127,9 +162,17 @@ def score_case(
         "unstable": bool(unstable),
         "unstable_ks": unstable,
         "runs": [
-            {"ranks": first_ranks(expected, run), "doc_ids": list(run)} for run in runs
+            {"ranks": first_ranks(expected, docs), "doc_ids": docs, "passages": list(run)}
+            for docs, run in zip(doc_runs, runs)
         ],
     }
+    sections = list(case.get("expected_sections") or [])
+    if sections:
+        section_ranks = first_ranks(sections, runs[0])
+        result["expected_sections"] = sections
+        result["section_ranks"] = section_ranks
+        result["section_scores"] = {str(k): section_score_at_k(section_ranks, k) for k in ks}
+    return result
 
 
 def summarize(results: Sequence[dict], ks: Sequence[int] = DEFAULT_KS) -> dict[str, Any]:
@@ -147,6 +190,14 @@ def summarize(results: Sequence[dict], ks: Sequence[int] = DEFAULT_KS) -> dict[s
             "any_hit_rate": hits / n if n else 0.0,
             "full_recall": recall / n if n else 0.0,
         }
+        with_sections = [r for r in scored if "section_scores" in r]
+        if with_sections:
+            m = len(with_sections)
+            overall[key]["sections"] = {
+                "all_hit": sum(1 for r in with_sections if r["section_scores"][key]["all_hit"]),
+                "cases": m,
+                "recall": sum(r["section_scores"][key]["recall"] for r in with_sections) / m,
+            }
     return overall
 
 
@@ -229,6 +280,8 @@ def print_table(
             f"   full recall {o['full_recall']:.2f}"
         )
 
+    print_sections(results, ks)
+
     unstable = [r for r in results if r.get("unstable")]
     print("\n── Unstable (top-K documents differ between runs) ──")
     if unstable:
@@ -247,6 +300,28 @@ def print_table(
             print(f"  {r['id']}: {r['error']}")
 
 
+def print_sections(results: Sequence[dict], ks: Sequence[int] = DEFAULT_KS) -> None:
+    """Per-case section hits (cases with expected_sections), then the overall count."""
+    with_sections = [r for r in results if "section_scores" in r]
+    if not with_sections:
+        return
+    k_cols = " ".join(f"@{k:<9}" for k in ks)
+    print("\n── Sections (all-hit = every expected section in the top K; run 1) ──")
+    print(f"{'ID':<8} {k_cols}  Expected section ranks")
+    print("-" * 100)
+    for r in with_sections:
+        cells = []
+        for k in ks:
+            s = r["section_scores"][str(k)]
+            cells.append(f"{'hit' if s['all_hit'] else 'miss':<4} {s['recall']:.2f}")
+        ranks = "; ".join(f"{sec}={_rank_text(rank)}" for sec, rank in r["section_ranks"].items())
+        print(f"{r['id']:<8} {' '.join(f'{c:<10}' for c in cells)}  {ranks}")
+    overall = summarize(results, ks)
+    for k in ks:
+        o = overall[str(k)]["sections"]
+        print(f"  K={k:<3} all sections {o['all_hit']}/{o['cases']}   section recall {o['recall']:.2f}")
+
+
 def build_report(
     dataset_info: dict,
     results: Sequence[dict],
@@ -254,11 +329,13 @@ def build_report(
     ks: Sequence[int],
     runs: int,
     embedder_model: str | None = None,
+    vector_store: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     return {
         "date": date.today().isoformat(),
         "dataset": dataset_info,
         "embedder_model": embedder_model,
+        "vector_store": vector_store,
         "ks": list(ks),
         "runs": runs,
         "search_k": max(ks),
@@ -272,7 +349,7 @@ def build_report(
 
 # ── Live search ──────────────────────────────────────────────────────────────
 
-def make_live_search() -> tuple[Search, str]:
+def make_live_search() -> tuple[Search, str, dict[str, str]]:
     """Search the live vector store like the retrieve node: anon key, corpus filter."""
     from src.config import load_config
     from src.retrieval.embedder import build_embedder
@@ -286,9 +363,16 @@ def make_live_search() -> tuple[Search, str]:
         hits = store.similarity_search_with_relevance_scores(
             query, k=k, filter={"corpus_id": corpus_id}
         )
-        return [doc.metadata.get("doc_id", "") for doc, _score in hits]
+        return [
+            passage_label(doc.metadata.get("doc_id", ""), doc.metadata.get("section_title", ""))
+            for doc, _score in hits
+        ]
 
-    return search, config.embedder.model
+    store_info = {
+        "table_name": config.vector_store.table_name,
+        "query_name": config.vector_store.query_name,
+    }
+    return search, config.embedder.model, store_info
 
 
 def parse_ks(value: str) -> tuple[int, ...]:
@@ -326,18 +410,21 @@ def main(argv: Sequence[str] | None = None, search: Search | None = None) -> Non
     )
 
     model = None
+    store_info = None
     if search is None:
         try:
-            search, model = make_live_search()
+            search, model, store_info = make_live_search()
         except Exception as exc:  # noqa: BLE001 - never print a full traceback
             print(f"Could not set up the vector store: {short_error(exc)}", file=sys.stderr)
             sys.exit(2)
 
+    if store_info:
+        print(f"Vector store: table {store_info['table_name']}, RPC {store_info['query_name']}.\n")
     results = evaluate(cases, search, args.ks, args.runs, log=print)
     print_table(results, skipped, args.ks)
 
     if args.output:
-        report = build_report(info, results, skipped, args.ks, args.runs, model)
+        report = build_report(info, results, skipped, args.ks, args.runs, model, store_info)
         out_path = Path(args.output)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         with open(out_path, "w", encoding="utf-8") as f:

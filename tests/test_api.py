@@ -88,6 +88,32 @@ def test_upload_accepts_valid_corpus_id(client, tmp_path):
     app_module._app_state["vector_store"].add_documents.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    ("style", "first_content"),
+    [("section", "S\n\nSome content."), ("titled", "T — S\n\nSome content.")],
+)
+def test_upload_chunks_with_the_configured_style(client, tmp_path, style, first_content):
+    """PER-41: /admin/upload chunks the way the table it writes to was chunked."""
+    config = app_module._app_state["config"]
+    app_module._app_state["config"] = replace(
+        config, vector_store=replace(config.vector_store, chunking=style)
+    )
+    body = b"---\ntitle: T\ndoc_id: t\ncorpus: hr_portal\n---\n\n# T\n\n## S\n\nSome content.\n"
+    with patch.object(app_module, "_ROOT", tmp_path):
+        resp = client.post(
+            "/admin/upload",
+            params={"corpus_id": "hr_portal"},
+            files={"file": ("doc.md", body, "text/markdown")},
+            headers={"X-Admin-Key": ADMIN_KEY},
+        )
+    assert resp.status_code == 200, resp.text
+    [docs], _ = app_module._app_state["vector_store"].add_documents.call_args
+    contents = [d.page_content for d in docs]
+    # "section" keeps the heading-only Overview chunk; "titled" drops it.
+    assert contents[-1] == first_content
+    assert len(contents) == (2 if style == "section" else 1)
+
+
 def test_upload_wrong_admin_key_still_403(client):
     resp = client.post(
         "/admin/upload",

@@ -445,10 +445,10 @@ def test_default_dataset_is_v3(eval_module):
     assert eval_module.DEFAULT_DATASET_PATH == _REPO_ROOT / "data" / "eval" / "eval_dataset_v3.json"
     assert eval_module.resolve_dataset_path(None) == eval_module.DEFAULT_DATASET_PATH
     loaded = eval_module.load_dataset()
-    assert loaded.version == "3.1"
+    assert loaded.version == "3.2"
     assert len(loaded.items) == 28
     assert loaded.describe() == {
-        "path": "data/eval/eval_dataset_v3.json", "version": "3.1", "cases": 28,
+        "path": "data/eval/eval_dataset_v3.json", "version": "3.2", "cases": 28,
     }
 
 
@@ -456,7 +456,7 @@ def test_main_runs_v3_by_default(eval_module, ok_transport, monkeypatch, capsys)
     _run(eval_module, monkeypatch, "--rate", "0")
     assert len(ok_transport) == 28
     out = capsys.readouterr().out
-    assert "Dataset: data/eval/eval_dataset_v3.json (version 3.1, 28 cases)" in out
+    assert "Dataset: data/eval/eval_dataset_v3.json (version 3.2, 28 cases)" in out
 
 
 def test_dataset_flag_loads_another_file(eval_module, ok_transport, monkeypatch, capsys, tmp_path):
@@ -528,7 +528,7 @@ def test_results_file_records_dataset(eval_module, ok_transport, monkeypatch, tm
     _run(eval_module, monkeypatch, "--rate", "0", "--output", str(out))
     saved = json.loads(out.read_text(encoding="utf-8"))
     assert saved["dataset"] == {
-        "path": "data/eval/eval_dataset_v3.json", "version": "3.1", "cases": 28,
+        "path": "data/eval/eval_dataset_v3.json", "version": "3.2", "cases": 28,
     }
     assert len(saved["results"]) == 28
     assert {r["id"] for r in saved["results"]} == {
@@ -982,6 +982,32 @@ _ESC = {"id": "esc-x", "query": "human please", "corpus_id": "customer_support",
 )
 def test_non_answerable_scoring_ignores_expected_terms(eval_module, record, response, expected):
     assert eval_module.score_record(record, response)["pass"] is expected
+
+
+def _corpus_headings() -> dict[str, set[str]]:
+    """doc_id -> its ## headings, read from data/corpus."""
+    headings: dict[str, set[str]] = {}
+    for path in (_REPO_ROOT / "data" / "corpus").glob("*/*.md"):
+        text = path.read_text(encoding="utf-8")
+        doc_id = re.search(r"^doc_id: (.+)$", text, re.MULTILINE).group(1).strip()
+        headings[doc_id] = {h.strip() for h in re.findall(r"^## (.+)$", text, re.MULTILINE)}
+    return headings
+
+
+def test_v3_expected_sections_name_real_corpus_sections(eval_module):
+    """PER-41: every answerable case lists its key-fact sections as 'doc-id — Section'."""
+    headings = _corpus_headings()
+    for item in eval_module.load_dataset().items:
+        sections = item.get("expected_sections")
+        if item["category"] != "answerable":
+            assert sections is None, item["id"]
+            continue
+        assert sections, item["id"]
+        assert len(set(sections)) == len(sections), item["id"]
+        for label in sections:
+            doc_id, sep, section = label.partition(" — ")
+            assert sep and section, (item["id"], label)
+            assert section in headings[doc_id], (item["id"], label)
 
 
 def test_it_04_expected_citation_docs_drop_data_classification_guide(eval_module):

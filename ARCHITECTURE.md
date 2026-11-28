@@ -249,8 +249,8 @@ sequenceDiagram
     loop each *.md in data/corpus/X (sorted)
         CLI->>P: parse(file)
         P-->>CLI: ParsedDocument(title, corpus_id, doc_id, sections)
-        CLI->>C: chunk_document(doc)
-        C-->>CLI: Chunk[] (section title prepended to content)
+        CLI->>C: chunk_document(doc, style=vector_store.chunking)
+        C-->>CLI: Chunk[] (header prepended to content)
         CLI->>VS: add_documents(Document[] with metadata)
         VS->>E: embed_documents(texts)
         E-->>VS: vectors
@@ -260,6 +260,8 @@ sequenceDiagram
 ```
 
 Chunk metadata written to `chunks.metadata`: `doc_id`, `corpus_id`, `source_filename`, `section_title`, `chunk_index`. The `corpus_id` comes from the document's YAML frontmatter key `corpus:`, not from the `--corpus-id` flag. The flag only picks the folder.
+
+`vector_store.chunking` in `config/config.yaml` sets how documents are chunked, for `scripts/ingest.py` and `/admin/upload` alike. `section` (the live setting) puts the section title before each chunk and makes an `Overview` chunk from the text before the first `##` heading, even when that text is only the `# Title` line. `titled` (PER-41) starts every chunk with `Document Title — Section` and makes no chunk from a heading-only preamble. A table holds one style, so trying another means ingesting into a separate table with its own copy of the search function, and pointing `vector_store.table_name` and `vector_store.query_name` at them. `RAG_CONFIG_PATH` names an alternative config file for such experiments.
 
 ### 3.4 Agent state
 

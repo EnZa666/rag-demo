@@ -93,6 +93,6 @@ def build_vector_store(config: AppConfig, embedder: Embeddings, write: bool = Fa
             client=client,
             embedding=embedder,
             table_name=config.vector_store.table_name,
-            query_name="match_chunks",
+            query_name=config.vector_store.query_name,
         )
     raise ValueError(f"Unknown vector store provider: {config.vector_store.provider!r}")

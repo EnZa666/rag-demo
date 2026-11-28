@@ -190,3 +190,126 @@ def test_parse_ks_rejects_bad_values(reval):
         reval.parse_ks("0,5")
     with pytest.raises(argparse.ArgumentTypeError):
         reval.parse_ks("five")
+
+
+# ── sections (PER-41) ────────────────────────────────────────────────────────
+
+def _section_case(case_id, docs, sections, corpus="customer_support"):
+    return dict(_case(case_id, docs, corpus=corpus), expected_sections=sections)
+
+
+def test_passage_label_and_doc_of(reval):
+    assert reval.passage_label("cs-sla-terms", "Service Credits") == "cs-sla-terms — Service Credits"
+    assert reval.passage_label("cs-sla-terms", "") == "cs-sla-terms"
+    assert reval.doc_of("cs-sla-terms — Service Credits") == "cs-sla-terms"
+    assert reval.doc_of("cs-pricing-tiers — Enterprise — Custom pricing") == "cs-pricing-tiers"
+    assert reval.doc_of("d1") == "d1"
+
+
+def test_score_case_scores_sections_from_passage_labels(reval):
+    case = _section_case("cs-04", ["cs-sla-terms"], [
+        "cs-sla-terms — Uptime Commitment",
+        "cs-sla-terms — Service Credits",
+        "cs-sla-terms — Scope",
+    ])
+    run = [
+        "cs-status-page-guide — Historical Uptime",
+        "cs-sla-terms — Uptime Commitment",
+        "cs-sla-terms — Exclusions",
+        "cs-sla-terms — Uptime Commitment",  # a second chunk of the same section
+        "cs-contact-support-hours — Response Time Expectations",
+        "cs-sla-terms — Service Credits",
+    ]
+    result = reval.score_case(case, [run], ks=(2, 5, 8))
+    # Documents still come from the doc part of each label.
+    assert result["ranks"] == {"cs-sla-terms": 2}
+    assert result["runs"][0]["doc_ids"][0] == "cs-status-page-guide"
+    assert result["runs"][0]["passages"] == run
+    assert result["section_ranks"] == {
+        "cs-sla-terms — Uptime Commitment": 2,
+        "cs-sla-terms — Service Credits": 6,
+        "cs-sla-terms — Scope": None,
+    }
+    s = result["section_scores"]
+    assert s["2"] == {"all_hit": False, "recall": pytest.approx(1 / 3), "missing": [
+        "cs-sla-terms — Service Credits", "cs-sla-terms — Scope",
+    ]}
+    assert s["8"]["recall"] == pytest.approx(2 / 3)
+    assert s["8"]["missing"] == ["cs-sla-terms — Scope"]
+    assert s["8"]["all_hit"] is False
+
+
+def test_score_case_without_expected_sections_has_no_section_scores(reval):
+    result = reval.score_case(_case("a", ["d1"]), [_ranked((1, "d1"))])
+    assert "section_scores" not in result
+    assert "sections" not in reval.summarize([result])["5"]
+
+
+def test_summarize_counts_cases_with_every_section_in_top_k(reval):
+    hit = reval.score_case(_section_case("a", ["d1"], ["d1 — A", "d1 — B"]), [["d1 — A", "x", "d1 — B"]], ks=(1, 3))
+    miss = reval.score_case(_section_case("b", ["d1"], ["d1 — A", "d1 — C"]), [["d1 — A", "x", "y"]], ks=(1, 3))
+    plain = reval.score_case(_case("c", ["d1"]), [["d1"]], ks=(1, 3))
+    overall = reval.summarize([hit, miss, plain], ks=(1, 3))
+    assert overall["3"]["sections"] == {"all_hit": 1, "cases": 2, "recall": pytest.approx(0.75)}
+    assert overall["1"]["sections"] == {"all_hit": 0, "cases": 2, "recall": pytest.approx(0.5)}
+    assert overall["3"]["cases"] == 3  # document scores still cover every case
+
+
+def test_main_prints_section_hits_and_saves_them(reval, tmp_path, capsys):
+    dataset = tmp_path / "ds.json"
+    dataset.write_text(json.dumps({"version": "t", "items": [
+        _section_case("cs-05", ["cs-refund-policy"], [
+            "cs-refund-policy — Monthly Plans", "cs-refund-policy — How to Request a Refund",
+        ]),
+    ]}), encoding="utf-8")
+    out = tmp_path / "r.json"
+    ranking = ["cs-refund-policy — Monthly Plans"] + [f"filler-{i}" for i in range(9)] + [
+        "cs-refund-policy — How to Request a Refund"
+    ]
+
+    reval.main(["--dataset", str(dataset), "--output", str(out), "--runs", "1"],
+               search=lambda q, c, k: ranking)
+
+    text = capsys.readouterr().out
+    assert "── Sections (all-hit" in text
+    assert "cs-refund-policy — How to Request a Refund=11" in text
+    assert "K=10  all sections 0/1   section recall 0.50" in text
+    assert "K=20  all sections 1/1   section recall 1.00" in text
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["overall"]["20"]["sections"]["all_hit"] == 1
+    assert report["results"][0]["section_scores"]["8"]["missing"] == [
+        "cs-refund-policy — How to Request a Refund"
+    ]
+    assert report["vector_store"] is None  # an injected search names no table
+
+
+def test_live_search_labels_passages_and_names_the_table(reval, app_config, monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    import src.config
+    import src.retrieval.embedder
+    import src.retrieval.vector_store
+
+    config = replace(app_config, vector_store=replace(
+        app_config.vector_store, table_name="chunks_exp", query_name="match_chunks_exp",
+    ))
+    calls = []
+
+    class FakeStore:
+        def similarity_search_with_relevance_scores(self, query, k, filter):
+            calls.append((query, k, filter))
+            return [
+                (SimpleNamespace(metadata={"doc_id": "d1", "section_title": "Scope"}), 0.9),
+                (SimpleNamespace(metadata={"doc_id": "d2"}), 0.8),
+            ]
+
+    monkeypatch.setattr(src.config, "load_config", lambda: config)
+    monkeypatch.setattr(src.retrieval.embedder, "build_embedder", lambda cfg: object())
+    monkeypatch.setattr(src.retrieval.vector_store, "build_vector_store", lambda cfg, emb: FakeStore())
+
+    search, model, store_info = reval.make_live_search()
+    assert search("q", "internal_it", 20) == ["d1 — Scope", "d2"]
+    assert calls == [("q", 20, {"corpus_id": "internal_it"})]
+    assert model == config.embedder.model
+    assert store_info == {"table_name": "chunks_exp", "query_name": "match_chunks_exp"}
