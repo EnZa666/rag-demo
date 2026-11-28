@@ -28,12 +28,12 @@ def secrets(monkeypatch):
 def test_repo_config_has_no_vector_store_top_k():
     raw = yaml.safe_load(_REPO_CONFIG.read_text())
     assert "top_k" not in raw["vector_store"]
-    assert raw["retrieval"]["top_k"] == 8
+    assert raw["retrieval"]["top_k"] == 12
 
 
 def test_load_config_without_vector_store_top_k(secrets):
     config = load_config(_REPO_CONFIG)
-    assert config.retrieval.top_k == 8
+    assert config.retrieval.top_k == 12
     assert not hasattr(config.vector_store, "top_k")
     assert config.rate_limit.requests_per_minute == 20
 
@@ -162,13 +162,13 @@ def test_trusted_proxy_hops_rejects_bad_values(secrets, monkeypatch, value):
 # ── PER-41: search RPC, chunking style and RAG_CONFIG_PATH ──────────────────
 
 def test_repo_config_keeps_the_live_retrieval_setup(secrets, monkeypatch):
-    """The live demo stays on the original table, RPC, chunking and K until the owner switches it."""
+    """The live demo uses the PER-41 setup: titled chunks in the original table and RPC, K=12."""
     monkeypatch.delenv("RAG_CONFIG_PATH", raising=False)
     config = load_config()
     assert config.vector_store.table_name == "chunks"
     assert config.vector_store.query_name == "match_chunks"
-    assert config.vector_store.chunking == "section"
-    assert config.retrieval.top_k == 8
+    assert config.vector_store.chunking == "titled"
+    assert config.retrieval.top_k == 12
 
 
 def test_vector_store_config_defaults():
