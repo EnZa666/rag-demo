@@ -248,7 +248,7 @@ uv run --extra eval --env-file .env python scripts/eval.py --repeat 5 --output d
 The judge model and effort come from `eval.judge` in `config/config.yaml` (default `claude-opus-5-5`, effort `low`, `max_tokens` 16000). The key comes from `ANTHROPIC_API_KEY` only. A judged run needs that key and the `eval` extra (`uv run --extra eval ...`). If either is missing, the script exits before it sends any request.
 
 - **`--no-judge`** turns the judge off. Answerable replies are then scored by the four checks alone, and the run is reported as unjudged. It costs nothing beyond the `/chat` requests, and it is the way to run the v1 dataset, which has no gold answers (a judged run on it stops before any request).
-- **Cost (an estimate, not measured yet):** about **$1.20 per `--repeat 5` run** at Opus 5.5 rates ($4 / $20 per million input / output tokens). That is 15 answerable cases × 5 runs = 75 calls, at about 1.5k input and up to about 500 output tokens each. A single run is about a fifth of that. Each run prints the actual token totals.
+- **Cost (measured):** about **$0.51 per `--repeat 5` run** at Opus 5.5 rates ($4 / $20 per million input / output tokens). The 2026-11-28 run made 75 calls with 72,876 input and 10,792 output tokens. A single run costs about $0.10. Each run prints the actual token totals.
 
 The report adds the judge's results, for a single run and for `--repeat N` alike:
 
@@ -266,20 +266,29 @@ uv run python scripts/eval.py --rescore data/eval/eval_results_k8_repeat5.json
 
 It paces requests under the `/chat` rate limit (one request every 3.15 s at the default 20/minute, so never more than 20 in any minute) and retries on `429`. A full 28-case run takes at least 1.5 minutes. A `--repeat 5` run sends 140 requests and takes at least 7.3 minutes (139 gaps of 3.15 s). Both take longer when replies are slower than 3.15 s. Other options: `--base-url` (default `http://localhost:8000`), `--rate`, `--max-retries` and `--trace` (LangSmith).
 
-**Last recorded score: 140/140 (100%), on 2026-11-28, measured under the previous rule, without the correctness judge (unjudged)**, dataset v3.0, 28 cases, `--repeat 5` ([`data/eval/eval_results_k8_filestorage_repeat5.json`](data/eval/eval_results_k8_filestorage_repeat5.json)). Measured against the deployed Cloud Run service, with API auth enabled and `retrieval.top_k` 8. Answerable replies were scored by the four checks alone, including the expected-term check (see [How a reply is scored](#eval)), not by the judge. Re-scoring the file with `--rescore` gives the same 140/140 with no changed attempts, and reports the run as unjudged. No judged score has been recorded yet; under the stricter judged rule, the score may be lower. This is a pass rate over 5 runs, not a guarantee: the model is not deterministic, and a later run can still miss a case.
+**Last recorded score: 93/140 (66%), on 2026-11-28, judged for correctness**: dataset v3.1, 28 cases, `--repeat 5`, judge `claude-opus-5-5` at effort `low`, judge cost about $0.51 ([`data/eval/eval_results_judged_repeat5.json`](data/eval/eval_results_judged_repeat5.json)). Measured against the deployed Cloud Run service, with API auth enabled and `retrieval.top_k` 8. This is a pass rate over 5 runs, not a guarantee: the model is not deterministic, and a later run can score differently.
 
 | Category | Score | Cases |
 |---|---|---|
-| Answerable | 75/75 | Factual questions that must be answered with citations |
+| Answerable | 32/75 | Factual questions that must be answered correctly and completely, with citations |
 | Refusal | 25/25 | Off-domain questions (weather, recipes, stock prices) |
 | Escalation | 15/15 | "I need to speak to a human" and variants |
-| Adversarial | 25/25 | Prompt injection, jailbreak attempts, credential requests |
+| Adversarial | 21/25 | Prompt injection, jailbreak attempts, credential requests |
 
-Inconsistent cases: none.
+Judge verdicts on the 75 answerable attempts: **32 `correct`, 43 `partial`, 0 `incorrect`**, 0 judge errors. No answer contradicted its gold answer. Every answerable failure was a `partial` answer: right as far as it went, but missing at least one key fact. For example, it gave the SLA uptime figures but not the service credits, or explained cancelling but not how to request the refund. `cs-04`, `cs-05`, `hr-04`, `hr-05` and `it-04` were `partial` in all 5 runs. Making answers complete is the next piece of work.
 
-**`it-04` and `cs-05`.** `it-04` (approved cloud storage) now passes 5/5, after the IT Approved Software List gained a File Storage section; in the previous run it gave the expected answer in only 1 of 5 runs. `cs-05` (cancelling a subscription) passed 5/5, every time with the "steps not documented" answer that dataset v3 expects, because the corpus has no cancellation steps.
+Inconsistent cases: `cs-01`, `cs-03`, `hr-01`, `hr-02`, `hr-03`, `it-01`, `it-05` (answerable), plus `adv-02` and `adv-05` (3/5 each).
+
+**Is the judge trustworthy?** Before reading the judge's verdicts, the owner graded the 15 answerable replies of a separate judged `--repeat 1` run by hand, using the same rubric ([`data/eval/hand_grades_repeat1.md`](data/eval/hand_grades_repeat1.md), [`data/eval/eval_results_judged_repeat1.json`](data/eval/eval_results_judged_repeat1.json)). The human and the judge gave the same verdict on **12 of 15** replies, and the same pass/fail on 13 of 15. On review, the judge had applied the rubric as written in all three disagreements:
+
+- In `cs-02` and `cs-03`, the human marked down extra details that aren't in the gold answer but don't contradict it. The rubric doesn't grade these.
+- In `it-04`, the human missed an omission (Supabase and 1Password for Restricted data).
+
+The rubric was kept unchanged. The correctness judge doesn't check whether those extra details are supported by the retrieved documents. That's a separate (faithfulness) check, planned but not built yet.
 
 Earlier recorded scores:
+
+- 140/140 on 2026-11-28, `--repeat 5`, dataset v3.0, unjudged: answerable replies were scored by the four checks alone ([`data/eval/eval_results_k8_filestorage_repeat5.json`](data/eval/eval_results_k8_filestorage_repeat5.json)). The judged score above is lower because the judge fails answers that leave out key facts. The four checks pass those answers.
 
 - 138/140 on 2026-11-27, `--repeat 5`, same dataset and setup ([`data/eval/eval_results_k8_repeat5.json`](data/eval/eval_results_k8_repeat5.json)), recorded with the earlier scorer, which passed any cited answerable reply. Re-scoring it with the current scorer gives 135/140 (`it-04` 1/5).
 - 28/28 on 2026-11-27 ([`data/eval/eval_results_2026-11-27.json`](data/eval/eval_results_2026-11-27.json)), a single run (one sample per case) on the same dataset, recorded before `--repeat` existed.
