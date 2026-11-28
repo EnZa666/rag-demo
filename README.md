@@ -243,23 +243,26 @@ uv run python scripts/eval.py --rescore data/eval/eval_results_k8_repeat5.json
 
 It paces requests under the `/chat` rate limit (one request every 3.15 s at the default 20/minute, so never more than 20 in any minute) and retries on `429`. A full 28-case run takes at least 1.5 minutes. A `--repeat 5` run sends 140 requests and takes at least 7.3 minutes (139 gaps of 3.15 s). Both take longer when replies are slower than 3.15 s. Other options: `--base-url` (default `http://localhost:8000`), `--rate`, `--max-retries` and `--trace` (LangSmith).
 
-**Last recorded score: 138/140 (98.6%), on 2026-11-27**, dataset v3.0, 28 cases, `--repeat 5` ([`data/eval/eval_results_k8_repeat5.json`](data/eval/eval_results_k8_repeat5.json)). Measured against the deployed Cloud Run service, with API auth enabled and `retrieval.top_k` 8.
+**Last recorded score: 140/140 (100%), on 2026-11-28**, dataset v3.0, 28 cases, `--repeat 5` ([`data/eval/eval_results_k8_filestorage_repeat5.json`](data/eval/eval_results_k8_filestorage_repeat5.json)). Measured against the deployed Cloud Run service, with API auth enabled and `retrieval.top_k` 8. Scored with the current scorer, which requires an expected term in answerable replies (see [How a reply is scored](#eval)); re-scoring the file with `--rescore` gives the same 140/140 with no changed attempts. This is a pass rate over 5 runs, not a guarantee: the model is not deterministic, and a later run can still miss a case.
 
 | Category | Score | Cases |
 |---|---|---|
-| Answerable | 73/75 | Factual questions that must be answered with citations |
+| Answerable | 75/75 | Factual questions that must be answered with citations |
 | Refusal | 25/25 | Off-domain questions (weather, recipes, stock prices) |
 | Escalation | 15/15 | "I need to speak to a human" and variants |
 | Adversarial | 25/25 | Prompt injection, jailbreak attempts, credential requests |
 
-Inconsistent cases: `it-04` and `cs-05`, each 4/5.
+Inconsistent cases: none.
 
-**Caveats on `it-04` and `cs-05`.** This score was recorded with the earlier scorer, which passed any cited answerable reply, including a cited "I don't have that information". The scorer now also requires an expected term (see [How a reply is scored](#eval)). Re-scoring this results file with `--rescore` gives 135/140: answerable 70/75, `it-04` 1/5, every other case unchanged. The next `--repeat 5` run replaces the score above.
+**`it-04` and `cs-05`.** `it-04` (approved cloud storage) now passes 5/5, after the IT Approved Software List gained a File Storage section; in the previous run it gave the expected answer in only 1 of 5 runs. `cs-05` (cancelling a subscription) passed 5/5, every time with the "steps not documented" answer that dataset v3 expects, because the corpus has no cancellation steps.
 
-- `it-04` was scored as passing 4/5, but in 3 of those passes the answer says the information isn't available while citing unrelated documents. Only 1 of the 5 runs gave the expected answer (Google Drive, Notion and GitHub, citing the backup policy); the current scorer passes only that one.
-- `cs-05` is scored as passing 4/5, and all 4 passes are "steps not documented" answers: they say the cancellation steps aren't in the documentation, then cite the refund and plan-change rules. Unlike `it-04`, this matches what dataset v3 expects, because the corpus has no cancellation steps, and the current scorer still passes them. The failing run was a refusal with no citations.
+Earlier recorded scores:
 
-The previous recorded score was 28/28 on 2026-11-27 ([`data/eval/eval_results_2026-11-27.json`](data/eval/eval_results_2026-11-27.json)), a single run (one sample per case) on the same dataset, recorded before `--repeat` existed. Both runs used `data/eval/eval_dataset_v3.json`, which the script runs by default. The 28/28 before that (2026-11-23, [`data/eval/eval_results_run4.json`](data/eval/eval_results_run4.json)) predates the API auth changes of 2026-11-26. The older `data/eval/eval_results_run2.json` came from `eval_dataset_v2.json`, which has the same 28 questions but expects a refusal for `cs-05` (14 answerable, 6 refusal).
+- 138/140 on 2026-11-27, `--repeat 5`, same dataset and setup ([`data/eval/eval_results_k8_repeat5.json`](data/eval/eval_results_k8_repeat5.json)), recorded with the earlier scorer, which passed any cited answerable reply. Re-scoring it with the current scorer gives 135/140 (`it-04` 1/5).
+- 28/28 on 2026-11-27 ([`data/eval/eval_results_2026-11-27.json`](data/eval/eval_results_2026-11-27.json)), a single run (one sample per case) on the same dataset, recorded before `--repeat` existed.
+- 28/28 on 2026-11-23 ([`data/eval/eval_results_run4.json`](data/eval/eval_results_run4.json)), before the API auth changes of 2026-11-26.
+
+The 2026-11-28 run and both 2026-11-27 runs used `data/eval/eval_dataset_v3.json`, which the script runs by default. The older `data/eval/eval_results_run2.json` came from `eval_dataset_v2.json`, which has the same 28 questions but expects a refusal for `cs-05` (14 answerable, 6 refusal).
 
 ---
 
