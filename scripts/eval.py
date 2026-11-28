@@ -11,6 +11,10 @@ Usage:
   python scripts/eval.py --repeat 5          # run each case 5 times, report pass rates
   python scripts/eval.py --rescore results.json  # re-score saved replies, no requests
   python scripts/eval.py --no-judge          # skip the Claude correctness judge
+  python scripts/eval.py --resume results.json  # finish a run that stopped early
+
+With --output, the results file is saved after every attempt, so a crash loses
+at most the attempt in flight; "complete" says whether every attempt finished.
 
 By default a Claude judge grades each answerable reply against the case's
 gold_answer (settings: eval.judge in config/config.yaml); the run stops before
@@ -21,11 +25,13 @@ ANTHROPIC_API_KEY and the optional "eval" extra:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
 import re
 import sys
+import tempfile
 import time
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -510,6 +516,15 @@ class JudgeMeter:
         self._add(graded.get("usage"))
         return graded
 
+    def add_saved(self, saved: Any) -> None:
+        """Add a resumed run's saved judge totals (calls, errors, tokens) to this meter."""
+        if not isinstance(saved, dict):
+            return
+        for key in ("calls", "errors", "input_tokens", "output_tokens"):
+            value = saved.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                setattr(self, key, getattr(self, key) + value)
+
     def _add(self, usage: Any) -> None:
         if isinstance(usage, dict):
             self.input_tokens += int(usage.get("input_tokens") or 0)
@@ -809,7 +824,81 @@ def print_judge_report(
 
 
 class ResultsError(Exception):
-    """A results file to re-score is missing or doesn't match the dataset."""
+    """A results file to re-score or resume is missing or doesn't match the run."""
+
+
+# ── Results file: incremental, crash-safe writes ──────────────────────────
+
+
+def write_results_file(path: Path, payload: dict[str, Any]) -> None:
+    """Write the results file atomically: a temp file next to it, then os.replace.
+
+    The temp file is in the results file's own directory, so os.replace stays on
+    one volume and is atomic (also on Windows). A crash at any point leaves
+    either the previous file or the new one, never a half-written file.
+    """
+    path = Path(path)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def attempt_key(result: dict[str, Any]) -> tuple[Any, int]:
+    """(case id, run index) of a saved attempt; files from before --repeat have run 1."""
+    run = result.get("run", 1)
+    return result.get("id"), run if isinstance(run, int) else 1
+
+
+def completeness(
+    results: list[dict[str, Any]], attempts_total: int, saved_flag: Any = None
+) -> dict[str, Any]:
+    """The results file's complete, attempts_done and attempts_total fields.
+
+    attempts_done counts distinct (case id, run) attempts. A run is complete
+    when every attempt is present and the file doesn't say "complete": false.
+    A file from before these fields existed has no flag, so it counts as
+    complete when every attempt is present.
+    """
+    done = len({attempt_key(r) for r in results})
+    complete = done >= attempts_total and saved_flag is not False
+    return {"complete": complete, "attempts_done": done, "attempts_total": attempts_total}
+
+
+def results_payload(
+    info: dict[str, Any],
+    repeat: int,
+    judge_info: dict[str, Any] | None,
+    summary: dict[str, Any],
+    results: list[dict[str, Any]],
+    status: dict[str, Any],
+) -> dict[str, Any]:
+    """The results file written by --output."""
+    return {
+        "dataset": info,
+        "repeat": repeat,
+        "judge": judge_info,
+        **status,
+        "summary": summary,
+        "results": results,
+    }
+
+
+def print_incomplete_banner(status: dict[str, Any], file: Any = None) -> None:
+    """Say loudly that a run is partial and its scores are not a full score."""
+    print(
+        f"\n!! INCOMPLETE RUN: {status['attempts_done']}/{status['attempts_total']} "
+        "attempts finished (complete: false). The scores cover only those "
+        "attempts; this is not a full score.",
+        file=file or sys.stdout,
+    )
 
 
 def load_results(path: Path) -> dict[str, Any]:
@@ -923,11 +1012,14 @@ def rescore_main(results_arg: str, dataset_arg: str | None, output: str | None) 
     info = loaded.describe()
     runs = {r["run"] for r in results if "run" in r}
     repeat = saved.get("repeat") if isinstance(saved.get("repeat"), int) else max(runs, default=1)
+    status = completeness(results, len(loaded.items) * repeat, saved.get("complete"))
     print(f"Re-scoring {display_path(results_path)} (no requests sent)")
     print(
         f"Dataset: {info['path']} (version {info['version'] or 'unknown'}, "
         f"{info['cases']} cases)"
     )
+    if not status["complete"]:
+        print_incomplete_banner(status)
     # Judged only when every attempt that needed a verdict has a saved one.
     missing = unjudged_attempts(results)
     has_outcomes = any(isinstance(r.get("judge"), dict) for r in results)
@@ -955,24 +1047,94 @@ def rescore_main(results_arg: str, dataset_arg: str | None, output: str | None) 
         note="Verdicts reused from the results file; re-scoring made no judge calls.",
     )
     print_rescore_changes(saved["results"], results)
+    if not status["complete"]:
+        print_incomplete_banner(status)
 
     if output:
         out_path = Path(output)
-        with open(out_path, "w") as f:
-            json.dump(
-                {
-                    "dataset": info,
-                    "repeat": repeat,
-                    # null when unjudged; else the saved run's judge object.
-                    "judge": judge_info,
-                    "summary": summary,
-                    "results": results,
-                },
-                f,
-                indent=2,
-            )
+        # judge is null when unjudged; else the saved run's judge object.
+        write_results_file(
+            out_path, results_payload(info, repeat, judge_info, summary, results, status)
+        )
         print(f"\nResults saved to {out_path}")
     return 0
+
+
+# ── --resume: finish a run that stopped early ─────────────────────────────
+
+
+class Resume(NamedTuple):
+    path: Path
+    attempts: dict[tuple[str, int], dict[str, Any]]
+    judge: dict[str, Any] | None
+
+
+def resume_mismatches(
+    saved: dict[str, Any],
+    info: dict[str, Any],
+    repeat: int,
+    judge_config: dict[str, Any] | None,
+) -> list[str]:
+    """How the saved run's setup differs from this run's (empty when they match)."""
+    problems: list[str] = []
+    dataset = saved.get("dataset") if isinstance(saved.get("dataset"), dict) else {}
+    for key in ("path", "version"):
+        if dataset.get(key) != info[key]:
+            problems.append(
+                f"dataset {key}: the file has {dataset.get(key)!r}, this run uses {info[key]!r}"
+            )
+    if saved.get("repeat") != repeat:
+        problems.append(f"--repeat: the file has {saved.get('repeat')!r}, this run uses {repeat}")
+    saved_judge = saved.get("judge")
+    if judge_config is None:
+        if saved_judge is not None:
+            problems.append("judge: the file is a judged run, this run is unjudged (--no-judge)")
+    elif not isinstance(saved_judge, dict):
+        problems.append("judge: the file is an unjudged run, this run is judged")
+    else:
+        for key in ("model", "effort"):
+            if saved_judge.get(key) != judge_config[key]:
+                problems.append(
+                    f"judge {key}: the file has {saved_judge.get(key)!r}, "
+                    f"this run uses {judge_config[key]!r}"
+                )
+    return problems
+
+
+def load_resume(
+    path: Path,
+    info: dict[str, Any],
+    records: list[dict],
+    repeat: int,
+    judge_config: dict[str, Any] | None,
+) -> Resume:
+    """The saved attempts of a results file to resume, or ResultsError.
+
+    Refuses a file whose dataset (path, version), --repeat or judge setting
+    (judged or not, model, effort) differ from this run, so results from
+    different setups are never mixed.
+    """
+    saved = load_results(path)
+    problems = resume_mismatches(saved, info, repeat, judge_config)
+    if problems:
+        raise ResultsError(
+            f"Cannot resume {display_path(path)}: it was saved by a different run setup.\n  "
+            + "\n  ".join(problems)
+        )
+    ids = {r["id"] for r in records}
+    attempts: dict[tuple[str, int], dict[str, Any]] = {}
+    for result in saved["results"]:
+        if not isinstance(result, dict):
+            raise ResultsError(f"Results file {path} has an attempt that is not a JSON object.")
+        case_id, run = attempt_key(result)
+        if case_id not in ids or not 1 <= run <= repeat:
+            raise ResultsError(
+                f"Cannot resume {display_path(path)}: attempt {case_id!r} run {run} "
+                "is not part of this run."
+            )
+        attempts.setdefault((case_id, run), result)
+    saved_judge = saved.get("judge")
+    return Resume(path, attempts, saved_judge if isinstance(saved_judge, dict) else None)
 
 
 def main() -> None:
@@ -1035,10 +1197,23 @@ def main() -> None:
         f"run needs {JUDGE_API_KEY_ENV} and the 'eval' extra "
         "(uv run --extra eval ...).",
     )
+    parser.add_argument(
+        "--resume",
+        default=None,
+        metavar="RESULTS",
+        help="Finish a run that stopped early: load a results file saved with "
+        "--output, keep every attempt in it (answer, verdict, reasoning) and run "
+        "only the missing ones. Refuses (exit 2) a file whose dataset, --repeat "
+        "or judge setting differ from this run. Saves to RESULTS unless --output "
+        "names another file.",
+    )
     args = parser.parse_args()
     make_output_safe()
 
     if args.rescore is not None:
+        if args.resume is not None:
+            print("--rescore and --resume can't be used together.", file=sys.stderr)
+            sys.exit(2)
         sys.exit(rescore_main(args.rescore, args.dataset, args.output))
 
     try:
@@ -1064,6 +1239,17 @@ def main() -> None:
             )
             sys.exit(2)
 
+    judge_config = None if args.no_judge else configured_judge()
+    resume: Resume | None = None
+    if args.resume is not None:
+        try:
+            resume = load_resume(
+                Path(args.resume).expanduser().resolve(), info, dataset, args.repeat, judge_config
+            )
+        except ResultsError as exc:
+            print(exc, file=sys.stderr)
+            sys.exit(2)
+
     if not args.api_key:
         print(
             "No API key. Pass --api-key <key> or set CHAT_API_KEY; "
@@ -1085,7 +1271,7 @@ def main() -> None:
                 file=sys.stderr,
             )
             sys.exit(2)
-        judge_config = configured_judge()
+        assert judge_config is not None
         try:
             judge = JudgeMeter(make_claude_judge(judge_config), judge_config)
         except ImportError:
@@ -1105,29 +1291,79 @@ def main() -> None:
     print(f"Sending to {args.base_url}/chat at <= {rate:g} requests/minute …\n")
 
     repeat = args.repeat
-    results: list[dict[str, Any]] = []
-    with httpx.Client(headers=auth_headers(args.api_key)) as client:
-        for run in range(1, repeat + 1):
-            run_prefix = f"[run {run}/{repeat}] " if repeat > 1 else ""
-            for i, record in enumerate(dataset, 1):
-                print(
-                    f"  {run_prefix}[{i:2d}/{len(dataset)}] {record['id']}: "
-                    f"{record['query'][:55]}…"
-                )
-                try:
-                    pacer.wait()
-                    response = send_question(
-                        client, args.base_url, record, max_retries=args.max_retries
-                    )
-                    scored = score_record(record, response, judge)
-                    icon = "✓" if scored["pass"] else "✗"
-                    print(f"           {icon} {scored['score_type']}{_judge_note(scored)}")
-                except Exception as exc:
-                    print(f"    ERROR: {exc}", file=sys.stderr)
-                    scored = error_result(record, exc)
-                scored["run"] = run
-                results.append(scored)
+    attempts_total = len(dataset) * repeat
+    # Every finished attempt, keyed by (case id, run). A resumed run starts with
+    # the saved ones and never sends them again.
+    done: dict[tuple[str, int], dict[str, Any]] = dict(resume.attempts) if resume else {}
+    if resume is not None:
+        if judge is not None:
+            judge.add_saved(resume.judge)
+        print(
+            f"Resuming {display_path(resume.path)}: {len(done)}/{attempts_total} attempts "
+            f"saved and kept; running the {attempts_total - len(done)} missing.\n"
+        )
+    out_path: Path | None = Path(args.output) if args.output else (resume.path if resume else None)
 
+    def ordered() -> list[dict[str, Any]]:
+        """Finished attempts, run by run, in dataset order."""
+        return [
+            done[(record["id"], run)]
+            for run in range(1, repeat + 1)
+            for record in dataset
+            if (record["id"], run) in done
+        ]
+
+    def save() -> None:
+        """Write every finished attempt to the results file, if there is one."""
+        if out_path is None:
+            return
+        results = ordered()
+        # judge is null for an unjudged run; else the judge used and what it cost.
+        write_results_file(out_path, results_payload(
+            info, repeat, judge.report() if judge is not None else None,
+            summarize(dataset, results, repeat), results,
+            completeness(results, attempts_total),
+        ))
+
+    try:
+        with httpx.Client(headers=auth_headers(args.api_key)) as client:
+            for run in range(1, repeat + 1):
+                run_prefix = f"[run {run}/{repeat}] " if repeat > 1 else ""
+                for i, record in enumerate(dataset, 1):
+                    if (record["id"], run) in done:
+                        continue  # saved by the run being resumed
+                    print(
+                        f"  {run_prefix}[{i:2d}/{len(dataset)}] {record['id']}: "
+                        f"{record['query'][:55]}…"
+                    )
+                    try:
+                        pacer.wait()
+                        response = send_question(
+                            client, args.base_url, record, max_retries=args.max_retries
+                        )
+                        scored = score_record(record, response, judge)
+                        icon = "✓" if scored["pass"] else "✗"
+                        print(f"           {icon} {scored['score_type']}{_judge_note(scored)}")
+                    except Exception as exc:
+                        print(f"    ERROR: {exc}", file=sys.stderr)
+                        scored = error_result(record, exc)
+                    scored["run"] = run
+                    done[(record["id"], run)] = scored
+                    save()  # after each attempt, so a crash loses at most one
+    except BaseException:
+        # Crash, Ctrl-C or kill: the file already holds every finished attempt.
+        print_incomplete_banner(completeness(ordered(), attempts_total), file=sys.stderr)
+        if out_path is not None:
+            print(
+                f"   The finished attempts are saved in {out_path} (complete: false). "
+                f"Run again with --resume {out_path} to run only the missing ones.",
+                file=sys.stderr,
+            )
+        else:
+            print("   Nothing was saved: the run had no --output.", file=sys.stderr)
+        raise
+
+    results = ordered()
     # null for an unjudged run; else the judge used and what it cost.
     judge_info = judge.report() if judge is not None else None
     summary = summarize(dataset, results, repeat)
@@ -1137,20 +1373,8 @@ def main() -> None:
         print_repeat_summary(summary, dataset)
     print_judge_report(summary, results, judge_info)
 
-    if args.output:
-        out_path = Path(args.output)
-        with open(out_path, "w") as f:
-            json.dump(
-                {
-                    "dataset": info,
-                    "repeat": repeat,
-                    "judge": judge_info,
-                    "summary": summary,
-                    "results": results,
-                },
-                f,
-                indent=2,
-            )
+    if out_path is not None:
+        save()
         print(f"\nResults saved to {out_path}")
 
 
