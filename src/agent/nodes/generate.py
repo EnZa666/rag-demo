@@ -82,6 +82,22 @@ _DEFAULT_SYSTEM = _SYSTEM_TEMPLATES["customer_support"]
 
 _CITATION_RE = re.compile(r"\[([^\]]+)\]")
 
+# Markers a model writes in the Sources block when it used no passage, such as
+# "(none — no relevant passages)" or "[N/A]". They are not citations: counting
+# one lets a refusal through as a cited answer (ref-04 in the PER-41 run).
+# The keyword must be a whole word: not followed by a letter, digit or hyphen,
+# so real ids such as "navigation-guide" or "no-code-builder" are kept.
+_PLACEHOLDER_RE = re.compile(
+    r"^(?:(?:none|nil|null|n/?a|not applicable|no|nothing)(?![\w-])|[-—–]*$)",
+    re.IGNORECASE,
+)
+
+
+def _is_placeholder(citation: str) -> bool:
+    """True if the citation text is a none-style marker, not a passage."""
+    core = citation.strip().strip("()[]{}*_`'\". ").strip()
+    return not core or bool(_PLACEHOLDER_RE.match(core))
+
 
 def make_generate_node(
     app_config: AppConfig,
@@ -140,4 +156,5 @@ def _parse_response(raw: str) -> tuple[str, list[str]]:
             if line and (" — " in line or " - " in line):
                 citations.append(line.lstrip("•- ").strip())
 
+    citations = [c for c in citations if not _is_placeholder(c)]
     return answer, citations

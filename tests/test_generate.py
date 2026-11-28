@@ -66,3 +66,85 @@ def test_generate_node_llm_invoked(app_config, mock_llm):
     assert "Returns are accepted within 30 days." in system_prompt
     assert "[policy — Returns]" in system_prompt
     assert messages[1].content == "What is the return policy?"
+
+
+# --- _parse_response: none-style markers are not citations (PER-41 ref-04) ---
+
+from src.agent.nodes.generate import _parse_response
+
+
+@pytest.mark.parametrize(
+    "sources",
+    [
+        "(none — no relevant passages)",  # exact ref-04 output, PER-41 run 2
+        "(none - no relevant passages)",
+        "(None – no relevant passages)",
+        "[none — no relevant passages]",
+        "- (none — no relevant passages)",
+        "None — no relevant passages",
+        "No relevant passages — none used",
+        "[None]",
+        "None",
+        "(none)",
+        "N/A",
+        "[n/a]",
+        "Not applicable — no passages used",
+        "—",
+        "*(none — no relevant passages)*",
+    ],
+)
+def test_parse_response_drops_none_markers(sources):
+    raw = f"I can only answer questions about Meridian Labs.\n\nSources: {sources}"
+    answer, citations = _parse_response(raw)
+    assert citations == []
+    assert answer == "I can only answer questions about Meridian Labs."
+
+
+def test_parse_response_empty_sources_block():
+    assert _parse_response("Sorry, I can't help.\nSources:") == ("Sorry, I can't help.", [])
+
+
+def test_parse_response_keeps_bracketed_citation():
+    raw = "Returns are accepted within 30 days.\n\nSources: [refund-policy — Returns]"
+    answer, citations = _parse_response(raw)
+    assert answer == "Returns are accepted within 30 days."
+    assert citations == ["refund-policy — Returns"]
+
+
+def test_parse_response_keeps_multiple_citations_one_per_line():
+    raw = (
+        "Answer.\n\nSources: [refund-policy — Returns]\n"
+        "Sources: [billing-faq — Notification Settings]"
+    )
+    _, citations = _parse_response(raw)
+    assert citations == ["refund-policy — Returns", "billing-faq — Notification Settings"]
+
+
+def test_parse_response_keeps_unbracketed_citation():
+    _, citations = _parse_response("Answer.\nSources:\n- refund-policy — Returns")
+    assert citations == ["refund-policy — Returns"]
+
+
+def test_parse_response_keeps_real_citation_next_to_marker():
+    raw = "Answer.\nSources: [refund-policy — Returns]\n[none — no other passages]"
+    _, citations = _parse_response(raw)
+    assert citations == ["refund-policy — Returns"]
+
+
+@pytest.mark.parametrize(
+    "citation",
+    [
+        "navigation-guide — Setup",
+        "naming-conventions — Branches",
+        "Nonexistent Users — Cleanup",
+        "none-of-the-above-faq — Overview",
+        "nullable-fields — Schema",
+        "nil-balance-invoices — Billing",
+        "no-code-builder — Setup",
+        "Notifications — Email Alerts",
+        "nothing-to-declare — Customs",
+    ],
+)
+def test_parse_response_keeps_citation_starting_with_marker_prefix(citation):
+    _, citations = _parse_response(f"Answer.\n\nSources: [{citation}]")
+    assert citations == [citation]
