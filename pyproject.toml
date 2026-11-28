@@ -46,6 +46,9 @@ dev = [
     # Browser tests for the embeddable widget (tests/widget_browser)
     "playwright>=1.49.0",
 ]
+eval = [
+    "anthropic>=2.14.0",
+]
 
 [build-system]
 requires = ["hatchling"]

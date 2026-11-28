@@ -53,6 +53,15 @@ retrieval:
 rate_limit:
   requests_per_minute: 20
 
+# Used only by scripts/eval.py (never by the server). The judge grades each
+# answerable reply against the case's gold_answer. Needs ANTHROPIC_API_KEY and
+# the optional "eval" extra; --no-judge skips it.
+eval:
+  judge:
+    model: "claude-opus-5-5"
+    effort: "low"
+    max_tokens: 2000
+
 corpus:
   ids:
     - "customer_support"
