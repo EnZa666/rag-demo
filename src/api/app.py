@@ -387,7 +387,7 @@ async def admin_upload(
     # Ingest the uploaded file immediately
     parser = MarkdownParser()
     parsed = parser.parse(dest)
-    chunks = chunk_document(parsed)
+    chunks = chunk_document(parsed, style=config.vector_store.chunking)
 
     vector_store = _app_state["vector_store"]
     from langchain_core.documents import Document

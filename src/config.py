@@ -40,6 +40,12 @@ class EmbedderConfig:
 class VectorStoreConfig:
     provider: str
     table_name: str
+    # The search RPC. A copy pointing at an experimental table lets the
+    # retrieval eval or a local server try a new chunking without the live table.
+    query_name: str = "match_chunks"
+    # How documents are chunked when ingested into this table: "section" or
+    # "titled" (see src/ingestion/chunker.py).
+    chunking: str = "section"
 
 
 @dataclass
@@ -195,8 +201,12 @@ def load_config(config_path: Path | None = None) -> AppConfig:
     SESSION_TOKEN_SECRET is shorter than MIN_SESSION_TOKEN_SECRET_BYTES, or if
     CORS_ALLOWED_ORIGINS is not a list of origins (see parse_cors_allowed_origins), or
     if TRUSTED_PROXY_HOPS is not 0-5 (see parse_trusted_proxy_hops).
+
+    With no config_path, RAG_CONFIG_PATH names the YAML file when set (for
+    local experiments); otherwise config/config.yaml is used.
     """
-    path = config_path or _ROOT / "config" / "config.yaml"
+    env_path = os.getenv("RAG_CONFIG_PATH", "").strip()
+    path = config_path or (Path(env_path) if env_path else _ROOT / "config" / "config.yaml")
     with open(path) as f:
         raw = yaml.safe_load(f)
 

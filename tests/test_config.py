@@ -157,3 +157,41 @@ def test_trusted_proxy_hops_rejects_bad_values(secrets, monkeypatch, value):
     monkeypatch.setenv("TRUSTED_PROXY_HOPS", value)
     with pytest.raises(ValueError, match="TRUSTED_PROXY_HOPS"):
         load_config(_REPO_CONFIG)
+
+
+# ── PER-41: search RPC, chunking style and RAG_CONFIG_PATH ──────────────────
+
+def test_repo_config_keeps_the_live_retrieval_setup(secrets, monkeypatch):
+    """The live demo stays on the original table, RPC, chunking and K until the owner switches it."""
+    monkeypatch.delenv("RAG_CONFIG_PATH", raising=False)
+    config = load_config()
+    assert config.vector_store.table_name == "chunks"
+    assert config.vector_store.query_name == "match_chunks"
+    assert config.vector_store.chunking == "section"
+    assert config.retrieval.top_k == 8
+
+
+def test_vector_store_config_defaults():
+    config = VectorStoreConfig(provider="supabase", table_name="chunks")
+    assert config.query_name == "match_chunks"
+    assert config.chunking == "section"
+
+
+def test_rag_config_path_selects_another_yaml(secrets, monkeypatch, tmp_path):
+    raw = yaml.safe_load(_REPO_CONFIG.read_text())
+    raw["vector_store"].update(
+        table_name="chunks_exp", query_name="match_chunks_exp", chunking="titled"
+    )
+    raw["retrieval"]["top_k"] = 12
+    path = tmp_path / "exp.yaml"
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    monkeypatch.setenv("RAG_CONFIG_PATH", str(path))
+
+    config = load_config()
+    assert (config.vector_store.table_name, config.vector_store.query_name) == (
+        "chunks_exp", "match_chunks_exp",
+    )
+    assert config.vector_store.chunking == "titled"
+    assert config.retrieval.top_k == 12
+    # An explicit path still wins over the environment variable.
+    assert load_config(_REPO_CONFIG).vector_store.table_name == "chunks"

@@ -41,6 +41,8 @@ embedder:
 vector_store:
   provider: "supabase"
   table_name: "chunks"
+  query_name: "match_chunks"  # search RPC; experiments use a copy pointing at their own table
+  chunking: "section"         # how ingestion chunks documents for this table (src/ingestion/chunker.py)
 
 escalation:
   backend: "slack"

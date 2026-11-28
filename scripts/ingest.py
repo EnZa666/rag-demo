@@ -31,10 +31,11 @@ def ingest_file(
     vector_store: object,
     parser: MarkdownParser,
     verbose: bool = True,
+    chunking: str = "section",
 ) -> int:
     """Parse, chunk, and add one file to the vector store. Returns chunk count."""
     parsed = parser.parse(file_path)
-    chunks = chunk_document(parsed)
+    chunks = chunk_document(parsed, style=chunking)
 
     docs = [
         Document(
@@ -72,7 +73,10 @@ def main() -> None:
     print("Loading config...")
     config = load_config()
 
-    print("Building embedder and vector store...")
+    print(
+        f"Building embedder and vector store (table {config.vector_store.table_name}, "
+        f"chunking {config.vector_store.chunking})..."
+    )
     embedder = build_embedder(config)
     vs = build_vector_store(config, embedder, write=True)
 
@@ -98,7 +102,7 @@ def main() -> None:
     print(f"Ingesting {len(files)} file(s) from {corpus_dir}...")
     for i, fp in enumerate(files):
         try:
-            n = ingest_file(fp, vs, md_parser)
+            n = ingest_file(fp, vs, md_parser, chunking=config.vector_store.chunking)
             total_docs += 1
             total_chunks += n
         except Exception as exc:

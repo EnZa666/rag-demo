@@ -178,3 +178,21 @@ def test_plain_langchain_store_is_capped_at_the_rpc_default():
 def test_factory_returns_the_match_count_store(store_and_client):
     store, _ = store_and_client
     assert isinstance(store, vs_module.MatchCountSupabaseVectorStore)
+
+
+def test_search_calls_the_configured_rpc(app_config, monkeypatch):
+    """PER-41: vector_store.query_name picks the RPC, so an experiment can use its own table."""
+    from dataclasses import replace
+
+    import supabase
+
+    client = FakeSupabase(_rows(3))
+    monkeypatch.setattr(supabase, "create_client", lambda url, key: client)
+    config = replace(
+        app_config,
+        vector_store=replace(app_config.vector_store, table_name="chunks_exp", query_name="match_chunks_exp"),
+    )
+    store = build_vector_store(config, FakeEmbedder())
+    store.similarity_search_with_relevance_scores("q", k=3, filter={"corpus_id": "internal_it"})
+    assert [c["name"] for c in client.calls] == ["match_chunks_exp"]
+    assert store.table_name == "chunks_exp"

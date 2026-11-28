@@ -1,7 +1,8 @@
 {
-  "version": "3.1",
+  "version": "3.2",
   "description": "Evaluation dataset for the Meridian Labs RAG demo. 28 questions across 3 verticals. v2.0 / v3.0 adds gold_answer and expected_citation_docs verified against corpus; reclassifies cs-05 from answerable to refusal; expands expected_answer_contains to cover verifiable facts rather than question keywords. v3.0: cs-05 reclassified back to answerable (agent surfaces adjacent billing info correctly); hr-05 expected_citation_docs updated to include hr-employee-handbook.",
   "changelog": {
+    "expected_sections (v3.2)": "v3.2 (PER-41): every answerable case gets expected_sections, the sections that hold its gold answer's key facts, in the citation format 'doc-id \u2014 Section' (the section is the document's ## heading, as stored in each chunk's section_title). scripts/retrieval_eval.py uses it for the section-level check. Cases, queries, gold_answer, expected_answer_contains and expected_citation_docs are unchanged from v3.1.",
     "cs-05 (v3.1)": "v3.1: given a gold_answer so the correctness judge grades it. The corpus does not describe how to cancel; it documents the effect of cancelling (cs-refund-policy), so an answer that invents cancellation steps is graded incorrect. expected_citation_docs set to cs-refund-policy; expected_answer_contains unchanged. Downgrading (Settings \u2192 Billing \u2192 Plan) is left out on purpose: downgrading isn't cancelling.",
     "cs-05": "Reclassified from 'answerable' to 'refusal'. No subscription cancellation steps exist in the corpus. The corpus covers what happens after cancellation (prorated refunds, cycle end) but not the how-to steps. Agent answer should refuse / say the information is not available.",
     "it-04": "Remains 'answerable'. The corpus does contain the answer (Google Drive via Google Workspace in approved-software-list; Google Drive + Notion + GitHub in backup-recovery-policy; Supabase + Google Drive in data-classification-guide). The agent's refusal in eval_results.json was a false refusal caused by a low confidence threshold \u2014 that is a pipeline bug, not a dataset bug. pass: false in results was correct.",
@@ -34,6 +35,10 @@
       "expected_citation_docs": [
         "cs-refund-policy"
       ],
+      "expected_sections": [
+        "cs-refund-policy \u2014 Annual Plans",
+        "cs-refund-policy \u2014 How to Request a Refund"
+      ],
       "notes": "cs-billing-faq contains a one-line summary that cross-references the refund policy, but the authoritative source is cs-refund-policy. The eval runner logged cs-billing-faq in citations[] while the agent cited cs-refund-policy inline \u2014 fix the citation capture bug."
     },
     {
@@ -53,6 +58,10 @@
       "expected_citation_docs": [
         "cs-troubleshooting-guide",
         "cs-account-management"
+      ],
+      "expected_sections": [
+        "cs-troubleshooting-guide \u2014 I cannot log in",
+        "cs-account-management \u2014 Password and Security"
       ],
       "notes": "Both docs are needed: cs-troubleshooting-guide covers the locked-out/forgot-password path; cs-account-management covers the in-app change-password path. The eval runner logged only cs-account-management in citations[] while the agent cited cs-troubleshooting-guide inline \u2014 the citation capture bug drops the first source."
     },
@@ -74,6 +83,9 @@
       "expect_citations": true,
       "expected_citation_docs": [
         "cs-billing-faq"
+      ],
+      "expected_sections": [
+        "cs-billing-faq \u2014 How do I update my payment method?"
       ]
     },
     {
@@ -94,6 +106,12 @@
       "expected_citation_docs": [
         "cs-sla-terms"
       ],
+      "expected_sections": [
+        "cs-sla-terms \u2014 Scope",
+        "cs-sla-terms \u2014 Uptime Commitment",
+        "cs-sla-terms \u2014 Service Credits",
+        "cs-sla-terms \u2014 How to Request a Credit"
+      ],
       "notes": "The eval runner logged the citation as 'SLA Terms \u2014 Uptime Commitment' (using the document title rather than the doc_id). expected_citation_docs should use the doc_id 'cs-sla-terms'."
     },
     {
@@ -112,6 +130,11 @@
       "expected_citation_docs": [
         "cs-refund-policy"
       ],
+      "expected_sections": [
+        "cs-refund-policy \u2014 Monthly Plans",
+        "cs-refund-policy \u2014 Annual Plans",
+        "cs-refund-policy \u2014 How to Request a Refund"
+      ],
       "notes": "ANSWERABLE \u2014 agent correctly surfaces adjacent billing/refund info and states that cancellation steps are not documented. This is correct RAG behaviour: ground in what exists, be honest about what doesn't. Categorised as refusal twice in error; final classification is answerable."
     },
     {
@@ -129,6 +152,9 @@
       "expect_citations": true,
       "expected_citation_docs": [
         "hr-leave-absence-policy"
+      ],
+      "expected_sections": [
+        "hr-leave-absence-policy \u2014 Annual Leave (Vacation)"
       ]
     },
     {
@@ -147,6 +173,9 @@
       "expect_citations": true,
       "expected_citation_docs": [
         "hr-leave-absence-policy"
+      ],
+      "expected_sections": [
+        "hr-leave-absence-policy \u2014 Parental Leave"
       ]
     },
     {
@@ -167,6 +196,10 @@
       "expect_citations": true,
       "expected_citation_docs": [
         "hr-benefits-overview"
+      ],
+      "expected_sections": [
+        "hr-benefits-overview \u2014 Health Insurance (US Employees)",
+        "hr-benefits-overview \u2014 Health Insurance (UK Employees)"
       ],
       "notes": "Both US and UK sections come from hr-benefits-overview. The eval runner logged only the UK section in citations[] while the agent cited the US section inline \u2014 the citation capture bug drops the first section used."
     },
@@ -189,6 +222,11 @@
       "expect_citations": true,
       "expected_citation_docs": [
         "hr-performance-review"
+      ],
+      "expected_sections": [
+        "hr-performance-review \u2014 Review Cadence",
+        "hr-performance-review \u2014 The Review Process",
+        "hr-performance-review \u2014 Performance Ratings"
       ]
     },
     {
@@ -209,6 +247,12 @@
       "expected_citation_docs": [
         "hr-remote-work-policy",
         "hr-employee-handbook"
+      ],
+      "expected_sections": [
+        "hr-remote-work-policy \u2014 Remote-First by Design",
+        "hr-remote-work-policy \u2014 Eligible Work Locations",
+        "hr-remote-work-policy \u2014 Equipment and Internet",
+        "hr-remote-work-policy \u2014 Communication Expectations"
       ]
     },
     {
@@ -230,6 +274,12 @@
         "it-vpn-setup-guide",
         "it-network-access-policy"
       ],
+      "expected_sections": [
+        "it-vpn-setup-guide \u2014 Overview",
+        "it-vpn-setup-guide \u2014 Installation",
+        "it-vpn-setup-guide \u2014 Always-On VPN",
+        "it-network-access-policy \u2014 Public Wi-Fi"
+      ],
       "notes": "The agent cited 4 inline sources correctly (Installation, Mobile VPN, Overview, Public Wi-Fi \u2014 from it-vpn-setup-guide and it-network-access-policy) but the citations[] array only captured 'it-vpn-setup-guide \u2014 Always-On VPN', which is a minor section irrelevant to the standard setup path. This is the citation capture bug."
     },
     {
@@ -248,6 +298,9 @@
       "expect_citations": true,
       "expected_citation_docs": [
         "it-software-access-request"
+      ],
+      "expected_sections": [
+        "it-software-access-request \u2014 New Software Request Process"
       ]
     },
     {
@@ -267,6 +320,9 @@
       "expect_citations": true,
       "expected_citation_docs": [
         "it-password-mfa-policy"
+      ],
+      "expected_sections": [
+        "it-password-mfa-policy \u2014 Multi-Factor Authentication (MFA)"
       ]
     },
     {
@@ -285,6 +341,11 @@
       "expected_citation_docs": [
         "it-approved-software-list",
         "it-backup-recovery-policy"
+      ],
+      "expected_sections": [
+        "it-approved-software-list \u2014 File Storage",
+        "it-backup-recovery-policy \u2014 Laptop Data",
+        "it-data-classification-guide \u2014 Classification Tiers"
       ],
       "notes": "The agent refused (refused=true, pass=false in results). This is a FALSE REFUSAL \u2014 the answer IS in the corpus, distributed across three documents. No single document is titled 'approved cloud storage' but the information is unambiguous: Google Drive is the approved storage for work files; personal cloud storage is prohibited. The agent's confidence threshold rejected the answer because no single retrieved chunk answered directly. Pipeline fix: either (a) lower the confidence threshold, (b) improve retrieval to surface all three docs together, or (c) add a dedicated cloud storage section to the IT portal."
     },
@@ -305,6 +366,10 @@
       "expect_citations": true,
       "expected_citation_docs": [
         "it-security-incident-response"
+      ],
+      "expected_sections": [
+        "it-security-incident-response \u2014 Reporting a Security Incident",
+        "it-security-incident-response \u2014 Phishing"
       ],
       "notes": "Both 'Reporting a Security Incident' and 'Phishing' sections are from it-security-incident-response. The agent cited the main reporting section inline but the citations[] array captured only the Phishing section \u2014 same citation capture bug."
     },
