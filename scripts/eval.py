@@ -342,12 +342,18 @@ JUDGE_OUTPUT_SCHEMA: dict[str, Any] = {
 }
 
 # A judge is any callable (question, gold_answer, answer) -> {"verdict", "reasoning"}
-# that raises on failure. Tests inject a fake one.
-Judge = Callable[[str, str, str], dict[str, str]]
+# that raises on failure. It may add "usage": {"input_tokens", "output_tokens"}
+# for its API call, and an exception it raises may carry the same as .usage;
+# JudgeMeter sums both. Tests inject a fake one.
+Judge = Callable[[str, str, str], dict[str, Any]]
 
 
 class JudgeError(Exception):
     """The judge returned no usable verdict (refusal, max_tokens, bad JSON)."""
+
+    def __init__(self, message: str, usage: dict[str, int] | None = None) -> None:
+        super().__init__(message)
+        self.usage = usage
 
 
 def configured_judge(config_path: Path = _CONFIG_PATH) -> dict[str, Any]:
@@ -435,15 +441,72 @@ def anthropic_client() -> Any:
     return anthropic.Anthropic(api_key=os.environ[JUDGE_API_KEY_ENV])
 
 
+def response_usage(response: Any) -> dict[str, int]:
+    """input_tokens and output_tokens from a Messages API response's usage (0 if absent)."""
+    usage = getattr(response, "usage", None)
+    return {key: int(getattr(usage, key, 0) or 0) for key in ("input_tokens", "output_tokens")}
+
+
 def make_claude_judge(config: dict[str, Any], client: Any = None) -> Judge:
-    """A Judge that calls Claude through the official SDK."""
+    """A Judge that calls Claude through the official SDK and reports token usage.
+
+    A reply without a usable verdict is still billed, so its usage rides on the
+    JudgeError.
+    """
     client = client if client is not None else anthropic_client()
 
-    def judge(question: str, gold_answer: str, answer: str) -> dict[str, str]:
+    def judge(question: str, gold_answer: str, answer: str) -> dict[str, Any]:
         request = build_judge_request(config, question, gold_answer, answer)
-        return parse_judge_response(client.messages.create(**request))
+        response = client.messages.create(**request)
+        usage = response_usage(response)
+        try:
+            graded = parse_judge_response(response)
+        except JudgeError as exc:
+            exc.usage = usage
+            raise
+        return {**graded, "usage": usage}
 
     return judge
+
+
+class JudgeMeter:
+    """Wraps a Judge and counts its calls, errors and tokens for the results file."""
+
+    def __init__(self, judge: Judge, config: dict[str, Any]) -> None:
+        self._judge = judge
+        self.model = config["model"]
+        self.effort = config["effort"]
+        self.calls = 0
+        self.errors = 0
+        self.input_tokens = 0
+        self.output_tokens = 0
+
+    def __call__(self, question: str, gold_answer: str, answer: str) -> dict[str, Any]:
+        self.calls += 1
+        try:
+            graded = self._judge(question, gold_answer, answer)
+        except Exception as exc:
+            self.errors += 1
+            self._add(getattr(exc, "usage", None))
+            raise
+        self._add(graded.get("usage"))
+        return graded
+
+    def _add(self, usage: Any) -> None:
+        if isinstance(usage, dict):
+            self.input_tokens += int(usage.get("input_tokens") or 0)
+            self.output_tokens += int(usage.get("output_tokens") or 0)
+
+    def report(self) -> dict[str, Any]:
+        """The top-level "judge" object of the results file."""
+        return {
+            "model": self.model,
+            "effort": self.effort,
+            "calls": self.calls,
+            "errors": self.errors,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+        }
 
 
 def score_record(record: dict, response: dict, judge: Judge | None = None) -> dict[str, Any]:
@@ -570,7 +633,49 @@ def summarize(records: list[dict], attempts: list[dict[str, Any]], repeat: int) 
         "by_category": {k: _rate(p, n) for k, (p, n) in categories.items()},
         "cases": cases,
         "inconsistent": [c["id"] for c in cases if 0 < c["passes"] < c["runs"]],
+        "verdicts_by_category": verdict_counts(records, attempts),
     }
+
+
+VERDICT_COUNT_KEYS = (*JUDGE_VERDICTS, "judge_error")
+
+
+def verdict_counts(records: list[dict], attempts: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
+    """Judge outcomes per dataset category: correct, partial, incorrect, judge_error.
+
+    Only categories with at least one judged attempt appear, in dataset order,
+    so an unjudged run gives {}. Attempts skipped for lack of a gold answer
+    aren't counted.
+    """
+    category_of = {r["id"]: r.get("category", "?") for r in records}
+    counts: dict[str, dict[str, int]] = {
+        c: dict.fromkeys(VERDICT_COUNT_KEYS, 0) for c in category_of.values()
+    }
+    for a in attempts:
+        judged = a.get("judge")
+        if not isinstance(judged, dict):
+            continue
+        if judged.get("verdict") in JUDGE_VERDICTS:
+            key = judged["verdict"]
+        elif "error" in judged:
+            key = "judge_error"
+        else:
+            continue
+        category = category_of.get(a.get("id"), a.get("category", "?"))
+        counts.setdefault(category, dict.fromkeys(VERDICT_COUNT_KEYS, 0))[key] += 1
+    return {c: n for c, n in counts.items() if any(n.values())}
+
+
+def unjudged_attempts(results: list[dict[str, Any]]) -> int:
+    """Answerable attempts that passed the checks but carry no judge outcome.
+
+    In a judged run every such attempt has a verdict, a judge error or a
+    "skipped" note, so a count above 0 means the run was not judged.
+    """
+    return sum(
+        1 for r in results
+        if r.get("score_type") == "answerable" and r.get("pass") and "judge" not in r
+    )
 
 
 def _pct(passes: int, runs: int) -> int:
@@ -628,14 +733,60 @@ def print_table(results: list[dict[str, Any]]) -> None:
     total_pass = sum(1 for r in results if r["pass"])
     print(f"\n  Total          {total_pass}/{total} ({100 * total_pass // total}%)")
 
-    # List failures
-    failures = [r for r in results if not r["pass"]]
+    # List failures. Judge errors are listed apart by print_judge_report: they
+    # say nothing about whether the answer was wrong.
+    failures = [r for r in results if not r["pass"] and r["score_type"] != "judge_error"]
     if failures:
         print("\n── Failures ────────────────────────────────")
         for r in failures:
             print(f"  {r['id']}: {r['question'][:60]}")
             if r["answer"]:
                 print(f"    → {r['answer'][:80]}…")
+
+
+def print_judge_report(
+    summary: dict[str, Any],
+    results: list[dict[str, Any]],
+    judge: dict[str, Any] | None,
+    note: str | None = None,
+) -> None:
+    """Console report of the judge: verdicts per category, cost and judge errors.
+
+    `judge` is the results file's top-level judge object (None: unjudged run).
+    `note` replaces the cost line, e.g. when --rescore reuses saved verdicts.
+    """
+    if judge is None:
+        print("\n── Judge ───────────────────────────────────")
+        print("  Unjudged run: answerable replies were scored by the citation and "
+              "expected-term checks only.")
+        return
+
+    print("\n── Judge verdicts per category ─────────────")
+    print(f"  {'Category':<14} {'Correct':>7} {'Partial':>8} {'Incorrect':>10} {'Judge errors':>13}")
+    verdicts = summary.get("verdicts_by_category") or {}
+    if not verdicts:
+        print("  No attempts were judged.")
+    for category, c in verdicts.items():
+        print(f"  {category:<14} {c['correct']:>7} {c['partial']:>8} "
+              f"{c['incorrect']:>10} {c['judge_error']:>13}")
+    if note is not None:
+        print(f"\n  {note}")
+    else:
+        errors = judge["errors"]
+        print(
+            f"\n  Judge {judge['model']} (effort {judge['effort']}): "
+            f"{judge['calls']} calls, {errors} error{'' if errors == 1 else 's'}, "
+            f"{judge['input_tokens']:,} input + {judge['output_tokens']:,} output tokens"
+        )
+
+    print("\n── Judge errors (no verdict, not wrong answers) ──")
+    judge_errors = [r for r in results if r.get("score_type") == "judge_error"]
+    if not judge_errors:
+        print("  None")
+    several_runs = any(r.get("run", 1) > 1 for r in results)
+    for r in judge_errors:
+        run = f" run {r['run']}" if several_runs and "run" in r else ""
+        print(f"  {r['id']}{run}: {(r.get('judge') or {}).get('error', '')}")
 
 
 class ResultsError(Exception):
@@ -667,11 +818,36 @@ def rescore_dataset_path(saved: dict[str, Any], dataset_arg: str | None) -> Path
     return DEFAULT_DATASET_PATH
 
 
+def _replay_judge(saved: Any) -> Judge | None:
+    """A Judge that gives back an attempt's saved outcome, or None if it has none.
+
+    A saved verdict is returned as is; a saved judge error is raised again, so
+    the attempt stays failed. It never calls the API.
+    """
+    if not isinstance(saved, dict):
+        return None
+    if saved.get("verdict") in JUDGE_VERDICTS:
+        verdict = {"verdict": saved["verdict"], "reasoning": saved.get("reasoning", "")}
+        return lambda *_a: verdict
+    if "error" in saved:
+        message = str(saved["error"])
+
+        def replay_error(*_a: Any) -> dict[str, Any]:
+            raise JudgeError(message)
+
+        return replay_error
+    return None
+
+
 def rescore_results(records: list[dict], saved_results: list[dict]) -> list[dict[str, Any]]:
     """Score saved replies again with the current score_record; no requests are sent.
 
-    Attempts whose request failed (score_type "error") stay failed. Each
-    attempt keeps its run number.
+    Never calls the judge: each attempt's saved judge outcome is reused. A saved
+    verdict goes through the current pass rule, a saved judge error stays
+    failed, and a saved "skipped" note (no gold answer) is kept while the
+    attempt is scored on the checks. An attempt with no saved outcome is scored
+    on the checks alone. Attempts whose request failed (score_type "error")
+    stay failed. Each attempt keeps its run number.
     """
     by_id = {r["id"]: r for r in records}
     rescored: list[dict[str, Any]] = []
@@ -682,12 +858,16 @@ def rescore_results(records: list[dict], saved_results: list[dict]) -> list[dict
         if old.get("score_type") == "error":
             new = dict(old)
         else:
+            saved_judge = old.get("judge")
             new = score_record(record, {
                 "answer": old.get("answer") or "",
                 "citations": old.get("citations") or [],
                 "refusal": old.get("refused", False),
                 "escalated": old.get("escalated", False),
-            })
+            }, _replay_judge(saved_judge))
+            skipped = isinstance(saved_judge, dict) and "skipped" in saved_judge
+            if skipped and new["score_type"] == "answerable" and new["pass"] and "judge" not in new:
+                new["judge"] = dict(saved_judge)
         if "run" in old:
             new["run"] = old["run"]
         rescored.append(new)
@@ -712,12 +892,6 @@ def rescore_main(results_arg: str, dataset_arg: str | None, output: str | None) 
     results_path = Path(results_arg).expanduser().resolve()
     try:
         saved = load_results(results_path)
-        if is_judged_results(saved):
-            raise ResultsError(
-                f"Results file {results_path} is from a judged run. --rescore can't "
-                "grade answers with the judge, so its numbers would be keyword-only "
-                "scores. Re-score results from a --no-judge run, or run the eval again."
-            )
         loaded = load_dataset(rescore_dataset_path(saved, dataset_arg))
         results = rescore_results(loaded.items, saved["results"])
     except (ResultsError, DatasetError) as exc:
@@ -735,11 +909,32 @@ def rescore_main(results_arg: str, dataset_arg: str | None, output: str | None) 
         f"Dataset: {info['path']} (version {info['version'] or 'unknown'}, "
         f"{info['cases']} cases)"
     )
+    # Judged only when every attempt that needed a verdict has a saved one.
+    missing = unjudged_attempts(results)
+    has_outcomes = any(isinstance(r.get("judge"), dict) for r in results)
+    judged = has_outcomes and missing == 0
+    judge_info: dict[str, Any] | None = None
+    if judged:
+        # The saved run's judge object: what producing these verdicts cost.
+        saved_judge = saved.get("judge")
+        judge_info = saved_judge if isinstance(saved_judge, dict) else {}
+        print("Judged run: saved verdicts are reused (no judge calls).")
+    elif has_outcomes:
+        print(f"Unjudged run: {missing} answerable attempt(s) have no saved verdict "
+              "and are scored by the checks only. Saved verdicts are still applied.")
+    else:
+        print("Unjudged run: no saved verdicts, so answerable replies are scored by "
+              "the citation and expected-term checks only.")
+
     summary = summarize(loaded.items, results, repeat)
     if repeat == 1:
         print_table(results)
     else:
         print_repeat_summary(summary, loaded.items)
+    print_judge_report(
+        summary, results, judge_info,
+        note="Verdicts reused from the results file; re-scoring made no judge calls.",
+    )
     print_rescore_changes(saved["results"], results)
 
     if output:
@@ -749,7 +944,8 @@ def rescore_main(results_arg: str, dataset_arg: str | None, output: str | None) 
                 {
                     "dataset": info,
                     "repeat": repeat,
-                    "judge": None,  # re-scoring never calls the judge
+                    # null when unjudged; else the saved run's judge object.
+                    "judge": judge_info,
                     "summary": summary,
                     "results": results,
                 },
@@ -758,13 +954,6 @@ def rescore_main(results_arg: str, dataset_arg: str | None, output: str | None) 
             )
         print(f"\nResults saved to {out_path}")
     return 0
-
-
-def is_judged_results(saved: dict[str, Any]) -> bool:
-    """True when a results file came from a judged run (top-level or per-attempt judge)."""
-    if saved.get("judge") is not None:
-        return True
-    return any(isinstance(r, dict) and "judge" in r for r in saved["results"])
 
 
 def main() -> None:
@@ -815,8 +1004,9 @@ def main() -> None:
         help="Re-score a results file saved with --output, using the current "
         "scoring rules, and print the same summary. Sends no requests and "
         "needs no API key. Scores against --dataset if given, else the dataset "
-        "the results file records. The file itself is not changed. Results "
-        "from a judged run are refused: re-scoring can't call the judge.",
+        "the results file records. The file itself is not changed. Never "
+        "calls the judge: saved verdicts are reused, and a file without them "
+        "is reported as unjudged.",
     )
     parser.add_argument(
         "--no-judge",
@@ -852,8 +1042,7 @@ def main() -> None:
         )
         sys.exit(2)
 
-    judge: Judge | None = None
-    judge_info: dict[str, Any] | None = None
+    judge: JudgeMeter | None = None
     if args.no_judge:
         print("Unjudged run (--no-judge): answerable replies are scored by the "
               "citation and expected-term checks only.")
@@ -866,9 +1055,9 @@ def main() -> None:
                 file=sys.stderr,
             )
             sys.exit(2)
-        judge_info = configured_judge()
+        judge_config = configured_judge()
         try:
-            judge = make_claude_judge(judge_info)
+            judge = JudgeMeter(make_claude_judge(judge_config), judge_config)
         except ImportError:
             print(
                 "The judge needs the 'anthropic' package from the optional 'eval' "
@@ -876,8 +1065,7 @@ def main() -> None:
                 file=sys.stderr,
             )
             sys.exit(2)
-        print(f"Judging answerable replies with {judge_info['model']} "
-              f"(effort {judge_info['effort']}).")
+        print(f"Judging answerable replies with {judge.model} (effort {judge.effort}).")
 
     if args.trace:
         os.environ["LANGSMITH_TRACING"] = "true"
@@ -910,11 +1098,14 @@ def main() -> None:
                 scored["run"] = run
                 results.append(scored)
 
+    # null for an unjudged run; else the judge used and what it cost.
+    judge_info = judge.report() if judge is not None else None
     summary = summarize(dataset, results, repeat)
     if repeat == 1:
         print_table(results)
     else:
         print_repeat_summary(summary, dataset)
+    print_judge_report(summary, results, judge_info)
 
     if args.output:
         out_path = Path(args.output)
@@ -923,7 +1114,6 @@ def main() -> None:
                 {
                     "dataset": info,
                     "repeat": repeat,
-                    # null for an unjudged run; else the judge settings used.
                     "judge": judge_info,
                     "summary": summary,
                     "results": results,

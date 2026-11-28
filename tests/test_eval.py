@@ -45,6 +45,11 @@ def eval_module(monkeypatch):
     return module
 
 
+# Token usage every fake Claude reply reports, so judge totals can be checked.
+FAKE_INPUT_TOKENS = 1200
+FAKE_OUTPUT_TOKENS = 300
+
+
 def _claude_reply(text: str | None, stop_reason: str = "end_turn", category=None):
     """A Messages API response shaped like the SDK's (thinking block, then text)."""
     content = [SimpleNamespace(type="thinking", thinking="")]
@@ -53,7 +58,9 @@ def _claude_reply(text: str | None, stop_reason: str = "end_turn", category=None
     details = None
     if stop_reason == "refusal":
         details = SimpleNamespace(type="refusal", category=category)
-    return SimpleNamespace(stop_reason=stop_reason, stop_details=details, content=content)
+    usage = SimpleNamespace(input_tokens=FAKE_INPUT_TOKENS, output_tokens=FAKE_OUTPUT_TOKENS)
+    return SimpleNamespace(stop_reason=stop_reason, stop_details=details, content=content,
+                           usage=usage)
 
 
 def _verdict_reply(verdict: str, reasoning: str = "Matches the gold answer."):
@@ -795,7 +802,9 @@ def test_repeat_output_saves_every_attempt_and_summary(eval_module, per_case, mo
     _run(eval_module, monkeypatch, "--repeat", "2", "--rate", "0", "--output", str(out))
     saved = json.loads(out.read_text(encoding="utf-8"))
     assert set(saved) == {"dataset", "repeat", "judge", "summary", "results"}
-    assert saved["judge"] == {"model": "claude-opus-5-5", "effort": "low", "max_tokens": 16000}
+    # Judging is on, but these cases have no gold answer, so nothing was sent.
+    assert saved["judge"] == {"model": "claude-opus-5-5", "effort": "low", "calls": 0,
+                              "errors": 0, "input_tokens": 0, "output_tokens": 0}
     assert saved["dataset"] == {"path": "stub.json", "version": "test", "cases": 3}
     assert saved["repeat"] == 2
     assert [(r["run"], r["id"], r["pass"]) for r in saved["results"]] == [
@@ -1092,9 +1101,10 @@ def _fake_judge(*verdicts: str):
     calls: list[tuple[str, str, str]] = []
     queue = list(verdicts)
 
-    def judge(question: str, gold_answer: str, answer: str) -> dict[str, str]:
+    def judge(question: str, gold_answer: str, answer: str) -> dict:
         calls.append((question, gold_answer, answer))
-        return {"verdict": queue.pop(0), "reasoning": "because"}
+        return {"verdict": queue.pop(0), "reasoning": "because",
+                "usage": {"input_tokens": FAKE_INPUT_TOKENS, "output_tokens": FAKE_OUTPUT_TOKENS}}
 
     judge.calls = calls
     return judge
@@ -1133,7 +1143,13 @@ def test_main_judged_run_passes_only_correct_attempts(eval_module, per_case, fak
     text = out.read_text(encoding="utf-8")
     assert _FAKE_ANTHROPIC_KEY not in text
     saved = json.loads(text)
-    assert saved["judge"] == {"model": "claude-opus-5-5", "effort": "low", "max_tokens": 16000}
+    assert saved["judge"] == {
+        "model": "claude-opus-5-5", "effort": "low", "calls": 3, "errors": 0,
+        "input_tokens": 3 * FAKE_INPUT_TOKENS, "output_tokens": 3 * FAKE_OUTPUT_TOKENS,
+    }
+    assert saved["summary"]["verdicts_by_category"] == {
+        "answerable": {"correct": 1, "partial": 1, "incorrect": 1, "judge_error": 0},
+    }
     assert [(r["pass"], r["judge"]["verdict"]) for r in saved["results"]] == [
         (True, "correct"), (False, "partial"), (False, "incorrect"),
     ]
@@ -1289,6 +1305,7 @@ def test_judge_request_from_real_rubric_and_config(eval_module):
     judge = eval_module.make_claude_judge(config, client=client)
     assert judge("How do returns work?", GOLD, "Within 30 days, with a receipt.") == {
         "verdict": "correct", "reasoning": "Matches the gold answer.",
+        "usage": {"input_tokens": FAKE_INPUT_TOKENS, "output_tokens": FAKE_OUTPUT_TOKENS},
     }
 
     [request] = client.requests
@@ -1381,38 +1398,232 @@ def test_main_skips_cases_without_gold_answer(eval_module, per_case, fake_claude
     assert "(not judged: no gold_answer)" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize(
-    "extra",
-    [
-        {"judge": {"model": "claude-opus-5-5", "effort": "low", "max_tokens": 16000}},
-        {"judge": None, "attempt_judge": {"verdict": "incorrect", "reasoning": "wrong"}},
-        {"attempt_judge": {"skipped": "no gold_answer"}},
-    ],
-    ids=["top-level", "attempt-verdict", "attempt-skipped"],
-)
-def test_rescore_refuses_judged_results(eval_module, no_network, monkeypatch, capsys,
-                                        tmp_path, extra):
-    """Re-scoring a judged file would drop verdicts and print keyword-only numbers."""
-    attempt = {"id": "j1", "run": 1, "pass": False, "score_type": "answerable",
+# ── Verdict counts, judge errors and judge cost (PER-37) ──────────────────
+
+JUDGE_INFO_KEYS = {"model", "effort", "calls", "errors", "input_tokens", "output_tokens"}
+
+
+def test_judge_meter_sums_calls_errors_and_tokens(eval_module):
+    """Tokens come from the API usage, including replies that gave no verdict."""
+    client = FakeClaude()
+    client.replies = ["correct", _claude_reply("{", "max_tokens"), RuntimeError("down"), "partial"]
+    config = eval_module.configured_judge()
+    meter = eval_module.JudgeMeter(eval_module.make_claude_judge(config, client=client), config)
+    for _ in range(4):
+        eval_module.score_record(JUDGED, GOOD_BODY, meter)
+    # The exception never reached the API, so it adds no tokens.
+    assert meter.report() == {
+        "model": "claude-opus-5-5", "effort": "low", "calls": 4, "errors": 2,
+        "input_tokens": 3 * FAKE_INPUT_TOKENS, "output_tokens": 3 * FAKE_OUTPUT_TOKENS,
+    }
+
+
+def test_judge_meter_works_with_a_fake_judge(eval_module):
+    meter = eval_module.JudgeMeter(_fake_judge("correct", "incorrect"),
+                                   {"model": "m", "effort": "e"})
+    eval_module.score_record(JUDGED, GOOD_BODY, meter)
+    eval_module.score_record(JUDGED, GOOD_BODY, meter)
+    report = meter.report()
+    assert (report["calls"], report["errors"]) == (2, 0)
+    assert (report["input_tokens"], report["output_tokens"]) == (2 * FAKE_INPUT_TOKENS,
+                                                                 2 * FAKE_OUTPUT_TOKENS)
+
+
+def test_summary_counts_verdicts_per_category(eval_module):
+    records = [dict(JUDGED, id="a"), dict(JUDGED, id="b", category="other"),
+               dict(RECORD, id="r", category="refusal", expect_refusal=True)]
+    attempts = [
+        {"id": "a", "pass": True, "judge": {"verdict": "correct", "reasoning": ""}},
+        {"id": "a", "pass": False, "judge": {"verdict": "partial", "reasoning": ""}},
+        {"id": "a", "pass": False, "score_type": "judge_error", "judge": {"error": "x"}},
+        {"id": "b", "pass": False, "judge": {"verdict": "incorrect", "reasoning": ""}},
+        {"id": "b", "pass": True, "judge": {"skipped": "no gold_answer"}},
+        {"id": "r", "pass": True},
+    ]
+    assert eval_module.summarize(records, attempts, 1)["verdicts_by_category"] == {
+        "answerable": {"correct": 1, "partial": 1, "incorrect": 0, "judge_error": 1},
+        "other": {"correct": 0, "partial": 0, "incorrect": 1, "judge_error": 0},
+    }
+
+
+def test_unjudged_summary_has_no_verdict_counts(eval_module):
+    attempts = [_attempt(r["id"], 1, True) for r in REPEAT_RECORDS]
+    assert eval_module.summarize(REPEAT_RECORDS, attempts, 1)["verdicts_by_category"] == {}
+
+
+def _three_judged_cases(eval_module, monkeypatch, per_case, runs: int) -> None:
+    _stub_dataset(eval_module, monkeypatch, [
+        dict(JUDGED, id="j0"), dict(JUDGED, id="j1"),
+        dict(JUDGED, id="h0", category="hr"),
+    ])
+    per_case["plan"] = {i: [GOOD_BODY] * runs for i in ("j0", "j1", "h0")}
+
+
+def test_console_repeat_1_lists_verdicts_and_judge_errors_apart(
+        eval_module, per_case, fake_claude, monkeypatch, capsys):
+    _three_judged_cases(eval_module, monkeypatch, per_case, 1)
+    fake_claude.replies = ["incorrect", RuntimeError("overloaded"), "correct"]
+    _run(eval_module, monkeypatch, "--rate", "0")
+    out = capsys.readouterr().out
+
+    verdicts = out.split("Judge verdicts per category")[1]
+    assert "answerable           0        0          1             1" in verdicts
+    assert "hr                   1        0          0             0" in verdicts
+    assert ("Judge claude-opus-5-5 (effort low): 3 calls, 1 error, "
+            "2,400 input + 600 output tokens") in verdicts
+    judge_errors = out.split("Judge errors (no verdict, not wrong answers)")[1]
+    assert "j1: overloaded" in judge_errors
+    failures = out.split("── Failures")[1].split("── Judge")[0]
+    assert "j0:" in failures and "j1:" not in failures  # wrong answer vs judge error
+
+
+def test_console_repeat_n_lists_verdicts_and_judge_errors_apart(
+        eval_module, per_case, fake_claude, monkeypatch, capsys):
+    _three_judged_cases(eval_module, monkeypatch, per_case, 2)
+    fake_claude.replies = ["correct", "partial", "correct",
+                           "correct", RuntimeError("overloaded"), "correct"]
+    _run(eval_module, monkeypatch, "--rate", "0", "--repeat", "2")
+    out = capsys.readouterr().out
+
+    verdicts = out.split("Judge verdicts per category")[1]
+    assert "answerable           2        1          0             1" in verdicts
+    assert "hr                   2        0          0             0" in verdicts
+    assert "6 calls, 1 error, 6,000 input + 1,500 output tokens" in verdicts
+    assert "j1 run 2: overloaded" in out.split("Judge errors (no verdict")[1]
+
+
+def test_console_unjudged_run_says_so(eval_module, per_case, monkeypatch, capsys):
+    _run(eval_module, monkeypatch, "--rate", "0", "--no-judge")
+    out = capsys.readouterr().out
+    assert "── Judge ──" in out and "Unjudged run: answerable replies were scored" in out
+    assert "Judge verdicts per category" not in out
+
+
+def test_results_file_shape_from_a_fake_judged_run(eval_module, per_case, fake_claude,
+                                                    monkeypatch, tmp_path):
+    """AC-2 shape: per-attempt judge objects, summary verdicts, top-level judge cost."""
+    _three_judged_cases(eval_module, monkeypatch, per_case, 2)
+    fake_claude.replies = ["correct", "partial", "incorrect",
+                           _claude_reply(None, stop_reason="refusal"), "correct", "correct"]
+    out = tmp_path / "results.json"
+    _run(eval_module, monkeypatch, "--rate", "0", "--repeat", "2", "--output", str(out))
+    saved = json.loads(out.read_text(encoding="utf-8"))
+
+    assert set(saved) == {"dataset", "repeat", "judge", "summary", "results"}
+    assert set(saved["judge"]) == JUDGE_INFO_KEYS
+    assert saved["judge"] == {
+        "model": "claude-opus-5-5", "effort": "low", "calls": 6, "errors": 1,
+        "input_tokens": 6 * FAKE_INPUT_TOKENS, "output_tokens": 6 * FAKE_OUTPUT_TOKENS,
+    }
+    assert set(saved["summary"]) == {"repeat", "overall", "by_category", "cases",
+                                     "inconsistent", "verdicts_by_category"}
+    assert saved["summary"]["verdicts_by_category"] == {
+        "answerable": {"correct": 2, "partial": 1, "incorrect": 0, "judge_error": 1},
+        "hr": {"correct": 1, "partial": 0, "incorrect": 1, "judge_error": 0},
+    }
+    for r in saved["results"]:
+        assert set(r) == _LEGACY_RESULT_KEYS | {"run", "judge"}
+        if r["score_type"] == "judge_error":
+            assert set(r["judge"]) == {"error"}
+        else:
+            assert set(r["judge"]) == {"verdict", "reasoning"}  # usage stays top-level
+    assert saved["summary"]["overall"]["passes"] == 3
+
+
+# ── --rescore reuses saved verdicts and never calls the judge (AC-10) ─────
+
+_FILESTORAGE_REPEAT5 = _REPO_ROOT / "data" / "eval" / "eval_results_k8_filestorage_repeat5.json"
+
+
+def _saved_attempt(case_id: str, run: int, judge=None, **extra) -> dict:
+    attempt = {"id": case_id, "run": run, "pass": True, "score_type": "answerable",
                "answer": GOOD_BODY["answer"], "citations": GOOD_BODY["citations"],
-               "refused": False, "escalated": False}
-    if "attempt_judge" in extra:
-        attempt["judge"] = extra["attempt_judge"]
-    body = {"repeat": 1, "results": [attempt]}
-    if "judge" in extra:
-        body["judge"] = extra["judge"]
+               "refused": False, "escalated": False, **extra}
+    if judge is not None:
+        attempt["judge"] = judge
+    return attempt
+
+
+SAVED_JUDGE = {"model": "claude-opus-5-5", "effort": "low", "calls": 3, "errors": 1,
+               "input_tokens": 4500, "output_tokens": 1200}
+
+
+def test_rescore_reuses_saved_verdicts_without_calling_the_judge(
+        eval_module, no_network, monkeypatch, capsys, tmp_path):
+    no_gold = {k: v for k, v in JUDGED.items() if k != "gold_answer"}
+    dataset = _write_dataset(tmp_path / "ds.json", [JUDGED, dict(no_gold, id="cs-05")])
     results = tmp_path / "judged.json"
-    results.write_text(json.dumps(body), encoding="utf-8")
-    dataset = _write_dataset(tmp_path / "ds.json", [JUDGED])
+    results.write_text(json.dumps({"repeat": 4, "judge": SAVED_JUDGE, "results": [
+        _saved_attempt("j1", 1, {"verdict": "correct", "reasoning": "ok"}),
+        _saved_attempt("j1", 2, {"verdict": "partial", "reasoning": "misses receipt"},
+                       **{"pass": False}),
+        _saved_attempt("j1", 3, {"error": "overloaded"}, score_type="judge_error",
+                       **{"pass": False}),
+        _saved_attempt("j1", 4, {"verdict": "incorrect", "reasoning": "wrong"},
+                       **{"pass": False}),
+        _saved_attempt("cs-05", 1, {"skipped": "no gold_answer"}),
+        _saved_attempt("cs-05", 2, {"skipped": "no gold_answer"}),
+        _saved_attempt("cs-05", 3, {"skipped": "no gold_answer"}),
+        _saved_attempt("cs-05", 4, {"skipped": "no gold_answer"}, answer="Please contact us.",
+                       **{"pass": False}),
+    ]}), encoding="utf-8")
     out = tmp_path / "rescored.json"
 
-    code = _rescore(eval_module, monkeypatch, str(results), "--dataset", str(dataset),
-                    "--output", str(out))
-    assert code == 2
-    captured = capsys.readouterr()
-    assert "from a judged run" in captured.err and "--no-judge" in captured.err
-    assert "Overall" not in captured.out and "Total" not in captured.out
-    assert not out.exists()
+    # eval_module makes building a real client fail; no fake client is set up.
+    assert _rescore(eval_module, monkeypatch, str(results), "--dataset", str(dataset),
+                    "--output", str(out)) == 0
+    stdout = capsys.readouterr().out
+    assert "Judged run: saved verdicts are reused (no judge calls)." in stdout
+    assert "re-scoring made no judge calls" in stdout
+    assert "j1 run 3: overloaded" in stdout.split("Judge errors (no verdict")[1]
+    assert "changed on re-scoring ──\n  None" in stdout
+
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert saved["judge"] == SAVED_JUDGE
+    assert [(r["id"], r["run"], r["pass"], r["score_type"], r.get("judge")) for r in saved["results"]] == [
+        ("j1", 1, True, "answerable", {"verdict": "correct", "reasoning": "ok"}),
+        ("j1", 2, False, "answerable", {"verdict": "partial", "reasoning": "misses receipt"}),
+        ("j1", 3, False, "judge_error", {"error": "overloaded"}),
+        ("j1", 4, False, "answerable", {"verdict": "incorrect", "reasoning": "wrong"}),
+        ("cs-05", 1, True, "answerable", {"skipped": "no gold_answer"}),
+        ("cs-05", 2, True, "answerable", {"skipped": "no gold_answer"}),
+        ("cs-05", 3, True, "answerable", {"skipped": "no gold_answer"}),
+        ("cs-05", 4, False, "answerable", None),  # fails the expected-term check
+    ]
+    assert saved["summary"]["verdicts_by_category"] == {
+        "answerable": {"correct": 1, "partial": 1, "incorrect": 1, "judge_error": 1},
+    }
+
+
+def test_rescore_with_an_unverdicted_attempt_reports_the_run_unjudged(
+        eval_module, no_network, monkeypatch, capsys, tmp_path):
+    dataset = _write_dataset(tmp_path / "ds.json", [JUDGED])
+    results = tmp_path / "mixed.json"
+    results.write_text(json.dumps({"repeat": 2, "judge": SAVED_JUDGE, "results": [
+        _saved_attempt("j1", 1, {"verdict": "incorrect", "reasoning": "wrong"}, **{"pass": False}),
+        _saved_attempt("j1", 2),  # no saved verdict
+    ]}), encoding="utf-8")
+    out = tmp_path / "rescored.json"
+    assert _rescore(eval_module, monkeypatch, str(results), "--dataset", str(dataset),
+                    "--output", str(out)) == 0
+    assert "Unjudged run: 1 answerable attempt(s) have no saved verdict" in capsys.readouterr().out
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert saved["judge"] is None
+    assert [(r["pass"], r.get("judge")) for r in saved["results"]] == [
+        (False, {"verdict": "incorrect", "reasoning": "wrong"}),  # still applied
+        (True, None),  # scored on the checks alone
+    ]
+
+
+def test_rescore_filestorage_repeat5_is_140_of_140_and_unjudged(
+        eval_module, no_network, monkeypatch, capsys):
+    """AC-10: the README's 140/140 file, measured before the judge existed."""
+    assert _rescore(eval_module, monkeypatch, str(_FILESTORAGE_REPEAT5)) == 0
+    out = capsys.readouterr().out
+    assert "Overall        140/140 (100%)" in out
+    assert "Unjudged run: no saved verdicts" in out
+    assert "Judge verdicts per category" not in out
+    assert "changed on re-scoring ──\n  None" in out
 
 
 def test_rescore_of_unjudged_results_writes_judge_null(eval_module, no_network, monkeypatch,
