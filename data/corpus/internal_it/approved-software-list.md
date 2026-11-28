@@ -54,6 +54,18 @@ All software in this list is pre-approved for use on Meridian devices and accoun
 | 1Password Teams | Password management | Auto-provisioned |
 | Calendly | Meeting scheduling | Self-serve (SSO) |
 
+## File Storage
+
+Approved cloud storage for work files. Do not store business-critical data solely on your laptop (see the Backup and Recovery Policy).
+
+| Tool | Purpose | Access |
+|---|---|---|
+| Google Drive (Google Workspace) | Default storage for work files and documents; Restricted data only with access controls | Auto-provisioned |
+| Notion | Docs, wikis and project records; Confidential data only on team-restricted pages | IT provisions |
+| GitHub Enterprise | Source code and non-secret configuration | IT provisions |
+
+Personal cloud storage (personal Dropbox, OneDrive, iCloud, Box or a personal Google account) and personal NAS devices are not approved for Meridian data. To request another storage tool, submit an IT Software Access Request.
+
 ## AI Tools
 
 Approved for use with non-sensitive data only (no customer data, no source code containing unreleased features, no financial data):
