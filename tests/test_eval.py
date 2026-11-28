@@ -803,7 +803,9 @@ def test_repeat_output_saves_every_attempt_and_summary(eval_module, per_case, mo
     out = tmp_path / "results.json"
     _run(eval_module, monkeypatch, "--repeat", "2", "--rate", "0", "--output", str(out))
     saved = json.loads(out.read_text(encoding="utf-8"))
-    assert set(saved) == {"dataset", "repeat", "judge", "summary", "results"}
+    assert set(saved) == {"dataset", "repeat", "judge", "complete", "attempts_done",
+                          "attempts_total", "summary", "results"}
+    assert (saved["complete"], saved["attempts_done"], saved["attempts_total"]) == (True, 6, 6)
     # Judging is on: the 3 attempts that pass the checks are judged (fake: correct).
     assert saved["judge"] == {"model": "claude-opus-5-5", "effort": "low", "calls": 3,
                               "errors": 0, "input_tokens": 3 * FAKE_INPUT_TOKENS,
@@ -1580,7 +1582,9 @@ def test_results_file_shape_from_a_fake_judged_run(eval_module, per_case, fake_c
     _run(eval_module, monkeypatch, "--rate", "0", "--repeat", "2", "--output", str(out))
     saved = json.loads(out.read_text(encoding="utf-8"))
 
-    assert set(saved) == {"dataset", "repeat", "judge", "summary", "results"}
+    assert set(saved) == {"dataset", "repeat", "judge", "complete", "attempts_done",
+                          "attempts_total", "summary", "results"}
+    assert (saved["complete"], saved["attempts_done"], saved["attempts_total"]) == (True, 6, 6)
     assert set(saved["judge"]) == JUDGE_INFO_KEYS
     assert saved["judge"] == {
         "model": "claude-opus-5-5", "effort": "low", "calls": 6, "errors": 1,
@@ -1733,3 +1737,305 @@ def test_importing_eval_script_does_not_import_anthropic():
     """)
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=60)
     assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+
+
+# ── Incremental saving, complete flag and --resume (PER-42) ───────────────
+
+
+def test_write_results_file_writes_a_temp_file_beside_it_then_replaces(
+    eval_module, monkeypatch, tmp_path
+):
+    target = tmp_path / "results.json"
+    target.write_text('{"old": true}', encoding="utf-8")
+    replaced: list[tuple[Path, Path]] = []
+    real_replace = eval_module.os.replace
+
+    def spy_replace(src, dst):
+        src, dst = Path(src), Path(dst)
+        # The temp file is complete and lives in the results file's own directory.
+        assert src.parent == dst.parent == tmp_path and src != dst
+        assert json.loads(src.read_text(encoding="utf-8")) == {"new": [1, 2]}
+        replaced.append((src, dst))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(eval_module.os, "replace", spy_replace)
+    eval_module.write_results_file(target, {"new": [1, 2]})
+
+    assert [dst for _src, dst in replaced] == [target]
+    assert json.loads(target.read_text(encoding="utf-8")) == {"new": [1, 2]}
+    assert [p.name for p in tmp_path.iterdir()] == ["results.json"]  # no temp file left
+
+
+def test_write_results_file_failure_keeps_the_previous_file(eval_module, monkeypatch, tmp_path):
+    target = tmp_path / "results.json"
+    target.write_text('{"old": true}', encoding="utf-8")
+
+    def crash(*_a, **_k):
+        raise KeyboardInterrupt  # killed halfway through writing
+
+    monkeypatch.setattr(eval_module.json, "dump", crash)
+    with pytest.raises(KeyboardInterrupt):
+        eval_module.write_results_file(target, {"new": True})
+    assert target.read_text(encoding="utf-8") == '{"old": true}'
+    assert [p.name for p in tmp_path.iterdir()] == ["results.json"]
+
+
+def _crash_on_request(eval_module, monkeypatch, n: int):
+    """Make the n-th /chat request (1-based) die as if the run were killed; returns the real one."""
+    real_send = eval_module.send_question
+    count = {"n": 0}
+
+    def send(*args, **kwargs):
+        count["n"] += 1
+        if count["n"] == n:
+            raise KeyboardInterrupt
+        return real_send(*args, **kwargs)
+
+    monkeypatch.setattr(eval_module, "send_question", send)
+    return real_send
+
+
+def test_main_saves_every_attempt_and_complete_true(eval_module, per_case, monkeypatch, tmp_path):
+    out = tmp_path / "results.json"
+    writes: list[dict] = []
+    real_write = eval_module.write_results_file
+
+    def spy_write(path, payload):
+        writes.append(json.loads(json.dumps(payload)))
+        real_write(path, payload)
+
+    monkeypatch.setattr(eval_module, "write_results_file", spy_write)
+    _run(eval_module, monkeypatch, "--repeat", "2", "--rate", "0", "--output", str(out))
+
+    # One save after each of the 6 attempts, then the final one.
+    assert [w["attempts_done"] for w in writes] == [1, 2, 3, 4, 5, 6, 6]
+    assert [w["complete"] for w in writes] == [False] * 5 + [True, True]
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert (saved["complete"], saved["attempts_done"], saved["attempts_total"]) == (True, 6, 6)
+
+
+def test_crash_mid_run_leaves_a_valid_incomplete_file(
+    eval_module, per_case, fake_claude, monkeypatch, capsys, tmp_path
+):
+    out = tmp_path / "results.json"
+    _crash_on_request(eval_module, monkeypatch, 5)  # dies during run 2, case 2
+    with pytest.raises(KeyboardInterrupt):
+        _run(eval_module, monkeypatch, "--repeat", "2", "--rate", "0", "--output", str(out))
+
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert saved["complete"] is False
+    assert (saved["attempts_done"], saved["attempts_total"]) == (4, 6)
+    assert [(r["run"], r["id"]) for r in saved["results"]] == [
+        (1, "stable"), (1, "flaky"), (1, "broken"), (2, "stable"),
+    ]
+    # Verdicts and reasoning of the finished attempts are kept; so is what they cost.
+    judged = [r for r in saved["results"] if "judge" in r]
+    assert [r["judge"]["verdict"] for r in judged] == ["correct"] * 3
+    assert all(r["judge"]["reasoning"] == "Matches the gold answer." for r in judged)
+    assert saved["judge"]["calls"] == 3 == len(fake_claude.requests)
+    assert saved["summary"]["overall"]["runs"] == 4
+    err = capsys.readouterr().err
+    assert "INCOMPLETE RUN: 4/6 attempts finished (complete: false)" in err
+    assert f"--resume {out}" in err
+    assert [p.name for p in tmp_path.iterdir()] == ["results.json"]
+
+
+def test_crash_without_output_says_nothing_was_saved(eval_module, per_case, monkeypatch, capsys):
+    _crash_on_request(eval_module, monkeypatch, 2)
+    with pytest.raises(KeyboardInterrupt):
+        _run(eval_module, monkeypatch, "--rate", "0")
+    err = capsys.readouterr().err
+    assert "INCOMPLETE RUN: 1/3" in err and "Nothing was saved" in err
+
+
+def test_resume_judges_only_the_missing_attempts(
+    eval_module, per_case, fake_claude, monkeypatch, capsys, tmp_path
+):
+    # A full run, for comparison.
+    full = tmp_path / "full.json"
+    _run(eval_module, monkeypatch, "--repeat", "2", "--rate", "0", "--output", str(full))
+    assert len(fake_claude.requests) == 4  # stable and flaky, twice; broken is a refusal case
+
+    # The same run, killed after 4 attempts (3 judge calls)...
+    crashed = tmp_path / "crashed.json"
+    fake_claude.requests.clear()
+    per_case["sent"].clear()
+    real_send = _crash_on_request(eval_module, monkeypatch, 5)
+    with pytest.raises(KeyboardInterrupt):
+        _run(eval_module, monkeypatch, "--repeat", "2", "--rate", "0", "--output", str(crashed))
+    assert len(fake_claude.requests) == 3
+    monkeypatch.setattr(eval_module, "send_question", real_send)
+    capsys.readouterr()
+
+    # ...then resumed: only the 2 missing attempts are sent, and 1 of them judged.
+    fake_claude.requests.clear()
+    per_case["sent"].clear()
+    _run(eval_module, monkeypatch, "--repeat", "2", "--rate", "0", "--resume", str(crashed))
+    assert [json.loads(r.content)["session_id"] for r in per_case["sent"]] == [
+        "eval-flaky", "eval-broken",
+    ]
+    assert len(fake_claude.requests) == 1
+    assert "Resuming" in capsys.readouterr().out
+
+    resumed = json.loads(crashed.read_text(encoding="utf-8"))
+    assert resumed["complete"] is True
+    assert (resumed["attempts_done"], resumed["attempts_total"]) == (6, 6)
+    # Saved tokens plus new ones: 3 + 1 calls, the same totals as the full run.
+    assert resumed["judge"]["calls"] == 4
+    assert resumed["judge"]["input_tokens"] == 4 * FAKE_INPUT_TOKENS
+    # Scoring is unchanged: the crashed-then-resumed file equals the full run's.
+    assert resumed == json.loads(full.read_text(encoding="utf-8"))
+
+
+def test_resume_keeps_saved_answers_verdicts_and_reasoning(
+    eval_module, per_case, fake_claude, monkeypatch, tmp_path
+):
+    saved_attempt = {
+        "id": "stable", "run": 1, "question": "q", "corpus_id": "customer_support",
+        "category": "answerable", "answer": "A saved answer, within 30 days.", "citations": [],
+        "refused": False, "escalated": False, "pass": False, "score_type": "answerable",
+        "judge": {"verdict": "partial", "reasoning": "Saved reasoning."},
+    }
+    path = tmp_path / "results.json"
+    path.write_text(json.dumps(_resume_file(eval_module, [saved_attempt], calls=1)),
+                    encoding="utf-8")
+    _run(eval_module, monkeypatch, "--rate", "0", "--resume", str(path))
+
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["results"][0] == saved_attempt
+    assert [r["id"] for r in saved["results"]] == ["stable", "flaky", "broken"]
+    assert len(fake_claude.requests) == 1  # flaky only; stable is kept, broken isn't judged
+    assert saved["judge"]["calls"] == 2
+    assert saved["judge"]["input_tokens"] == 100 + FAKE_INPUT_TOKENS
+    assert saved["judge"]["output_tokens"] == 10 + FAKE_OUTPUT_TOKENS
+
+
+def _resume_file(eval_module, results: list[dict], repeat: int = 1, calls: int = 0,
+                 judge: object = "default") -> dict:
+    """A results file as a stopped judged run against the stubbed dataset would save it."""
+    if judge == "default":
+        judge = {"model": "claude-opus-5-5", "effort": "low", "calls": calls, "errors": 0,
+                 "input_tokens": 100, "output_tokens": 10}
+    return {
+        "dataset": {"path": eval_module.display_path(Path("stub.json")), "version": "test",
+                    "cases": 3},
+        "repeat": repeat, "judge": judge, "complete": False,
+        "attempts_done": len(results), "attempts_total": 3 * repeat,
+        "summary": {}, "results": results,
+    }
+
+
+@pytest.mark.parametrize(
+    ("change", "argv", "message"),
+    [
+        ({}, ["--repeat", "2"], "--repeat: the file has 1, this run uses 2"),
+        ({}, ["--no-judge"], "the file is a judged run, this run is unjudged"),
+        ({"judge": None}, [], "the file is an unjudged run, this run is judged"),
+        ({"judge": {"model": "claude-haiku-5-5", "effort": "low"}}, [],
+         "judge model: the file has 'claude-haiku-5-5'"),
+        ({"judge": {"model": "claude-opus-5-5", "effort": "high"}}, [],
+         "judge effort: the file has 'high'"),
+        ({"dataset": {"path": "data/eval/eval_dataset_v2.json", "version": "test"}}, [],
+         "dataset path: the file has 'data/eval/eval_dataset_v2.json'"),
+        ({"dataset": "version"}, [], "dataset version: the file has '3.0'"),
+    ],
+    ids=["repeat", "no-judge", "unjudged-file", "model", "effort", "dataset-path",
+         "dataset-version"],
+)
+def test_resume_refuses_a_mismatched_file(
+    eval_module, per_case, fake_claude, monkeypatch, capsys, tmp_path, change, argv, message
+):
+    attempt = {"id": "stable", "run": 1, "pass": True, "score_type": "refusal", "answer": "",
+               "citations": [], "refused": True, "escalated": False}
+    content = _resume_file(eval_module, [attempt])
+    if change.get("dataset") == "version":
+        content["dataset"]["version"] = "3.0"
+    else:
+        content.update(change)
+    path = tmp_path / "results.json"
+    path.write_text(json.dumps(content), encoding="utf-8")
+    before = path.read_bytes()
+
+    with pytest.raises(SystemExit) as exc:
+        _run(eval_module, monkeypatch, "--rate", "0", "--resume", str(path), *argv)
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "Cannot resume" in err and message in err
+    assert per_case["sent"] == [] and fake_claude.requests == []
+    assert path.read_bytes() == before
+
+
+def test_resume_refuses_an_attempt_outside_the_run(
+    eval_module, per_case, monkeypatch, capsys, tmp_path
+):
+    path = tmp_path / "results.json"
+    path.write_text(json.dumps(_resume_file(eval_module, [{"id": "stable", "run": 3}])),
+                    encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        _run(eval_module, monkeypatch, "--rate", "0", "--resume", str(path))
+    assert exc.value.code == 2
+    assert "'stable' run 3 is not part of this run" in capsys.readouterr().err
+    assert per_case["sent"] == []
+
+
+def test_rescore_reports_an_incomplete_file_as_incomplete(
+    eval_module, no_network, monkeypatch, capsys, tmp_path
+):
+    dataset = _write_dataset(tmp_path / "ds.json", [
+        dict(RECORD, id="a"), dict(RECORD, id="b"), dict(RECORD, id="c"),
+    ])
+    attempt = {"id": "a", "run": 1, "pass": True, "score_type": "answerable",
+               "answer": "Within 30 days.", "citations": [], "refused": False,
+               "escalated": False}
+    results = tmp_path / "results.json"
+    results.write_text(json.dumps({"repeat": 1, "complete": False, "attempts_done": 1,
+                                   "attempts_total": 3, "results": [attempt]}),
+                       encoding="utf-8")
+    out = tmp_path / "rescored.json"
+    assert _rescore(eval_module, monkeypatch, str(results), "--dataset", str(dataset),
+                    "--output", str(out)) == 0
+    stdout = capsys.readouterr().out
+    assert stdout.count("INCOMPLETE RUN: 1/3 attempts finished (complete: false)") == 2
+    assert "this is not a full score" in stdout
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert (saved["complete"], saved["attempts_done"], saved["attempts_total"]) == (False, 1, 3)
+
+
+def test_rescore_file_without_complete_field_but_missing_attempts_is_incomplete(
+    eval_module, no_network, monkeypatch, capsys, tmp_path
+):
+    dataset = _write_dataset(tmp_path / "ds.json", [dict(RECORD, id="a"), dict(RECORD, id="b")])
+    results = tmp_path / "results.json"
+    results.write_text(json.dumps({"repeat": 1, "results": [
+        {"id": "a", "run": 1, "answer": "Within 30 days.", "citations": []},
+    ]}), encoding="utf-8")
+    assert _rescore(eval_module, monkeypatch, str(results), "--dataset", str(dataset)) == 0
+    assert "INCOMPLETE RUN: 1/2" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("name", "overall"),
+    [
+        ("eval_results_judged_repeat5_per40.json", "Overall        117/140 (83%)"),
+        ("eval_results_k8_filestorage_repeat5.json", "Overall        140/140 (100%)"),
+    ],
+)
+def test_rescore_older_complete_files_without_the_new_fields(
+    eval_module, no_network, monkeypatch, capsys, tmp_path, name, overall
+):
+    """Files saved before PER-42 have no "complete": with every attempt present, they count
+    as complete and re-score as before."""
+    path = _REPO_ROOT / "data" / "eval" / name
+    assert "complete" not in json.loads(path.read_text(encoding="utf-8"))
+    out = tmp_path / "rescored.json"
+    assert _rescore(eval_module, monkeypatch, str(path), "--output", str(out)) == 0
+    stdout = capsys.readouterr().out
+    assert overall in stdout
+    assert "INCOMPLETE" not in stdout
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert (saved["complete"], saved["attempts_done"], saved["attempts_total"]) == (True, 140, 140)
+
+
+def test_rescore_and_resume_together_are_refused(eval_module, no_network, monkeypatch, capsys):
+    assert _rescore(eval_module, monkeypatch, "a.json", "--resume", "b.json") == 2
+    assert "can't be used together" in capsys.readouterr().err
