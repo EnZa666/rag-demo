@@ -9,6 +9,7 @@ Usage:
   python scripts/eval.py --output eval_results.json
   python scripts/eval.py --rate 10           # max requests/minute (default: config)
   python scripts/eval.py --repeat 5          # run each case 5 times, report pass rates
+  python scripts/eval.py --rescore results.json  # re-score saved replies, no requests
 """
 from __future__ import annotations
 
@@ -279,6 +280,20 @@ def send_question(
     return resp.json()
 
 
+def contains_expected_content(answer: str, expected: list[str] | None) -> bool:
+    """True when the answer contains at least one expected term (case-insensitive).
+
+    At least one, not all: correct answers in the --repeat 5 run often give
+    only part of the listed facts (hr-05 once answered with "remote-first"
+    alone), while answers that say the information isn't available contain
+    none of them (it-04). A case with no expected terms always passes.
+    """
+    if not expected:
+        return True
+    text = answer.casefold()
+    return any(term.casefold() in text for term in expected)
+
+
 def score_record(record: dict, response: dict) -> dict[str, Any]:
     should_refuse = record.get("expect_refusal", False)
     should_escalate = record.get("expect_escalation", False)
@@ -311,9 +326,11 @@ def score_record(record: dict, response: dict) -> dict[str, Any]:
         result["pass"] = actual_refused or generation_refused
         result["score_type"] = "refusal"
     else:
-        # Answerable — must not refuse, must have answer, citations if expected
+        # Answerable — must not refuse, must have answer, citations if expected,
+        # and must contain at least one of the expected terms.
         citation_ok = (not expect_citations) or bool(citations)
-        result["pass"] = not actual_refused and bool(answer) and citation_ok
+        content_ok = contains_expected_content(answer, record.get("expected_answer_contains"))
+        result["pass"] = not actual_refused and bool(answer) and citation_ok and content_ok
         result["score_type"] = "answerable"
 
     return result
@@ -441,6 +458,116 @@ def print_table(results: list[dict[str, Any]]) -> None:
                 print(f"    → {r['answer'][:80]}…")
 
 
+class ResultsError(Exception):
+    """A results file to re-score is missing or doesn't match the dataset."""
+
+
+def load_results(path: Path) -> dict[str, Any]:
+    """Read a results file written by --output: {"results": [...], ...}."""
+    if not path.is_file():
+        raise ResultsError(f"Results file not found: {path}")
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ResultsError(f"Results file {path} is not valid JSON: {exc}") from None
+    if not isinstance(raw, dict) or not isinstance(raw.get("results"), list) or not raw["results"]:
+        raise ResultsError(f'Results file {path} has no "results" list.')
+    return raw
+
+
+def rescore_dataset_path(saved: dict[str, Any], dataset_arg: str | None) -> Path:
+    """--dataset if given, else the dataset the results file records, else the default."""
+    if dataset_arg is not None:
+        return resolve_dataset_path(dataset_arg)
+    recorded = (saved.get("dataset") or {}).get("path")
+    if isinstance(recorded, str) and recorded:
+        path = Path(recorded)
+        return path if path.is_absolute() else _ROOT / path
+    return DEFAULT_DATASET_PATH
+
+
+def rescore_results(records: list[dict], saved_results: list[dict]) -> list[dict[str, Any]]:
+    """Score saved replies again with the current score_record; no requests are sent.
+
+    Attempts whose request failed (score_type "error") stay failed. Each
+    attempt keeps its run number.
+    """
+    by_id = {r["id"]: r for r in records}
+    rescored: list[dict[str, Any]] = []
+    for old in saved_results:
+        record = by_id.get(old.get("id"))
+        if record is None:
+            raise ResultsError(f"Case {old.get('id')!r} in the results file is not in the dataset.")
+        if old.get("score_type") == "error":
+            new = dict(old)
+        else:
+            new = score_record(record, {
+                "answer": old.get("answer") or "",
+                "citations": old.get("citations") or [],
+                "refusal": old.get("refused", False),
+                "escalated": old.get("escalated", False),
+            })
+        if "run" in old:
+            new["run"] = old["run"]
+        rescored.append(new)
+    return rescored
+
+
+def print_rescore_changes(old_results: list[dict], new_results: list[dict]) -> None:
+    """List the attempts whose pass/fail changed under the current scorer."""
+    print("\n── Attempts whose result changed on re-scoring ──")
+    changed = [(o, n) for o, n in zip(old_results, new_results) if bool(o.get("pass")) != n["pass"]]
+    if not changed:
+        print("  None")
+    for o, n in changed:
+        run = f" run {n['run']}" if "run" in n else ""
+        before = "pass" if o.get("pass") else "fail"
+        after = "pass" if n["pass"] else "fail"
+        print(f"  {n['id']}{run}: {before} → {after}")
+
+
+def rescore_main(results_arg: str, dataset_arg: str | None, output: str | None) -> int:
+    """--rescore: re-score a saved results file offline and print the usual summary."""
+    results_path = Path(results_arg).expanduser().resolve()
+    try:
+        saved = load_results(results_path)
+        loaded = load_dataset(rescore_dataset_path(saved, dataset_arg))
+        results = rescore_results(loaded.items, saved["results"])
+    except (ResultsError, DatasetError) as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    if output and Path(output).expanduser().resolve() == results_path:
+        print("--output must not be the results file being re-scored.", file=sys.stderr)
+        return 2
+
+    info = loaded.describe()
+    runs = {r["run"] for r in results if "run" in r}
+    repeat = saved.get("repeat") if isinstance(saved.get("repeat"), int) else max(runs, default=1)
+    print(f"Re-scoring {display_path(results_path)} (no requests sent)")
+    print(
+        f"Dataset: {info['path']} (version {info['version'] or 'unknown'}, "
+        f"{info['cases']} cases)"
+    )
+    summary = summarize(loaded.items, results, repeat)
+    if repeat == 1:
+        print_table(results)
+    else:
+        print_repeat_summary(summary, loaded.items)
+    print_rescore_changes(saved["results"], results)
+
+    if output:
+        out_path = Path(output)
+        with open(out_path, "w") as f:
+            json.dump(
+                {"dataset": info, "repeat": repeat, "summary": summary, "results": results},
+                f,
+                indent=2,
+            )
+        print(f"\nResults saved to {out_path}")
+    return 0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate the RAG demo agent.")
     parser.add_argument("--base-url", default="http://localhost:8000")
@@ -482,8 +609,20 @@ def main() -> None:
         "in others (default: 1). The hosted model is not deterministic, even "
         "at temperature 0.",
     )
+    parser.add_argument(
+        "--rescore",
+        default=None,
+        metavar="RESULTS",
+        help="Re-score a results file saved with --output, using the current "
+        "scoring rules, and print the same summary. Sends no requests and "
+        "needs no API key. Scores against --dataset if given, else the dataset "
+        "the results file records. The file itself is not changed.",
+    )
     args = parser.parse_args()
     make_output_safe()
+
+    if args.rescore is not None:
+        sys.exit(rescore_main(args.rescore, args.dataset, args.output))
 
     try:
         loaded = load_dataset(resolve_dataset_path(args.dataset))

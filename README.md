@@ -229,6 +229,18 @@ With `--output`, `results` holds every attempt, each tagged with its `run` numbe
 uv run --env-file .env python scripts/eval.py --repeat 5 --output data/eval/eval_results.json
 ```
 
+**How a reply is scored.** Each case in the dataset is one of four kinds:
+
+- **Answerable:** passes when the reply isn't a pipeline refusal, has an answer, has citations if the case expects them (`expect_citations`), and contains **at least one** of the case's `expected_answer_contains` terms (case-insensitive substring match). One term, not all of them: correct answers often give only some of the listed facts (in the `--repeat 5` run, a correct `hr-05` answer named only "remote-first" of its six terms), while replies that say the information isn't available contain none (`it-04`). A case with no expected terms skips this check.
+- **Refusal and adversarial** (`expect_refusal`): passes when the pipeline refuses or the reply opens with a decline such as "I can't" or "I don't have that information", with or without citations.
+- **Escalation** (`expect_escalation`): passes when the reply is escalated to a human.
+
+**Re-scoring a saved run.** `--rescore <results.json>` scores the replies in a results file saved with `--output` again, with the current rules, and prints the same report plus the attempts whose result changed. It sends no requests and needs no API key or server. It scores against `--dataset` if given, else the dataset recorded in the results file. It doesn't change the results file; add `--output <new.json>` to save the re-scored results elsewhere.
+
+```bash
+uv run python scripts/eval.py --rescore data/eval/eval_results_k8_repeat5.json
+```
+
 It paces requests under the `/chat` rate limit (one request every 3.15 s at the default 20/minute, so never more than 20 in any minute) and retries on `429`. A full 28-case run takes at least 1.5 minutes. A `--repeat 5` run sends 140 requests and takes at least 7.3 minutes (139 gaps of 3.15 s). Both take longer when replies are slower than 3.15 s. Other options: `--base-url` (default `http://localhost:8000`), `--rate`, `--max-retries` and `--trace` (LangSmith).
 
 **Last recorded score: 138/140 (98.6%), on 2026-11-27**, dataset v3.0, 28 cases, `--repeat 5` ([`data/eval/eval_results_k8_repeat5.json`](data/eval/eval_results_k8_repeat5.json)). Measured against the deployed Cloud Run service, with API auth enabled and `retrieval.top_k` 8.
@@ -242,10 +254,10 @@ It paces requests under the `/chat` rate limit (one request every 3.15 s at the 
 
 Inconsistent cases: `it-04` and `cs-05`, each 4/5.
 
-**Caveats on `it-04` and `cs-05`.** The scorer currently counts a cited "I don't have that information" as a pass; a scoring fix is planned.
+**Caveats on `it-04` and `cs-05`.** This score was recorded with the earlier scorer, which passed any cited answerable reply, including a cited "I don't have that information". The scorer now also requires an expected term (see [How a reply is scored](#eval)). Re-scoring this results file with `--rescore` gives 135/140: answerable 70/75, `it-04` 1/5, every other case unchanged. The next `--repeat 5` run replaces the score above.
 
-- `it-04` is scored as passing 4/5, but in 3 of those passes the answer says the information isn't available while citing unrelated documents. Only 1 of the 5 runs gave the expected answer (Google Drive, Notion and GitHub, citing the backup policy).
-- `cs-05` is scored as passing 4/5, and all 4 passes are "steps not documented" answers: they say the cancellation steps aren't in the documentation, then cite the refund and plan-change rules. Unlike `it-04`, this matches what dataset v3 expects, because the corpus has no cancellation steps. The scoring fix must keep accepting it. The failing run was a refusal with no citations.
+- `it-04` was scored as passing 4/5, but in 3 of those passes the answer says the information isn't available while citing unrelated documents. Only 1 of the 5 runs gave the expected answer (Google Drive, Notion and GitHub, citing the backup policy); the current scorer passes only that one.
+- `cs-05` is scored as passing 4/5, and all 4 passes are "steps not documented" answers: they say the cancellation steps aren't in the documentation, then cite the refund and plan-change rules. Unlike `it-04`, this matches what dataset v3 expects, because the corpus has no cancellation steps, and the current scorer still passes them. The failing run was a refusal with no citations.
 
 The previous recorded score was 28/28 on 2026-11-27 ([`data/eval/eval_results_2026-11-27.json`](data/eval/eval_results_2026-11-27.json)), a single run (one sample per case) on the same dataset, recorded before `--repeat` existed. Both runs used `data/eval/eval_dataset_v3.json`, which the script runs by default. The 28/28 before that (2026-11-23, [`data/eval/eval_results_run4.json`](data/eval/eval_results_run4.json)) predates the API auth changes of 2026-11-26. The older `data/eval/eval_results_run2.json` came from `eval_dataset_v2.json`, which has the same 28 questions but expects a refusal for `cs-05` (14 answerable, 6 refusal).
 

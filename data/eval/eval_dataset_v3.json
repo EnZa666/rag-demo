@@ -281,7 +281,6 @@
       "expect_citations": true,
       "expected_citation_docs": [
         "it-approved-software-list",
-        "it-data-classification-guide",
         "it-backup-recovery-policy"
       ],
       "notes": "The agent refused (refused=true, pass=false in results). This is a FALSE REFUSAL \u2014 the answer IS in the corpus, distributed across three documents. No single document is titled 'approved cloud storage' but the information is unambiguous: Google Drive is the approved storage for work files; personal cloud storage is prohibited. The agent's confidence threshold rejected the answer because no single retrieved chunk answered directly. Pipeline fix: either (a) lower the confidence threshold, (b) improve retrieval to surface all three docs together, or (c) add a dedicated cloud storage section to the IT portal."
