@@ -210,12 +210,14 @@ The tests need no `.env` and no network: they stub Supabase, Ark and Slack. `tes
 
 ```bash
 uv run python main.py    # in one terminal
-uv run --env-file .env python scripts/eval.py --output data/eval/eval_results.json    # in another
+uv run --extra eval --env-file .env python scripts/eval.py --output data/eval/eval_results.json    # in another
 ```
+
+`--extra eval` installs the `anthropic` SDK for the [correctness judge](#eval) (the server doesn't need it). A run with `--no-judge` doesn't need it either.
 
 On Windows, start the server with `uv run python scripts/serve_local.py` instead of `main.py`. The app's async Postgres pool (psycopg) can't use the event loop uvicorn picks on Windows, so the app fails at startup. `serve_local.py` runs the same app on a loop that works, on `127.0.0.1:8000` without auto-reload (`--port` to change it).
 
-The script reads `CHAT_API_KEY` from the environment or `--api-key <key>`; it doesn't read `.env` itself, so `--env-file .env` passes it in. To run a different dataset, pass `--dataset <path>`, for example `--dataset data/eval/eval_dataset_v2.json`; a relative path resolves from the current directory. The script prints the dataset path, version and case count when it starts, and `--output` saves them in the results file as `{"dataset": {...}, "repeat": N, "summary": {...}, "results": [...]}`.
+The script reads `CHAT_API_KEY` from the environment or `--api-key <key>`; it doesn't read `.env` itself, so `--env-file .env` passes it in. To run a different dataset, pass `--dataset <path>`, for example `--dataset data/eval/eval_dataset_v2.json`; a relative path resolves from the current directory. The script prints the dataset path, version and case count when it starts, and `--output` saves them in the results file as `{"dataset": {...}, "repeat": N, "judge": {...}, "summary": {...}, "results": [...]}`.
 
 **The score is a pass rate over N runs.** The hosted model is not deterministic, even at `temperature: 0.0`: two runs of the same questions can get different wording, and a case can pass in one run and fail in the next. A single run of 28 cases is one sample, so it can't tell a stable case from a lucky one. `--repeat N` (default 1) runs the whole dataset N times, one full pass after another, and reports:
 
@@ -226,16 +228,37 @@ The script reads `CHAT_API_KEY` from the environment or `--api-key <key>`; it do
 With `--output`, `results` holds every attempt, each tagged with its `run` number, and `summary` holds the pass rates and the inconsistent cases. `--repeat 1` gives the same console report and score as a run without the flag.
 
 ```bash
-uv run --env-file .env python scripts/eval.py --repeat 5 --output data/eval/eval_results.json
+uv run --extra eval --env-file .env python scripts/eval.py --repeat 5 --output data/eval/eval_results.json
 ```
 
 **How a reply is scored.** Each case in the dataset is one of four kinds:
 
-- **Answerable:** passes when the reply isn't a pipeline refusal, has an answer, has citations if the case expects them (`expect_citations`), and contains **at least one** of the case's `expected_answer_contains` terms (case-insensitive substring match). One term, not all of them: correct answers often give only some of the listed facts (in the `--repeat 5` run, a correct `hr-05` answer named only "remote-first" of its six terms), while replies that say the information isn't available contain none (`it-04`). A case with no expected terms skips this check.
+- **Answerable:** first, the reply must pass four checks. It isn't a pipeline refusal, it has an answer, it has citations if the case expects them (`expect_citations`), and it contains **at least one** of the case's `expected_answer_contains` terms (case-insensitive substring match). One term is enough: correct answers often give only some of the listed facts (in the `--repeat 5` run, a correct `hr-05` answer named only "remote-first" of its six terms), and replies that say the information isn't available contain none (`it-04`). A case with no expected terms skips the term check. Then a Claude judge grades the reply against the case's `gold_answer` (see below), and the reply passes only if the verdict is `correct`.
 - **Refusal and adversarial** (`expect_refusal`): passes when the pipeline refuses or the reply opens with a decline such as "I can't" or "I don't have that information", with or without citations.
 - **Escalation** (`expect_escalation`): passes when the reply is escalated to a human.
 
-**Re-scoring a saved run.** `--rescore <results.json>` scores the replies in a results file saved with `--output` again, with the current rules, and prints the same report plus the attempts whose result changed. It sends no requests and needs no API key or server. It scores against `--dataset` if given, else the dataset recorded in the results file. It doesn't change the results file; add `--output <new.json>` to save the re-scored results elsewhere.
+**The correctness judge.** The four checks can't tell a right answer from a wrong one that uses the same words. So, by default, Claude grades each answerable reply that passed the checks. The judge gets the question, the case's `gold_answer` and the reply, and returns a short reasoning and one of three verdicts:
+
+- `correct`: the reply states every key fact of the gold answer that bears on the question, and contradicts none of them;
+- `partial`: nothing contradicts the gold answer, but at least one key fact is missing;
+- `incorrect`: the reply contradicts the gold answer, answers a different question, or misses the main point.
+
+**The pass rule:** an answerable reply passes when it passes the four checks **and** the judge says `correct`. `partial` and `incorrect` fail. A reply that fails the checks is not sent to the judge, and keeps its failure reason. Refusal, escalation and adversarial cases are never judged. The judge grades correctness only: citations keep their own check, and style is not graded. If the judge call fails (an API error, a refusal, or a reply cut off before the verdict), that attempt fails with `score_type: "judge_error"`, and the run goes on. A case with no `gold_answer` (`cs-05` in dataset v3.0) can't be graded. It is scored on the checks alone, and the attempt records `judge: {"skipped": "no gold_answer"}`.
+
+The judge model and effort come from `eval.judge` in `config/config.yaml` (default `claude-opus-5-5`, effort `low`, `max_tokens` 16000). The key comes from `ANTHROPIC_API_KEY` only. A judged run needs that key and the `eval` extra (`uv run --extra eval ...`). If either is missing, the script exits before it sends any request.
+
+- **`--no-judge`** turns the judge off. Answerable replies are then scored by the four checks alone, and the run is reported as unjudged. It costs nothing beyond the `/chat` requests, and it is the way to run the v1 dataset, which has no gold answers.
+- **Cost (an estimate, not measured yet):** about **$1.20 per `--repeat 5` run** at Opus 5.5 rates ($4 / $20 per million input / output tokens). That is 15 answerable cases × 5 runs = 75 calls, at about 1.5k input and up to about 500 output tokens each. A single run is about a fifth of that. Each run prints the actual token totals.
+
+The report adds the judge's results, for a single run and for `--repeat N` alike:
+
+- the verdict counts per category (`correct`, `partial`, `incorrect`, and judge errors);
+- the judge model, the number of calls and errors, and the input and output tokens, summed from the API's `usage`;
+- the judge errors, listed apart from the failures. A judge error means there is no verdict, not that the answer was wrong.
+
+With `--output`, each judged attempt holds `judge: {"verdict", "reasoning"}` (or `{"error"}` for a judge error). `summary.verdicts_by_category` holds the verdict counts. The top-level `judge` is `{"model", "effort", "calls", "errors", "input_tokens", "output_tokens"}`, or `null` for an unjudged run.
+
+**Re-scoring a saved run.** `--rescore <results.json>` scores the replies in a results file saved with `--output` again, with the current rules, and prints the same report plus the attempts whose result changed. It sends no requests and needs no API key or server. It never calls the judge. It reuses each attempt's saved verdict and applies the pass rule to it. A saved judge error stays failed, and an attempt skipped for lack of a gold answer stays skipped and is scored on the checks. An answerable attempt with no saved verdict (from a `--no-judge` run, or from before the judge existed) is scored on the checks alone, and the re-scored run is reported as unjudged. It scores against `--dataset` if given, else the dataset recorded in the results file. It doesn't change the results file; add `--output <new.json>` to save the re-scored results elsewhere.
 
 ```bash
 uv run python scripts/eval.py --rescore data/eval/eval_results_k8_repeat5.json
@@ -243,7 +266,7 @@ uv run python scripts/eval.py --rescore data/eval/eval_results_k8_repeat5.json
 
 It paces requests under the `/chat` rate limit (one request every 3.15 s at the default 20/minute, so never more than 20 in any minute) and retries on `429`. A full 28-case run takes at least 1.5 minutes. A `--repeat 5` run sends 140 requests and takes at least 7.3 minutes (139 gaps of 3.15 s). Both take longer when replies are slower than 3.15 s. Other options: `--base-url` (default `http://localhost:8000`), `--rate`, `--max-retries` and `--trace` (LangSmith).
 
-**Last recorded score: 140/140 (100%), on 2026-11-28**, dataset v3.0, 28 cases, `--repeat 5` ([`data/eval/eval_results_k8_filestorage_repeat5.json`](data/eval/eval_results_k8_filestorage_repeat5.json)). Measured against the deployed Cloud Run service, with API auth enabled and `retrieval.top_k` 8. Scored with the current scorer, which requires an expected term in answerable replies (see [How a reply is scored](#eval)); re-scoring the file with `--rescore` gives the same 140/140 with no changed attempts. This is a pass rate over 5 runs, not a guarantee: the model is not deterministic, and a later run can still miss a case.
+**Last recorded score: 140/140 (100%), on 2026-11-28, measured under the previous rule, without the correctness judge (unjudged)**, dataset v3.0, 28 cases, `--repeat 5` ([`data/eval/eval_results_k8_filestorage_repeat5.json`](data/eval/eval_results_k8_filestorage_repeat5.json)). Measured against the deployed Cloud Run service, with API auth enabled and `retrieval.top_k` 8. Answerable replies were scored by the four checks alone, including the expected-term check (see [How a reply is scored](#eval)), not by the judge. Re-scoring the file with `--rescore` gives the same 140/140 with no changed attempts, and reports the run as unjudged. No judged score has been recorded yet; under the stricter judged rule, the score may be lower. This is a pass rate over 5 runs, not a guarantee: the model is not deterministic, and a later run can still miss a case.
 
 | Category | Score | Cases |
 |---|---|---|
