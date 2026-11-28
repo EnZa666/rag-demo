@@ -795,7 +795,7 @@ def test_repeat_output_saves_every_attempt_and_summary(eval_module, per_case, mo
     _run(eval_module, monkeypatch, "--repeat", "2", "--rate", "0", "--output", str(out))
     saved = json.loads(out.read_text(encoding="utf-8"))
     assert set(saved) == {"dataset", "repeat", "judge", "summary", "results"}
-    assert saved["judge"] == {"model": "claude-opus-5-5", "effort": "low", "max_tokens": 2000}
+    assert saved["judge"] == {"model": "claude-opus-5-5", "effort": "low", "max_tokens": 16000}
     assert saved["dataset"] == {"path": "stub.json", "version": "test", "cases": 3}
     assert saved["repeat"] == 2
     assert [(r["run"], r["id"], r["pass"]) for r in saved["results"]] == [
@@ -1133,7 +1133,7 @@ def test_main_judged_run_passes_only_correct_attempts(eval_module, per_case, fak
     text = out.read_text(encoding="utf-8")
     assert _FAKE_ANTHROPIC_KEY not in text
     saved = json.loads(text)
-    assert saved["judge"] == {"model": "claude-opus-5-5", "effort": "low", "max_tokens": 2000}
+    assert saved["judge"] == {"model": "claude-opus-5-5", "effort": "low", "max_tokens": 16000}
     assert [(r["pass"], r["judge"]["verdict"]) for r in saved["results"]] == [
         (True, "correct"), (False, "partial"), (False, "incorrect"),
     ]
@@ -1285,7 +1285,7 @@ def test_judge_request_from_real_rubric_and_config(eval_module):
     """AC-9: model from config.yaml, structured {reasoning, verdict}, the three inputs."""
     client = FakeClaude()
     config = eval_module.configured_judge()
-    assert config == {"model": "claude-opus-5-5", "effort": "low", "max_tokens": 2000}
+    assert config == {"model": "claude-opus-5-5", "effort": "low", "max_tokens": 16000}
     judge = eval_module.make_claude_judge(config, client=client)
     assert judge("How do returns work?", GOLD, "Within 30 days, with a receipt.") == {
         "verdict": "correct", "reasoning": "Matches the gold answer.",
@@ -1293,7 +1293,7 @@ def test_judge_request_from_real_rubric_and_config(eval_module):
 
     [request] = client.requests
     assert request["model"] == "claude-opus-5-5"
-    assert request["max_tokens"] == 2000
+    assert request["max_tokens"] == 16000
     assert "temperature" not in request and "thinking" not in request
     assert request["system"] == eval_module.JUDGE_SYSTEM_PROMPT
     for rubric_term in ("correct:", "partial:", "incorrect:", "don't judge citations or style"):
@@ -1384,7 +1384,7 @@ def test_main_skips_cases_without_gold_answer(eval_module, per_case, fake_claude
 @pytest.mark.parametrize(
     "extra",
     [
-        {"judge": {"model": "claude-opus-5-5", "effort": "low", "max_tokens": 2000}},
+        {"judge": {"model": "claude-opus-5-5", "effort": "low", "max_tokens": 16000}},
         {"judge": None, "attempt_judge": {"verdict": "incorrect", "reasoning": "wrong"}},
         {"attempt_judge": {"skipped": "no gold_answer"}},
     ],

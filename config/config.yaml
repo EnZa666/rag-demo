@@ -60,7 +60,9 @@ eval:
   judge:
     model: "claude-opus-5-5"
     effort: "low"
-    max_tokens: 2000
+    # Opus 5.5 always thinks and thinking counts toward max_tokens; a tight cap
+    # turns verdicts into judge errors. Billing counts only the tokens used.
+    max_tokens: 16000
 
 corpus:
   ids:

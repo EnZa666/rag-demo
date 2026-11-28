@@ -309,7 +309,7 @@ JUDGE_VERDICTS = ("correct", "partial", "incorrect")
 DEFAULT_JUDGE_CONFIG: dict[str, Any] = {
     "model": "claude-opus-5-5",
     "effort": "low",
-    "max_tokens": 2000,
+    "max_tokens": 16000,
 }
 JUDGE_API_KEY_ENV = "ANTHROPIC_API_KEY"
 
