@@ -85,8 +85,10 @@ _CITATION_RE = re.compile(r"\[([^\]]+)\]")
 # Markers a model writes in the Sources block when it used no passage, such as
 # "(none — no relevant passages)" or "[N/A]". They are not citations: counting
 # one lets a refusal through as a cited answer (ref-04 in the PER-41 run).
+# The keyword must be a whole word: not followed by a letter, digit or hyphen,
+# so real ids such as "navigation-guide" or "no-code-builder" are kept.
 _PLACEHOLDER_RE = re.compile(
-    r"^(?:none|nil|null|n/?a|not applicable|no\b|nothing\b|[-—–]*$)",
+    r"^(?:(?:none|nil|null|n/?a|not applicable|no|nothing)(?![\w-])|[-—–]*$)",
     re.IGNORECASE,
 )
 

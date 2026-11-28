@@ -129,3 +129,22 @@ def test_parse_response_keeps_real_citation_next_to_marker():
     raw = "Answer.\nSources: [refund-policy — Returns]\n[none — no other passages]"
     _, citations = _parse_response(raw)
     assert citations == ["refund-policy — Returns"]
+
+
+@pytest.mark.parametrize(
+    "citation",
+    [
+        "navigation-guide — Setup",
+        "naming-conventions — Branches",
+        "Nonexistent Users — Cleanup",
+        "none-of-the-above-faq — Overview",
+        "nullable-fields — Schema",
+        "nil-balance-invoices — Billing",
+        "no-code-builder — Setup",
+        "Notifications — Email Alerts",
+        "nothing-to-declare — Customs",
+    ],
+)
+def test_parse_response_keeps_citation_starting_with_marker_prefix(citation):
+    _, citations = _parse_response(f"Answer.\n\nSources: [{citation}]")
+    assert citations == [citation]
