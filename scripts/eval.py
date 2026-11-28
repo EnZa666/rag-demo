@@ -712,6 +712,12 @@ def rescore_main(results_arg: str, dataset_arg: str | None, output: str | None) 
     results_path = Path(results_arg).expanduser().resolve()
     try:
         saved = load_results(results_path)
+        if is_judged_results(saved):
+            raise ResultsError(
+                f"Results file {results_path} is from a judged run. --rescore can't "
+                "grade answers with the judge, so its numbers would be keyword-only "
+                "scores. Re-score results from a --no-judge run, or run the eval again."
+            )
         loaded = load_dataset(rescore_dataset_path(saved, dataset_arg))
         results = rescore_results(loaded.items, saved["results"])
     except (ResultsError, DatasetError) as exc:
@@ -740,12 +746,25 @@ def rescore_main(results_arg: str, dataset_arg: str | None, output: str | None) 
         out_path = Path(output)
         with open(out_path, "w") as f:
             json.dump(
-                {"dataset": info, "repeat": repeat, "summary": summary, "results": results},
+                {
+                    "dataset": info,
+                    "repeat": repeat,
+                    "judge": None,  # re-scoring never calls the judge
+                    "summary": summary,
+                    "results": results,
+                },
                 f,
                 indent=2,
             )
         print(f"\nResults saved to {out_path}")
     return 0
+
+
+def is_judged_results(saved: dict[str, Any]) -> bool:
+    """True when a results file came from a judged run (top-level or per-attempt judge)."""
+    if saved.get("judge") is not None:
+        return True
+    return any(isinstance(r, dict) and "judge" in r for r in saved["results"])
 
 
 def main() -> None:
@@ -796,7 +815,8 @@ def main() -> None:
         help="Re-score a results file saved with --output, using the current "
         "scoring rules, and print the same summary. Sends no requests and "
         "needs no API key. Scores against --dataset if given, else the dataset "
-        "the results file records. The file itself is not changed.",
+        "the results file records. The file itself is not changed. Results "
+        "from a judged run are refused: re-scoring can't call the judge.",
     )
     parser.add_argument(
         "--no-judge",

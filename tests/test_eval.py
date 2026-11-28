@@ -1381,6 +1381,57 @@ def test_main_skips_cases_without_gold_answer(eval_module, per_case, fake_claude
     assert "(not judged: no gold_answer)" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"judge": {"model": "claude-opus-5-5", "effort": "low", "max_tokens": 2000}},
+        {"judge": None, "attempt_judge": {"verdict": "incorrect", "reasoning": "wrong"}},
+        {"attempt_judge": {"skipped": "no gold_answer"}},
+    ],
+    ids=["top-level", "attempt-verdict", "attempt-skipped"],
+)
+def test_rescore_refuses_judged_results(eval_module, no_network, monkeypatch, capsys,
+                                        tmp_path, extra):
+    """Re-scoring a judged file would drop verdicts and print keyword-only numbers."""
+    attempt = {"id": "j1", "run": 1, "pass": False, "score_type": "answerable",
+               "answer": GOOD_BODY["answer"], "citations": GOOD_BODY["citations"],
+               "refused": False, "escalated": False}
+    if "attempt_judge" in extra:
+        attempt["judge"] = extra["attempt_judge"]
+    body = {"repeat": 1, "results": [attempt]}
+    if "judge" in extra:
+        body["judge"] = extra["judge"]
+    results = tmp_path / "judged.json"
+    results.write_text(json.dumps(body), encoding="utf-8")
+    dataset = _write_dataset(tmp_path / "ds.json", [JUDGED])
+    out = tmp_path / "rescored.json"
+
+    code = _rescore(eval_module, monkeypatch, str(results), "--dataset", str(dataset),
+                    "--output", str(out))
+    assert code == 2
+    captured = capsys.readouterr()
+    assert "from a judged run" in captured.err and "--no-judge" in captured.err
+    assert "Overall" not in captured.out and "Total" not in captured.out
+    assert not out.exists()
+
+
+def test_rescore_of_unjudged_results_writes_judge_null(eval_module, no_network, monkeypatch,
+                                                       tmp_path):
+    results = tmp_path / "unjudged.json"
+    results.write_text(json.dumps({"repeat": 1, "judge": None, "results": [
+        {"id": "j1", "run": 1, "pass": True, "score_type": "answerable",
+         "answer": GOOD_BODY["answer"], "citations": GOOD_BODY["citations"],
+         "refused": False, "escalated": False},
+    ]}), encoding="utf-8")
+    dataset = _write_dataset(tmp_path / "ds.json", [JUDGED])
+    out = tmp_path / "rescored.json"
+    assert _rescore(eval_module, monkeypatch, str(results), "--dataset", str(dataset),
+                    "--output", str(out)) == 0
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert "judge" in saved and saved["judge"] is None
+    assert saved["results"][0]["pass"] is True and "judge" not in saved["results"][0]
+
+
 # ── The server and an unjudged eval don't need anthropic ──────────────────
 
 
