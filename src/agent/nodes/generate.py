@@ -227,39 +227,52 @@ def _split_sources_block(rest: str) -> tuple[str, str]:
     """Split the text after a leading 'Sources:' into (block, answer).
 
     The first line belongs to the block. The block then runs while lines are
-    citation lines (see _is_block_line), and ends at the first blank line or
-    the first other line. So a reply that omits the blank line after its
-    Sources block keeps its answer.
+    citation lines, and ends at the first blank line or the first other line.
+    So a reply that omits the blank line after its Sources block keeps its
+    answer.
+
+    A citation line, after an optional list bullet, starts with 'Sources:' or
+    holds only bracketed items (_is_strict_block_line). While the block has no
+    bracketed citation, a run of bulleted unbracketed 'Doc — Section' lines
+    (_is_bulleted_source_line) also continues it, if the first line was a bare
+    'Sources:' or a blank line follows the run. A run after a named source
+    that goes straight on into answer text (or the end of the reply) stays in
+    the answer: it is more likely a bulleted answer than more sources.
     """
     lines = rest.splitlines(keepends=True)
+    bare_first = not lines or not lines[0].strip()
     end = 1
-    while end < len(lines) and _is_block_line(lines[end], "".join(lines[:end])):
-        end += 1
+    while end < len(lines):
+        if _is_strict_block_line(lines[end]):
+            end += 1
+            continue
+        if _is_bulleted_source_line(lines[end]) and not _CITATION_RE.search("".join(lines[:end])):
+            if bare_first:
+                end += 1
+                continue
+            run_end = end
+            while run_end < len(lines) and _is_bulleted_source_line(lines[run_end]):
+                run_end += 1
+            if run_end < len(lines) and not lines[run_end].strip():
+                end = run_end
+                continue
+        break
     return "".join(lines[:end]), "".join(lines[end:])
 
 
-def _is_block_line(line: str, block_so_far: str) -> bool:
-    """True if line continues a Sources block.
+def _is_strict_block_line(line: str) -> bool:
+    """True for a 'Sources:' line or a line of only bracketed items (after a bullet)."""
+    core = _BULLET_RE.sub("", line.strip())
+    return bool(core) and (
+        core.startswith(_SOURCES_MARKER) or bool(_BRACKETS_ONLY_RE.fullmatch(core))
+    )
 
-    After an optional list bullet, a citation line starts with 'Sources:' or
-    holds only bracketed items. A bulleted unbracketed 'Doc — Section' line
-    also counts, but only in a list that starts below a bare 'Sources:' line
-    and has no bracketed citation; if the first line already names a source,
-    a bulleted line with a dash is more likely answer prose.
-    """
+
+def _is_bulleted_source_line(line: str) -> bool:
+    """True for a bulleted unbracketed 'Doc — Section' line."""
     text = line.strip()
     core = _BULLET_RE.sub("", text)
-    if not core:
-        return False
-    if core.startswith(_SOURCES_MARKER) or _BRACKETS_ONLY_RE.fullmatch(core):
-        return True
-    first_line = block_so_far.splitlines()[0] if block_so_far else ""
-    return (
-        core != text
-        and not first_line.strip()
-        and not _CITATION_RE.search(block_so_far)
-        and (" — " in core or " - " in core)
-    )
+    return bool(core) and core != text and (" — " in core or " - " in core)
 
 
 def _extract_citations(sources_block: str) -> list[str]:
@@ -275,7 +288,7 @@ def _extract_citations(sources_block: str) -> list[str]:
         for line in sources_block.splitlines():
             line = line.strip()
             if line and (" — " in line or " - " in line):
-                citations.append(line.lstrip("•- ").strip())
+                citations.append(line.lstrip("•-* ").strip())
 
     return [c for c in citations if not _is_placeholder(c)]
 

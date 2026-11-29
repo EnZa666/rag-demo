@@ -376,6 +376,20 @@ def test_sources_first_dash_answer_after_named_source_is_not_a_citation(first_li
     assert _parse_with_format(f"{first_line}\n{answer}")[0] == answer
 
 
+@pytest.mark.parametrize(
+    "bullets",
+    ["- Billing FAQ — Refunds", "- Billing FAQ — Refunds\n* Pricing Tiers - Changing Plans"],
+)
+def test_sources_first_named_line_then_bulleted_sources_then_blank_line(bullets):
+    raw = f"Sources: Returns Policy — Returns\n{bullets}\n\nWithin 30 days."
+    answer, citations, fmt = _parse_with_format(raw)
+    assert answer == "Within 30 days."
+    assert citations == ["Returns Policy — Returns"] + [
+        b[2:] for b in bullets.splitlines()
+    ]
+    assert fmt == "sources_first"
+
+
 def test_sources_first_comma_separated_bracket_line_is_a_citation_line():
     raw = "Sources:\n[refund-policy — Returns], [billing-faq — Refunds]\nWithin 30 days."
     assert _parse_with_format(raw) == (
