@@ -8,6 +8,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from src.agent.state import AgentState
+from src.agent.stream_events import STAGE_GENERATING, emit
 from src.config import AppConfig
 
 # Shared by every corpus prompt. The judged eval showed answers that were
@@ -122,6 +123,8 @@ def make_generate_node(
     llm: BaseChatModel,
 ) -> Callable[[AgentState], dict]:
     def generate(state: AgentState) -> dict:
+        # Progress event for streamed /ws turns; dropped under ainvoke/invoke.
+        emit({"stage": STAGE_GENERATING})
         chunks = state["retrieved_chunks"]
         context_parts = []
         for chunk in chunks:

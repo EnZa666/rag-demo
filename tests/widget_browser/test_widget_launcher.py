@@ -185,6 +185,7 @@ def test_launcher_opens_compact_panel_and_question_gets_answer_with_citations(
             "query": "What is the refund policy for annual subscriptions?",
             "corpus_id": "customer_support",
             "transcript": "User: What is the refund policy for annual subscriptions?\n",
+            "stream": True,
         }
     ]
 

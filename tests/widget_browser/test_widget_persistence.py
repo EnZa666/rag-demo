@@ -211,6 +211,7 @@ def test_persistence_state_corpus_and_messages_come_back_on_next_page(page, serv
         "transcript": "User: How do I request parental leave?\n"
                       "Assistant: Answer to How do I request parental leave?\n"
                       "User: And adoption leave?\n",
+        "stream": True,
     }
 
 
@@ -259,7 +260,7 @@ def test_persistence_switching_corpus_clears_messages_and_transcript(page, serve
     assert (saved["messages"], saved["transcript"], saved["corpus"]) == ("[]", "", "internal_it")
 
     ask(page, "q2")
-    assert api.sent[-1] == {"query": "q2", "corpus_id": "internal_it", "transcript": "User: q2\n"}
+    assert api.sent[-1] == {"query": "q2", "corpus_id": "internal_it", "transcript": "User: q2\n", "stream": True}
 
     page.goto(second_page(page, server_url))
     wait_for_widget(page)
@@ -421,4 +422,4 @@ def test_persistence_corpus_switch_waits_for_a_pending_answer(page, server_url):
     assert conversation(page) == []
     api.auto = True
     ask(page, "q2")
-    assert api.sent[-1] == {"query": "q2", "corpus_id": "hr_portal", "transcript": "User: q2\n"}
+    assert api.sent[-1] == {"query": "q2", "corpus_id": "hr_portal", "transcript": "User: q2\n", "stream": True}

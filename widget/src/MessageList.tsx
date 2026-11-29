@@ -1,10 +1,12 @@
 // The message list: greeting, starter questions, the conversation and the
-// "Thinking" bubble while an answer is on its way.
+// "Thinking" bubble while an answer is on its way (with the progress step's
+// text once a streamed turn reports one).
 import { useMemo, type RefObject } from 'react';
 import { renderAnswer } from './answer';
 import { STARTERS } from './starters';
 import type { CorpusId } from './store';
-import type { ChatMessage } from './useChat';
+import type { ProgressStage } from './connection';
+import { PROGRESS_TEXT, type ChatMessage } from './useChat';
 
 function Message({ message }: { message: ChatMessage }) {
   const { role, content, citations, refusal, escalated } = message;
@@ -44,7 +46,7 @@ function Starters({ corpus, hidden, onAsk }: {
 }
 
 export function MessageList({
-  listRef, greeting, corpus, startersHidden, messages, thinking, onAsk,
+  listRef, greeting, corpus, startersHidden, messages, thinking, progress, onAsk,
 }: {
   listRef: RefObject<HTMLDivElement | null>;
   greeting: string;
@@ -52,6 +54,7 @@ export function MessageList({
   startersHidden: boolean;
   messages: ChatMessage[];
   thinking: boolean;
+  progress: ProgressStage | null;
   onAsk(question: string): void;
 }) {
   return (
@@ -63,7 +66,9 @@ export function MessageList({
       {messages.map(m => <Message key={m.id} message={m} />)}
       {thinking && (
         <div className="message assistant">
-          <div className="bubble thinking">Thinking</div>
+          {progress === null
+            ? <div className="bubble thinking">Thinking</div>
+            : <div className="bubble thinking progress">{PROGRESS_TEXT[progress]}</div>}
         </div>
       )}
     </div>

@@ -20,17 +20,25 @@ export const STATUS_RETRYING = 'Can’t reach support — retrying…';
 export const STATUS_UNAVAILABLE = 'Chat is unavailable on this site.';
 export const STATUS_ERROR = 'Connection error';
 
-/** What the widget sends: one question with its corpus and transcript. */
+/**
+ * What the widget sends: one question with its corpus and transcript.
+ * `stream: true` asks /ws for progress events before the answer (PER-51).
+ */
 export interface OutgoingMessage {
   query: string;
   corpus_id: string;
   transcript: string;
+  stream: true;
 }
 
+/** A progress step of a streamed turn (`{"type": "status", "stage": …}`). */
+export type ProgressStage = 'retrieving' | 'generating';
+const PROGRESS_STAGES: readonly unknown[] = ['retrieving', 'generating'] satisfies ProgressStage[];
+
 /**
- * A server message. One without a `type` field is the answer (PER-47 builds
- * on that); today every message is handled as the answer. Fields are as the
- * server sent them, unchecked: the UI converts them.
+ * The answer: a `{"type": "final"}` message, or a message with no `type`
+ * field (an older server, or a client that did not ask to stream). Fields are
+ * as the server sent them, unchecked: the UI converts them.
  */
 export interface AnswerMessage {
   type?: unknown;
@@ -43,6 +51,8 @@ export interface AnswerMessage {
 export interface ConnectionCallbacks {
   /** An answer arrived for the pending message (which is now cleared). */
   onAnswer(answer: AnswerMessage): void;
+  /** The server reached a step of the pending message; it is still pending. */
+  onProgress(stage: ProgressStage): void;
   /** Status line text; `ok` false shows it as an error. */
   onStatus(text: string, ok: boolean): void;
   /** A socket opened (true) or went away (false): only then can a message be sent. */
@@ -76,7 +86,7 @@ export interface Connection {
 }
 
 export function createConnection({ apiUrl, sessionId, isActive, callbacks }: ConnectionOptions): Connection {
-  const { onAnswer, onStatus, onConnectedChange, onPendingReturned, onUnreadableMessage } = callbacks;
+  const { onAnswer, onProgress, onStatus, onConnectedChange, onPendingReturned, onUnreadableMessage } = callbacks;
   const setStatus = (text: string, ok = true): void => onStatus(text, ok);
 
   let ws: WebSocket | null = null;
@@ -237,6 +247,15 @@ export function createConnection({ apiUrl, sessionId, isActive, callbacks }: Con
         onUnreadableMessage();
         return;
       }
+      const type = typeof data === 'object' && 'type' in data ? data.type : undefined;
+      if (type === 'status') {
+        const stage = (data as { stage?: unknown }).stage;
+        if (pending && PROGRESS_STAGES.includes(stage)) onProgress(stage as ProgressStage);
+        return;
+      }
+      // Any other typed event is a preview a later step of the stream adds;
+      // only `final` (or no `type`) answers the pending message.
+      if (type !== undefined && type !== 'final') return;
       pending = null;
       failures = 0;
       expiredResends = 0;

@@ -41,7 +41,8 @@ from starlette.requests import Request
 from psycopg_pool import AsyncConnectionPool
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
-from src.agent.graph import ainvoke_graph, build_graph, invoke_graph
+from src.agent.graph import ainvoke_graph, astream_graph, build_graph, invoke_graph
+from src.agent.stream_events import STAGE_GENERATING, STAGE_RETRIEVING
 from src.api import session_token
 from src.api.auth import (
     WS_BEARER_SUBPROTOCOL,
@@ -363,26 +364,68 @@ async def websocket_chat(websocket: WebSocket, session_id: str):
                 await websocket.close(code=WS_CLOSE_TOKEN_EXPIRED, reason="token expired")
                 return
             agent_input = adapter.normalise(data)
+            if isinstance(data, dict) and data.get("stream") is True:
+                await _ws_streamed_turn(websocket, graph, agent_input, config)
+                continue
             try:
                 state = await ainvoke_graph(graph, agent_input, app_config=config)
-                await websocket.send_json(
-                    {
-                        "answer": state.get("answer") or "",
-                        "citations": state.get("citations", []),
-                        "refusal": bool(state.get("refusal_triggered")),
-                        "escalated": bool(state.get("escalation_flag")),
-                        "request_id": state.get("request_id", ""),
-                    }
-                )
+                await websocket.send_json(_ws_reply(state))
             except Exception as exc:
                 # Log the full exception server-side only, as /health does: the
                 # error text can expose internals to an untrusted browser client.
                 logger.exception("WebSocket graph error: %s", exc)
-                await websocket.send_json(
-                    {"answer": WS_ERROR_ANSWER, "citations": [], "refusal": False, "escalated": False, "request_id": ""}
-                )
+                await websocket.send_json(_ws_error_reply())
     except WebSocketDisconnect:
         pass
+
+
+def _ws_reply(state: dict[str, Any]) -> dict[str, Any]:
+    """The answer message for one turn: today's /ws shape, with no `type`."""
+    return {
+        "answer": state.get("answer") or "",
+        "citations": state.get("citations", []),
+        "refusal": bool(state.get("refusal_triggered")),
+        "escalated": bool(state.get("escalation_flag")),
+        "request_id": state.get("request_id", ""),
+    }
+
+
+def _ws_error_reply() -> dict[str, Any]:
+    return {"answer": WS_ERROR_ANSWER, "citations": [], "refusal": False, "escalated": False, "request_id": ""}
+
+
+def _ws_stream_event(event: Any) -> dict[str, Any] | None:
+    """Map a node's custom stream event to a /ws message, or None to drop it."""
+    if isinstance(event, dict) and event.get("stage") in (STAGE_RETRIEVING, STAGE_GENERATING):
+        return {"type": "status", "stage": event["stage"]}
+    return None
+
+
+async def _ws_streamed_turn(websocket: WebSocket, graph: Any, agent_input: AgentInput, config: Any) -> None:
+    """One `stream: true` turn: forward progress events, then exactly one `final`.
+
+    `final` is built from the last `values` state, as the non-stream reply is
+    built from the `ainvoke` result. A graph error ends the turn with a `final`
+    carrying the generic answer (never the exception text); the socket stays open.
+    """
+    final_state: dict[str, Any] | None = None
+    try:
+        async for mode, chunk in astream_graph(graph, agent_input, app_config=config):
+            if mode == "custom":
+                message = _ws_stream_event(chunk)
+                if message is not None:
+                    await websocket.send_json(message)
+            elif mode == "values":
+                final_state = chunk
+        if final_state is None:
+            raise RuntimeError("graph stream ended without a state")
+        reply = _ws_reply(final_state)
+    except WebSocketDisconnect:
+        raise
+    except Exception as exc:
+        logger.exception("WebSocket graph error: %s", exc)
+        reply = _ws_error_reply()
+    await websocket.send_json({"type": "final", **reply})
 
 
 @app.post("/admin/upload")

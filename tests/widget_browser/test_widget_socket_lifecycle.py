@@ -97,7 +97,7 @@ def test_reopening_reconnects_and_the_next_question_goes_out(page, server_url, w
     w.submit("q2")
     assert w.last().sent == [
         {"query": "q2", "corpus_id": "customer_support",
-         "transcript": "User: q1\nAssistant: a1\nUser: q2\n"},
+         "transcript": "User: q1\nAssistant: a1\nUser: q2\n", "stream": True},
     ]
 
 
