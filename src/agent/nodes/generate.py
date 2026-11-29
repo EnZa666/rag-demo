@@ -243,7 +243,9 @@ def _is_block_line(line: str, block_so_far: str) -> bool:
 
     After an optional list bullet, a citation line starts with 'Sources:' or
     holds only bracketed items. A bulleted unbracketed 'Doc — Section' line
-    also counts, but only while the block has no bracketed citation yet.
+    also counts, but only in a list that starts below a bare 'Sources:' line
+    and has no bracketed citation; if the first line already names a source,
+    a bulleted line with a dash is more likely answer prose.
     """
     text = line.strip()
     core = _BULLET_RE.sub("", text)
@@ -251,8 +253,10 @@ def _is_block_line(line: str, block_so_far: str) -> bool:
         return False
     if core.startswith(_SOURCES_MARKER) or _BRACKETS_ONLY_RE.fullmatch(core):
         return True
+    first_line = block_so_far.splitlines()[0] if block_so_far else ""
     return (
         core != text
+        and not first_line.strip()
         and not _CITATION_RE.search(block_so_far)
         and (" — " in core or " - " in core)
     )

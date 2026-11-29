@@ -358,6 +358,24 @@ def test_sources_first_bulleted_answer_after_bracketed_block_is_not_a_citation()
     assert answer == "- Monthly plans — no refund\n- Annual plans — prorated"
 
 
+@pytest.mark.parametrize(
+    "first_line",
+    ["Sources: Returns Policy — Returns", "Sources: [refund-policy — Returns]"],
+)
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "- Monthly plans — no refund\n- Annual plans — prorated",
+        "* **Monthly plans** - no refund",
+        "Monthly plans — no refund.",
+    ],
+)
+def test_sources_first_dash_answer_after_named_source_is_not_a_citation(first_line, answer):
+    _, citations, _ = _parse_with_format(f"{first_line}\n{answer}")
+    assert len(citations) == 1
+    assert _parse_with_format(f"{first_line}\n{answer}")[0] == answer
+
+
 def test_sources_first_comma_separated_bracket_line_is_a_citation_line():
     raw = "Sources:\n[refund-policy — Returns], [billing-faq — Refunds]\nWithin 30 days."
     assert _parse_with_format(raw) == (
