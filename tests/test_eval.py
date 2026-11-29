@@ -445,10 +445,10 @@ def test_default_dataset_is_v3(eval_module):
     assert eval_module.DEFAULT_DATASET_PATH == _REPO_ROOT / "data" / "eval" / "eval_dataset_v3.json"
     assert eval_module.resolve_dataset_path(None) == eval_module.DEFAULT_DATASET_PATH
     loaded = eval_module.load_dataset()
-    assert loaded.version == "3.2"
+    assert loaded.version == "3.3"
     assert len(loaded.items) == 28
     assert loaded.describe() == {
-        "path": "data/eval/eval_dataset_v3.json", "version": "3.2", "cases": 28,
+        "path": "data/eval/eval_dataset_v3.json", "version": "3.3", "cases": 28,
     }
 
 
@@ -456,7 +456,7 @@ def test_main_runs_v3_by_default(eval_module, ok_transport, monkeypatch, capsys)
     _run(eval_module, monkeypatch, "--rate", "0")
     assert len(ok_transport) == 28
     out = capsys.readouterr().out
-    assert "Dataset: data/eval/eval_dataset_v3.json (version 3.2, 28 cases)" in out
+    assert "Dataset: data/eval/eval_dataset_v3.json (version 3.3, 28 cases)" in out
 
 
 def test_dataset_flag_loads_another_file(eval_module, ok_transport, monkeypatch, capsys, tmp_path):
@@ -528,7 +528,7 @@ def test_results_file_records_dataset(eval_module, ok_transport, monkeypatch, tm
     _run(eval_module, monkeypatch, "--rate", "0", "--output", str(out))
     saved = json.loads(out.read_text(encoding="utf-8"))
     assert saved["dataset"] == {
-        "path": "data/eval/eval_dataset_v3.json", "version": "3.2", "cases": 28,
+        "path": "data/eval/eval_dataset_v3.json", "version": "3.3", "cases": 28,
     }
     assert len(saved["results"]) == 28
     assert {r["id"] for r in saved["results"]} == {
@@ -1014,6 +1014,32 @@ def test_it_04_expected_citation_docs_drop_data_classification_guide(eval_module
     assert _v3_case(eval_module, "it-04")["expected_citation_docs"] == [
         "it-approved-software-list", "it-backup-recovery-policy",
     ]
+
+
+def test_it_04_gold_answer_lists_only_approved_storage(eval_module):
+    """PER-43 (v3.3): the Restricted-data rule is not part of it-04's answer."""
+    case = _v3_case(eval_module, "it-04")
+    gold = case["gold_answer"]
+    for name in ("Google Drive", "Notion", "GitHub", "Personal cloud storage is not approved"):
+        assert name in gold
+    for name in ("Supabase", "1Password", "Restricted"):
+        assert name not in gold
+    assert case["expected_sections"] == [
+        "it-approved-software-list — File Storage",
+        "it-backup-recovery-policy — Laptop Data",
+    ]
+    assert case["expected_answer_contains"] == [
+        "Google Drive", "Notion", "GitHub", "personal cloud storage",
+    ]
+
+
+def test_v3_3_changelog_records_why_it_04_was_trimmed():
+    data = json.loads((_REPO_ROOT / "data" / "eval" / "eval_dataset_v3.json").read_text(encoding="utf-8"))
+    assert data["version"] == "3.3"
+    entry = data["changelog"]["it-04 (v3.3)"]
+    assert "PER-43" in entry
+    assert "Supabase" in entry and "1Password" in entry
+    assert "not a way to raise the score" in entry
 
 
 # ── --rescore: score a saved results file again, offline (PER-34) ─────────
