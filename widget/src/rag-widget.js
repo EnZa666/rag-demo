@@ -12,8 +12,8 @@
 // page. A closed widget makes no API calls: it connects on first open.
 // See docs/floating-widget/spec.md.
 
-import { marked } from './vendor/marked.esm.js';
-import DOMPurify from './vendor/purify.es.js';
+import { marked } from 'marked';
+import DOMPurify from 'dompurify';
 
 const ROOT_ID = 'rag-widget-root';
 // Constant SVG markup for the launcher, never user data.
@@ -248,7 +248,9 @@ function start(settings) {
 
   const css = document.createElement('link');
   css.rel = 'stylesheet';
-  css.href = new URL('./rag-widget.css', import.meta.url).href;
+  // @vite-ignore keeps this a runtime URL next to the served bundle; without it
+  // Vite would inline the stylesheet as a data: URL, which strict CSPs block.
+  css.href = new URL(/* @vite-ignore */ './rag-widget.css', import.meta.url).href;
   shadow.appendChild(css);
 
   const root = el('div', 'rw');

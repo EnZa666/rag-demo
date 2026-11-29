@@ -24,7 +24,7 @@ How it works:
 | Embeddings | Skylark Embedding Vision, 1024 dimensions, via BytePlus Ark |
 | Vector store and checkpoints | Supabase pgvector (PostgreSQL) |
 | API server | FastAPI, HTTP and WebSocket |
-| Chat UI | Embeddable widget: ES module, Shadow DOM, vendored marked and DOMPurify |
+| Chat UI | Embeddable widget: ES module, Shadow DOM, marked and DOMPurify, built with Vite |
 | Escalation | Slack incoming webhook |
 | Corpus | 45 Markdown documents |
 
@@ -59,7 +59,10 @@ The commands are for bash or zsh. On Windows, use Git Bash or WSL.
 git clone https://github.com/EnZa666/rag-demo.git
 cd rag-demo
 uv sync
+cd widget && npm ci && npm run build && cd ..   # Node 26 LTS: builds the widget into static/widget/
 ```
+
+The widget bundle is built from `widget/` and is not committed. Without a build, `/widget/*` returns 404. Rebuild after changing anything in `widget/`.
 
 **2. Configure.** Copy the example file and fill in the values. [Configuration](#configuration) lists every variable.
 
@@ -198,11 +201,12 @@ Set the environment variables from [Configuration](#configuration) on the servic
 ### Tests
 
 ```bash
+(cd widget && npm ci && npm run build)                    # the widget bundle the tests load
 uv run --frozen --extra dev playwright install chromium   # once: the browser for tests/widget_browser
 uv run --frozen --extra dev pytest -q
 ```
 
-The tests need no `.env` and no network: they stub Supabase, Ark and Slack. `tests/widget_browser/` drives the real widget in headless Chromium against a local server. CI (`.github/workflows/ci.yml`) runs the same two commands on every pull request and on pushes to `master`.
+The tests need no `.env` and no network: they stub Supabase, Ark and Slack. `tests/widget_browser/` drives the built widget in headless Chromium against a local server, so build it first. CI (`.github/workflows/ci.yml`) runs the same commands on every pull request and on pushes to `master`, plus `tsc --noEmit` in `widget/` and a check that the gzipped `rag-widget.js` stays at or under 90 KB.
 
 ### Eval
 
@@ -354,7 +358,9 @@ src/
 
 static/
 ├── sample.html               # Sample host page served at /
-└── widget/                   # Embeddable chat widget (served at /widget/)
+└── widget/                   # Widget build output, git-ignored (served at /widget/)
+
+widget/                       # Chat widget source, built by Vite (npm run build)
 
 config/config.yaml            # Runtime config (no secrets)
 .env.example                  # Every environment variable, with how to get it
@@ -399,7 +405,7 @@ To point the pipeline at your own documents:
 2. In `config/config.yaml`, add `<your_corpus_id>` to `corpus.ids` and its folder to `corpus.paths`.
 3. Add a system prompt for it to `_SYSTEM_TEMPLATES` in `src/agent/nodes/generate.py`.
 4. Add it to the `--corpus-id` choices in `scripts/ingest.py`.
-5. Add the corpus button and starter questions to `CORPORA` and `STARTERS` in `static/widget/rag-widget.js`.
+5. Add the corpus button and starter questions to `CORPORA` and `STARTERS` in `widget/src/rag-widget.js`, then rebuild the widget.
 6. Run `uv run python scripts/ingest.py --corpus-id <your_corpus_id>`.
 
 The routing, refusal and escalation logic needs no changes. To swap the LLM or embedding model, edit `config/config.yaml`; its header lists the supported providers (OpenAI-compatible, Anthropic, Google GenAI, Ollama) and the package and key each needs. Changing the embedding model or dimension means recreating the `chunks` table and ingesting again.
@@ -411,7 +417,7 @@ The routing, refusal and escalation logic needs no changes. To swap the LLM or e
 Contributions are welcome. Please open an issue before a pull request so the change can be discussed first.
 
 1. Fork the repository and create a branch from `master`.
-2. Install dependencies with `uv sync --extra dev`, and the test browser with `uv run --frozen --extra dev playwright install chromium`.
+2. Install dependencies with `uv sync --extra dev`, build the widget with `cd widget && npm ci && npm run build` (Node 26 LTS), and install the test browser with `uv run --frozen --extra dev playwright install chromium`.
 3. Make your change, and add or update tests.
 4. Run the tests: `uv run --frozen --extra dev pytest -q`. If your change affects answers, also run the [eval](#eval) against your own stack.
 5. Open a pull request that says what changed and why.

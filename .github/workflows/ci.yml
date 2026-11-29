@@ -26,6 +26,34 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
 
+      # The widget bundle (static/widget/) is built from widget/, not committed
+      # (PER-48). Keep the Node version in step with widget/package.json
+      # "engines" and the Dockerfile's widget stage.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: widget/package-lock.json
+
+      - name: Install widget dependencies
+        working-directory: widget
+        run: npm ci
+
+      - name: Type-check widget
+        working-directory: widget
+        run: npx tsc --noEmit
+
+      - name: Build widget
+        working-directory: widget
+        run: npm run build
+
+      # Budget from the PER-46 spec: rag-widget.js at most 90 KB gzipped.
+      - name: Check widget bundle size
+        run: |
+          size=$(gzip -9 -c static/widget/rag-widget.js | wc -c)
+          echo "rag-widget.js gzipped: ${size} bytes (limit 92160)"
+          test "$size" -le 92160
+
       # Installs the interpreter pinned in .python-version (satisfies requires-python).
       - name: Install Python
         run: uv python install

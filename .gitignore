@@ -28,3 +28,7 @@ secrets/
 
 # Eval output
 eval_results.json
+
+# Widget build output (widget/: npm run build) and its dependencies
+/static/widget/
+node_modules/
