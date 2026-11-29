@@ -163,7 +163,9 @@ try {
         Stop-Deploy "no valid project ('$Project'). Pass -Project <PROJECT_ID> or run 'gcloud config set project <PROJECT_ID>'."
     }
     $env:CLOUDSDK_CORE_PROJECT = $Project   # this process only
-    $Image = "$Region-docker.pkg.dev/$Project/rag-demo/app"
+    # The registry is fixed by cloudbuild.yaml (us-central1), whatever -Region
+    # the service runs in; the two must name the same image.
+    $Image = "us-central1-docker.pkg.dev/$Project/rag-demo/app"
     $script:RevisionBefore = Get-ServiceRevision
     if ($script:RevisionBefore -eq "") {
         Stop-Deploy "could not read the current revision of service '$Service' in $Region."

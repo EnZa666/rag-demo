@@ -411,3 +411,19 @@ def test_full_run_deploys_this_builds_digest(env):
     assert OLD_DIGEST not in _output(proc)
     assert f"{OLD_REV} -> {NEW_REV} (100% of traffic)" in proc.stdout
     assert "retrieval.top_k 12" in proc.stdout
+
+
+def test_other_region_still_finds_this_builds_image(env):
+    """The registry host comes from cloudbuild.yaml (us-central1), not -Region."""
+    env.health.commit = env.head
+    proc = env.run("-Region", "europe-west1")
+    assert proc.returncode == 0, _output(proc)
+    deploys = [c for c in env.calls() if c[:2] == ["run", "deploy"]]
+    assert deploys == [["run", "deploy", "rag-demo", "--region", "europe-west1",
+                        "--image", f"{IMAGE}@{NEW_DIGEST}", "--quiet"]]
+
+
+def test_script_and_cloudbuild_name_the_same_image():
+    pushed = "us-central1-docker.pkg.dev/$PROJECT_ID/rag-demo/app:latest"
+    assert pushed in (REPO / "cloudbuild.yaml").read_text(encoding="utf-8")
+    assert '"us-central1-docker.pkg.dev/$Project/rag-demo/app"' in SCRIPT.read_text(encoding="utf-8")
