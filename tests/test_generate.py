@@ -183,3 +183,158 @@ def test_every_corpus_prompt_carries_the_undocumented_action_rule(corpus_id, app
     system_prompt = mock_llm.invoke.call_args.args[0][0].content
     assert "Actions the passages don't cover" in system_prompt
     assert "Never present a different action" in system_prompt
+
+
+# --- Sources first (PER-52, AC-7) ---
+
+import logging
+
+from src.agent.nodes.generate import _parse_with_format
+
+
+@pytest.mark.parametrize("corpus_id", sorted(_SYSTEM_TEMPLATES))
+def test_every_corpus_prompt_asks_for_sources_first(corpus_id):
+    prompt = _SYSTEM_TEMPLATES[corpus_id]
+    assert "begin your response with a Sources block" in prompt
+    assert "Then write one blank line, then your answer" in prompt
+    assert prompt.rstrip().endswith("write only: Sources:")
+    assert "end your response with a Sources block" not in prompt
+    # The answer rules are unchanged and still come before the format rules.
+    assert _ANSWER_RULES in prompt
+    assert prompt.index(_ANSWER_RULES) < prompt.index("Response format")
+
+
+def test_sources_first_reply():
+    raw = (
+        "Sources: [refund-policy — Returns]\n"
+        "[billing-faq — Refunds]\n\n"
+        "Returns are accepted within 30 days."
+    )
+    assert _parse_with_format(raw) == (
+        "Returns are accepted within 30 days.",
+        ["refund-policy — Returns", "billing-faq — Refunds"],
+        "sources_first",
+    )
+
+
+def test_sources_first_one_sources_line_per_citation():
+    raw = (
+        "\n  Sources: [refund-policy — Returns]\n"
+        "Sources: [billing-faq — Refunds]\n"
+        "   \n"
+        "Answer line one.\n\nAnswer line two."
+    )
+    answer, citations, fmt = _parse_with_format(raw)
+    assert answer == "Answer line one.\n\nAnswer line two."
+    assert citations == ["refund-policy — Returns", "billing-faq — Refunds"]
+    assert fmt == "sources_first"
+
+
+def test_sources_first_with_crlf_line_endings():
+    raw = "Sources: [refund-policy — Returns]\r\n\r\nReturns are accepted."
+    answer, citations, fmt = _parse_with_format(raw)
+    assert answer == "Returns are accepted."
+    assert citations == ["refund-policy — Returns"]
+    assert fmt == "sources_first"
+
+
+def test_sources_first_citations_only_come_from_the_block():
+    raw = "Sources: [refund-policy — Returns]\n\nSee [the portal] for details."
+    answer, citations, _ = _parse_with_format(raw)
+    assert citations == ["refund-policy — Returns"]
+    assert answer == "See [the portal] for details."
+
+
+def test_sources_first_drops_placeholders():
+    raw = "Sources: [refund-policy — Returns]\n[none — no other passages]\n\nAnswer."
+    assert _parse_with_format(raw)[1] == ["refund-policy — Returns"]
+
+
+def test_sources_first_only_placeholders_is_a_refusal():
+    raw = "Sources: (none — no relevant passages)\n\nI can't find that in the documentation."
+    answer, citations, fmt = _parse_with_format(raw)
+    assert citations == []
+    assert fmt == "empty_sources"
+
+
+@pytest.mark.parametrize("raw", ["Sources:", "Sources:\n", "  Sources:  \n\n  "])
+def test_sources_alone_is_empty_sources(raw):
+    assert _parse_with_format(raw) == ("", [], "empty_sources")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "Sources: [refund-policy — Returns]",  # no blank line, no answer
+        "Sources: [refund-policy — Returns]\n\n   \n",  # blank answer
+        "Sources: [refund-policy — Returns]\n\nSources: [billing-faq — Refunds]",
+    ],
+)
+def test_sources_first_empty_answer_has_no_citations(raw):
+    answer, citations, fmt = _parse_with_format(raw)
+    assert answer == ""
+    assert citations == []
+    assert fmt == "empty_sources"
+
+
+def test_sources_first_drops_trailing_sources_block():
+    raw = (
+        "Sources: [refund-policy — Returns]\n\n"
+        "Returns are accepted within 30 days.\n\n"
+        "Sources: [refund-policy — Returns]\n[billing-faq — Refunds]\nExtra text."
+    )
+    answer, citations, fmt = _parse_with_format(raw)
+    assert answer == "Returns are accepted within 30 days."
+    assert citations == ["refund-policy — Returns"]
+    assert fmt == "sources_first"
+
+
+def test_sources_first_keeps_sources_word_inside_a_line():
+    raw = "Sources: [hr-handbook — Leave]\n\nAsk HR. Other Sources: are not listed."
+    answer, _, _ = _parse_with_format(raw)
+    assert answer == "Ask HR. Other Sources: are not listed."
+
+
+def test_sources_last_reply_parses_as_before():
+    raw = "Returns are accepted within 30 days.\n\nSources: [refund-policy — Returns]"
+    assert _parse_with_format(raw) == (
+        "Returns are accepted within 30 days.",
+        ["refund-policy — Returns"],
+        "sources_last",
+    )
+
+
+def test_reply_without_sources_is_sources_last_with_no_citations():
+    assert _parse_with_format("Just an answer.") == ("Just an answer.", [], "sources_last")
+
+
+def test_sources_last_empty_answer_has_no_citations():
+    assert _parse_with_format("   ") == ("", [], "sources_last")
+
+
+def test_parse_response_returns_answer_and_citations_only():
+    raw = "Sources: [refund-policy — Returns]\n\nReturns are accepted."
+    assert _parse_response(raw) == ("Returns are accepted.", ["refund-policy — Returns"])
+
+
+@pytest.mark.parametrize(
+    "content, fmt",
+    [
+        ("Sources: [Returns Policy — Returns]\n\nWithin 30 days.", "sources_first"),
+        ("Within 30 days.\nSources: [Returns Policy — Returns]", "sources_last"),
+        ("Sources:", "empty_sources"),
+    ],
+)
+def test_generate_node_logs_format_once(app_config, mock_llm, caplog, content, fmt):
+    mock_llm.invoke.return_value.content = content
+    node = make_generate_node(app_config, llm=mock_llm)
+    with caplog.at_level(logging.INFO, logger="src.agent.nodes.generate"):
+        node(_state_with_chunks())
+    lines = [r.getMessage() for r in caplog.records if r.name == "src.agent.nodes.generate"]
+    assert lines == [f"generate format={fmt}"]
+
+
+def test_generate_node_empty_sources_gives_no_citations(app_config, mock_llm):
+    mock_llm.invoke.return_value.content = "Sources:"
+    node = make_generate_node(app_config, llm=mock_llm)
+    assert node(_state_with_chunks()) == {"answer": "", "citations": []}

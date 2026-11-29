@@ -1,6 +1,7 @@
 """generate node — builds answer + citations from retrieved chunks."""
 from __future__ import annotations
 
+import logging
 import re
 from typing import Callable
 
@@ -10,6 +11,8 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from src.agent.state import AgentState
 from src.agent.stream_events import STAGE_GENERATING, emit
 from src.config import AppConfig
+
+logger = logging.getLogger(__name__)
 
 # Shared by every corpus prompt. The judged eval showed answers that were
 # right but stopped at the headline: the model used the best-matching passage
@@ -58,6 +61,20 @@ _ANSWER_RULES = (
     "not summarise related passages.\n\n"
 )
 
+# PER-52: the model writes its Sources block first, so a streamed turn can
+# show source chips (or refuse) before any answer text. Only these closing
+# instructions changed; _ANSWER_RULES did not.
+_SOURCES_FIRST_INSTRUCTIONS = (
+    "Response format: you MUST begin your response with a Sources block, "
+    "before any other text. If you used ANY information from the passages "
+    "(even partially), cite every passage you drew on, one per line, in this "
+    "exact format:\n"
+    "Sources: [Document Title — Section Name]\n"
+    "Then write one blank line, then your answer. Do not repeat the Sources "
+    "block after the answer.\n"
+    "If the passages contain NO relevant information at all, write only: Sources:"
+)
+
 _SYSTEM_TEMPLATES: dict[str, str] = {
     "customer_support": (
         "You are a helpful customer support agent for Meridian Labs, a project "
@@ -66,11 +83,7 @@ _SYSTEM_TEMPLATES: dict[str, str] = {
         "answer, say so and do not invent information.\n\n"
         "{context}\n\n"
         + _ANSWER_RULES
-        + "You MUST end your response with a Sources block. "
-        "If you used ANY information from the passages (even partially), "
-        "cite every passage you drew on, one per line, in this exact format:\n"
-        "Sources: [Document Title — Section Name]\n"
-        "If the passages contain NO relevant information at all, write only: Sources:"
+        + _SOURCES_FIRST_INSTRUCTIONS
     ),
     "hr_portal": (
         "You are an HR assistant for Meridian Labs. Answer questions about "
@@ -78,11 +91,7 @@ _SYSTEM_TEMPLATES: dict[str, str] = {
         "passages provided below. Do not invent policy details.\n\n"
         "{context}\n\n"
         + _ANSWER_RULES
-        + "You MUST end your response with a Sources block. "
-        "If you used ANY information from the passages (even partially), "
-        "cite every passage you drew on, one per line, in this exact format:\n"
-        "Sources: [Document Title — Section Name]\n"
-        "If the passages contain NO relevant information at all, write only: Sources:"
+        + _SOURCES_FIRST_INSTRUCTIONS
     ),
     "internal_it": (
         "You are an IT help desk assistant for Meridian Labs. Answer questions "
@@ -90,16 +99,23 @@ _SYSTEM_TEMPLATES: dict[str, str] = {
         "document passages provided below. Do not invent technical details.\n\n"
         "{context}\n\n"
         + _ANSWER_RULES
-        + "You MUST end your response with a Sources block. "
-        "If you used ANY information from the passages (even partially), "
-        "cite every passage you drew on, one per line, in this exact format:\n"
-        "Sources: [Document Title — Section Name]\n"
-        "If the passages contain NO relevant information at all, write only: Sources:"
+        + _SOURCES_FIRST_INSTRUCTIONS
     ),
 }
 _DEFAULT_SYSTEM = _SYSTEM_TEMPLATES["customer_support"]
 
 _CITATION_RE = re.compile(r"\[([^\]]+)\]")
+
+_SOURCES_MARKER = "Sources:"
+# End of a sources-first block: the first blank (or whitespace-only) line.
+_BLANK_LINE_RE = re.compile(r"\n[ \t]*\r?\n")
+# A Sources block the model repeats after a sources-first answer.
+_TRAILING_SOURCES_RE = re.compile(r"^[ \t]*Sources:", re.MULTILINE)
+
+# Values of the per-turn "generate format=..." log line (PER-52).
+FORMAT_SOURCES_FIRST = "sources_first"
+FORMAT_SOURCES_LAST = "sources_last"
+FORMAT_EMPTY_SOURCES = "empty_sources"
 
 # Markers a model writes in the Sources block when it used no passage, such as
 # "(none — no relevant passages)" or "[N/A]". They are not citations: counting
@@ -151,21 +167,68 @@ def make_generate_node(
         else:
             raw = str(content)
 
-        answer, citations = _parse_response(raw)
+        answer, citations, fmt = _parse_with_format(raw)
+        logger.info("generate format=%s", fmt)
         return {"answer": answer, "citations": citations}
 
     return generate
 
 
 def _parse_response(raw: str) -> tuple[str, list[str]]:
+    """Split a model reply into (answer, citations); see _parse_with_format."""
+    answer, citations, _ = _parse_with_format(raw)
+    return answer, citations
+
+
+def _parse_with_format(raw: str) -> tuple[str, list[str], str]:
+    """Split a model reply into (answer, citations, format).
+
+    Sources-first (the reply, after leading whitespace, starts with
+    'Sources:'): the Sources block runs to the first blank line and its
+    citations are the bracketed items in it. The answer is the rest, with any
+    later line starting with 'Sources:' dropped together with everything after
+    it. Otherwise (sources last, as before PER-52): split on the FIRST
+    'Sources:' and collect all citations after it.
+
+    Placeholders are never citations, and an empty answer gives no citations,
+    so the turn becomes a refusal.
+
+    format is FORMAT_SOURCES_FIRST, FORMAT_EMPTY_SOURCES (sources-first with no
+    citations left) or FORMAT_SOURCES_LAST (any other reply).
+    """
+    stripped = raw.lstrip()
+    if stripped.startswith(_SOURCES_MARKER):
+        rest = stripped[len(_SOURCES_MARKER):]
+        blank = _BLANK_LINE_RE.search(rest)
+        if blank:
+            sources_block, answer = rest[: blank.start()], rest[blank.end():]
+        else:
+            sources_block, answer = rest, ""
+        trailing = _TRAILING_SOURCES_RE.search(answer)
+        if trailing:
+            answer = answer[: trailing.start()]
+        answer = answer.strip()
+        citations = [c.strip() for c in _CITATION_RE.findall(sources_block)]
+        citations = [c for c in citations if not _is_placeholder(c)]
+        if not answer:
+            citations = []
+        fmt = FORMAT_SOURCES_FIRST if citations else FORMAT_EMPTY_SOURCES
+        return answer, citations, fmt
+
+    answer, citations = _parse_sources_last(raw)
+    if not answer:
+        citations = []
+    return answer, citations, FORMAT_SOURCES_LAST
+
+
+def _parse_sources_last(raw: str) -> tuple[str, list[str]]:
     """Split on the FIRST 'Sources:' occurrence and collect all citations after it."""
-    marker = "Sources:"
-    idx = raw.find(marker)
+    idx = raw.find(_SOURCES_MARKER)
     if idx == -1:
         return raw.strip(), []
 
     answer = raw[:idx].strip()
-    sources_block = raw[idx + len(marker):]
+    sources_block = raw[idx + len(_SOURCES_MARKER):]
 
     # Grab every [...] bracketed citation anywhere in the sources block
     citations = [c.strip() for c in _CITATION_RE.findall(sources_block)]
