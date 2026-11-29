@@ -195,8 +195,9 @@ from src.agent.nodes.generate import _parse_with_format
 @pytest.mark.parametrize("corpus_id", sorted(_SYSTEM_TEMPLATES))
 def test_every_corpus_prompt_asks_for_sources_first(corpus_id):
     prompt = _SYSTEM_TEMPLATES[corpus_id]
-    assert "begin your response with a Sources block" in prompt
+    assert "begin every response with a Sources block" in prompt
     assert "Then write one blank line, then your answer" in prompt
+    assert "If you decline a request, write Sources: alone on the first line" in prompt
     assert prompt.rstrip().endswith("write only: Sources:")
     assert "end your response with a Sources block" not in prompt
     # The answer rules are unchanged and still come before the format rules.

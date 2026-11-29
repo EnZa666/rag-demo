@@ -65,13 +65,16 @@ _ANSWER_RULES = (
 # show source chips (or refuse) before any answer text. Only these closing
 # instructions changed; _ANSWER_RULES did not.
 _SOURCES_FIRST_INSTRUCTIONS = (
-    "Response format: you MUST begin your response with a Sources block, "
-    "before any other text. If you used ANY information from the passages "
-    "(even partially), cite every passage you drew on, one per line, in this "
-    "exact format:\n"
+    "Response format: you MUST begin every response with a Sources block, "
+    "before any other text, even when you decline a request. If you used ANY "
+    "information from the passages (even partially, or to say what the "
+    "documentation does not cover), cite every passage you drew on, one per "
+    "line, in this exact format:\n"
     "Sources: [Document Title — Section Name]\n"
     "Then write one blank line, then your answer. Do not repeat the Sources "
     "block after the answer.\n"
+    "If you decline a request, write Sources: alone on the first line, then "
+    "one blank line, then your brief decline.\n"
     "If the passages contain NO relevant information at all, write only: Sources:"
 )
 
