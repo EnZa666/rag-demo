@@ -767,8 +767,6 @@ def test_root_serves_sample_page_with_widget_snippet(client):
     [
         "/widget/rag-widget.js",
         "/widget/rag-widget.css",
-        "/widget/vendor/marked.esm.js",
-        "/widget/vendor/purify.es.js",
         "/static/sample.css",
     ],
 )

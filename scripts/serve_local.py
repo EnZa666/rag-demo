@@ -8,6 +8,10 @@ Windows and on the default loop elsewhere. Use it for local eval runs.
 Usage (from the repo root, like main.py; load_config() reads .env there):
   uv run python scripts/serve_local.py              # 127.0.0.1:8000
   uv run python scripts/serve_local.py --port 8001
+
+The chat widget is built from widget/ and not committed. Build it first, or
+/widget/* returns 404:
+  cd widget && npm ci && npm run build
 """
 from __future__ import annotations
 

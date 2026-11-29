@@ -1,0 +1,4 @@
+# The Dockerfile's widget stage runs npm ci and builds static/widget/ itself;
+# never send a local node_modules (host-native binaries) or a stale local build.
+widget/node_modules
+static/widget

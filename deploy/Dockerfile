@@ -1,3 +1,13 @@
+# Build the chat widget (widget/ -> static/widget/) in a Node stage; only its
+# two output files are copied into the final image, which has no Node (PER-48).
+# Keep the Node version in step with widget/package.json "engines" and CI.
+FROM node:26-slim AS widget
+WORKDIR /build/widget
+COPY widget/package.json widget/package-lock.json ./
+RUN npm ci
+COPY widget/ ./
+RUN npm run build
+
 FROM python:3.12-slim
 
 WORKDIR /app
@@ -17,6 +27,7 @@ RUN pip install --no-cache-dir --upgrade pip \
 # Copy application code
 COPY src/ ./src/
 COPY static/ ./static/
+COPY --from=widget /build/static/widget/ ./static/widget/
 COPY config/ ./config/
 COPY main.py ./
 
