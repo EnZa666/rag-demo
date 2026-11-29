@@ -1,0 +1,251 @@
+// ── Chat state: messages, input lock, corpus, status ─────────────────────────
+// A hook over connection.ts (token, socket, backoff, 4401 resend, open only
+// while needed), which stays a plain module the UI is called back from. This
+// hook keeps what the components render and what sessionStorage holds in step.
+//
+// The text input is uncontrolled: what is in the box is the DOM value (read
+// through inputRef), as before the React port. Callers and tests may set it
+// directly and call form.requestSubmit().
+import { useLayoutEffect, useRef, useState, type FormEvent, type RefObject } from 'react';
+import { flushSync } from 'react-dom';
+import {
+  MAX_STORED_MESSAGES, loadSessionId, parseCorpus, parseMessages,
+  type CorpusId, type Store, type StoredMessage,
+} from './store';
+import { STATUS_CONNECTING, createConnection, type AnswerMessage, type Connection } from './connection';
+
+/** A message on screen. Every one is also in the stored history until it is capped. */
+export interface ChatMessage {
+  id: number;
+  role: 'user' | 'assistant';
+  content: string;
+  citations: string[];
+  refusal: boolean;
+  escalated: boolean;
+}
+
+export interface ChatStatus {
+  text: string;
+  ok: boolean;
+}
+
+export interface UseChatOptions {
+  apiUrl: string;
+  store: Store;
+  /** Whether anyone is looking at the chat (panel open, tab visible). */
+  isActive(): boolean;
+  /** An answer arrived (the panel uses it for the unread dot). */
+  onAnswer(): void;
+}
+
+export interface Chat {
+  messages: ChatMessage[];
+  thinking: boolean;
+  startersHidden: boolean;
+  corpus: CorpusId;
+  status: ChatStatus;
+  /** A socket is open: the input is writable. */
+  connected: boolean;
+  /** No answer is on its way: the input, Send and the corpus picker are usable. */
+  inputEnabled: boolean;
+  /** The input's value when the widget started (a question left unanswered). */
+  initialInput: string;
+  inputRef: RefObject<HTMLInputElement | null>;
+  formRef: RefObject<HTMLFormElement | null>;
+  messagesRef: RefObject<HTMLDivElement | null>;
+  submit(e: FormEvent<HTMLFormElement>): void;
+  askStarter(question: string): void;
+  switchCorpus(corpus: CorpusId): void;
+  /** Bring the socket in line with isActive() (call on every change). */
+  sync(): void;
+}
+
+interface Restored {
+  sessionId: string;
+  corpus: CorpusId;
+  transcript: string;
+  history: StoredMessage[];
+  input: string;
+}
+
+// This tab's chat from sessionStorage. A question still unanswered when the
+// last page unloaded never got its answer here, so (as after a dropped socket)
+// it goes back into the input instead of being shown as sent.
+function restore(store: Store): Restored {
+  const sessionId = loadSessionId(store);
+  const corpus = store.read('corpus', parseCorpus, 'customer_support' as CorpusId);
+  let transcript = store.read('transcript', (raw: string) => raw, '');
+  let history = store.read('messages', parseMessages, [] as StoredMessage[]);
+  let input = '';
+  const last = history[history.length - 1];
+  if (last && last.role === 'user') {
+    history = history.slice(0, -1);
+    store.set('messages', JSON.stringify(history.slice(-MAX_STORED_MESSAGES)));
+    const userLine = `User: ${last.content}\n`;
+    if (transcript.endsWith(userLine)) {
+      transcript = transcript.slice(0, -userLine.length);
+      store.set('transcript', transcript);
+    }
+    input = last.content;
+  }
+  return { sessionId, corpus, transcript, history, input };
+}
+
+export function useChat({ apiUrl, store, isActive, onAnswer }: UseChatOptions): Chat {
+  const [restored] = useState(() => restore(store));
+  const nextId = useRef(0);
+  const newId = (): number => nextId.current++;
+
+  // Rendered again from data: answers go through DOMPurify like new ones.
+  const [messages, setMessages] = useState<ChatMessage[]>(
+    () => restored.history.map(m => ({ ...m, id: newId() })),
+  );
+  const [thinking, setThinking] = useState(false);
+  const [startersHidden, setStartersHidden] = useState(restored.history.length > 0);
+  const [corpus, setCorpus] = useState<CorpusId>(restored.corpus);
+  const [status, setStatusState] = useState<ChatStatus>({ text: STATUS_CONNECTING, ok: true });
+  const [connected, setConnected] = useState(false);
+  const [inputEnabled, setInputEnabled] = useState(true);
+
+  // Not rendered, only stored and sent: plain refs.
+  const transcript = useRef(restored.transcript);
+  const history = useRef<StoredMessage[]>(restored.history);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const formRef = useRef<HTMLFormElement | null>(null);
+  const messagesRef = useRef<HTMLDivElement | null>(null);
+
+  // The connection is created once; its callbacks read the latest options.
+  const options = useRef({ isActive, onAnswer });
+  options.current = { isActive, onAnswer };
+
+  function saveTranscript(): void {
+    store.set('transcript', transcript.current);
+  }
+
+  function saveHistory(): void {
+    history.current = history.current.slice(-MAX_STORED_MESSAGES);
+    store.set('messages', JSON.stringify(history.current));
+  }
+
+  function recordMessage(m: StoredMessage): void {
+    history.current.push(m);
+    saveHistory();
+  }
+
+  function show(m: Omit<ChatMessage, 'id'>): void {
+    setMessages(list => [...list, { ...m, id: newId() }]);
+  }
+
+  // Socket events update the DOM within the event's own task, as the widget
+  // did before React (the answer is on screen when onmessage returns).
+  const now = <A extends unknown[]>(fn: (...args: A) => void) =>
+    (...args: A): void => flushSync(() => fn(...args));
+
+  const connection = useRef<Connection | null>(null);
+  if (connection.current === null) {
+    connection.current = createConnection({
+      apiUrl,
+      sessionId: restored.sessionId,
+      isActive: () => options.current.isActive(),
+      callbacks: {
+        onStatus: (text, ok) => setStatusState({ text, ok }),
+        onConnectedChange: setConnected,
+        onUnreadableMessage: now(() => setThinking(false)),
+
+        // The socket closed after carrying the question, and the server may
+        // already have answered it, so it was not resent. It goes back into the
+        // input box for the user to send again.
+        onPendingReturned: now((query: string) => {
+          const userLine = `User: ${query}\n`;
+          if (transcript.current.endsWith(userLine)) {
+            transcript.current = transcript.current.slice(0, -userLine.length);
+            saveTranscript();
+          }
+          const input = inputRef.current;
+          if (input && !input.value) input.value = query;
+          setThinking(false);
+          setInputEnabled(true);
+        }),
+
+        onAnswer: now((data: AnswerMessage) => {
+          setThinking(false);
+          const citations = Array.isArray(data.citations) ? data.citations.map(String) : [];
+          const content = String(data.answer || '');
+          // Shown with the server's truthiness, stored as strict booleans (as before).
+          show({
+            role: 'assistant', content, citations,
+            refusal: !!data.refusal, escalated: !!data.escalated,
+          });
+          recordMessage({
+            role: 'assistant', content, citations,
+            refusal: data.refusal === true, escalated: data.escalated === true,
+          });
+          if (data.answer) {
+            transcript.current += `Assistant: ${String(data.answer)}\n`;
+            saveTranscript();
+          }
+          options.current.onAnswer();
+          setInputEnabled(true);
+        }),
+      },
+    });
+  }
+  const conn = connection.current;
+
+  // Keep the newest message in view. Not on first render: restored messages
+  // were never scrolled to (they are added while the panel is hidden).
+  const rendered = useRef(false);
+  useLayoutEffect(() => {
+    if (!rendered.current) { rendered.current = true; return; }
+    const list = messagesRef.current;
+    if (list) list.scrollTop = list.scrollHeight;
+  }, [messages, thinking]);
+
+  function submit(e: FormEvent<HTMLFormElement>): void {
+    e.preventDefault();
+    const input = inputRef.current;
+    if (!input) return;
+    const query = input.value.trim();
+    if (!query || !conn.canSend()) return;
+
+    setStartersHidden(true);
+    show({ role: 'user', content: query, citations: [], refusal: false, escalated: false });
+    recordMessage({ role: 'user', content: query, citations: [], refusal: false, escalated: false });
+    setThinking(true);
+    setInputEnabled(false);
+
+    transcript.current += `User: ${query}\n`;
+    saveTranscript();
+    conn.send({ query, corpus_id: corpus, transcript: transcript.current });
+    input.value = '';
+  }
+
+  function askStarter(question: string): void {
+    const input = inputRef.current;
+    if (!input) return;
+    input.value = question;
+    formRef.current?.requestSubmit();
+  }
+
+  // Switching corpus starts a new conversation: messages and transcript go.
+  function switchCorpus(next: CorpusId): void {
+    if (next === corpus || conn.hasPending()) return;
+    setCorpus(next);
+    store.set('corpus', next);
+    transcript.current = '';
+    saveTranscript();
+    history.current = [];
+    saveHistory();
+    setThinking(false);
+    setMessages([]);
+    setStartersHidden(false);
+  }
+
+  return {
+    messages, thinking, startersHidden, corpus, status, connected, inputEnabled,
+    initialInput: restored.input,
+    inputRef, formRef, messagesRef,
+    submit, askStarter, switchCorpus,
+    sync: conn.sync,
+  };
+}

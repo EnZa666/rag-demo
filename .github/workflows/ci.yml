@@ -47,12 +47,12 @@ jobs:
         working-directory: widget
         run: npm run build
 
-      # Budget from the PER-46 spec: rag-widget.js at most 90 KB gzipped.
+      # Budget: rag-widget.js at most 105 KB gzipped. PER-50: the owner raised the PER-46 budget from 90 KB because React plus react-dom is about 69 KB gzipped, not the estimated 45 KB.
       - name: Check widget bundle size
         run: |
           size=$(gzip -9 -c static/widget/rag-widget.js | wc -c)
-          echo "rag-widget.js gzipped: ${size} bytes (limit 92160)"
-          test "$size" -le 92160
+          echo "rag-widget.js gzipped: ${size} bytes (limit 107520)"
+          test "$size" -le 107520
 
       # Installs the interpreter pinned in .python-version (satisfies requires-python).
       - name: Install Python
