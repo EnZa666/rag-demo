@@ -122,6 +122,7 @@ export function App({ settings, store }: { settings: Settings; store: Store }) {
           startersHidden={chat.startersHidden}
           messages={chat.messages}
           thinking={chat.thinking}
+          progress={chat.progress}
           onAsk={chat.askStarter}
         />
         <InputArea

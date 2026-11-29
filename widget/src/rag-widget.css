@@ -130,6 +130,7 @@ button, input { font: inherit; color: inherit; }
 .bubble.refusal { background: var(--refusal-bg); border: 1px solid var(--refusal-border); }
 .bubble.escalated { background: var(--escalated-bg); border: 1px solid var(--escalated-border); }
 .bubble.thinking::after { content: '…'; }
+.bubble.thinking.progress::after { content: none; } /* the step text ends in its own … */
 
 .citations { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; max-width: 100%; }
 .citation-chip { background: var(--citation-bg); color: var(--citation-text); border-radius: 20px;

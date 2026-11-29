@@ -221,7 +221,7 @@ def test_reconnect_resends_once_after_4401(page, server_url, ws_server):
     w.submit("q1")
     assert len(first.sent) == 1
     payload = first.sent[0]
-    assert payload == {"query": "q1", "corpus_id": "customer_support", "transcript": "User: q1\n"}
+    assert payload == {"query": "q1", "corpus_id": "customer_support", "transcript": "User: q1\n", "stream": True}
 
     first.server_close(CLOSE_TOKEN_EXPIRED)
     w.advance(0)  # reconnects right away with a new token

@@ -5,6 +5,9 @@ Conditional edges use pure routing functions from src/agent/routing/.
 """
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from typing import Any
+
 from langchain_core.language_models import BaseChatModel
 from langchain_core.vectorstores import VectorStore
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -108,3 +111,23 @@ async def ainvoke_graph(
     langgraph_config = {"configurable": {"thread_id": agent_input.session_id}}
     result = await graph.ainvoke(_build_initial_state(agent_input), config=langgraph_config)  # type: ignore[union-attr]
     return result
+
+
+async def astream_graph(
+    graph: object,
+    agent_input: AgentInput,
+    app_config: AppConfig,
+) -> AsyncIterator[tuple[str, Any]]:
+    """Streamed graph run — used by /ws when the client sends `stream: true`.
+
+    Yields `("custom", event)` for each event a node emits (see
+    src/agent/stream_events.py) and `("values", state)` after each step; the
+    last `values` state is the same final state `ainvoke_graph` returns.
+    """
+    langgraph_config = {"configurable": {"thread_id": agent_input.session_id}}
+    async for mode, chunk in graph.astream(  # type: ignore[union-attr]
+        _build_initial_state(agent_input),
+        config=langgraph_config,
+        stream_mode=["custom", "values"],
+    ):
+        yield mode, chunk

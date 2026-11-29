@@ -12,7 +12,15 @@ import {
   MAX_STORED_MESSAGES, loadSessionId, parseCorpus, parseMessages,
   type CorpusId, type Store, type StoredMessage,
 } from './store';
-import { STATUS_CONNECTING, createConnection, type AnswerMessage, type Connection } from './connection';
+import {
+  STATUS_CONNECTING, createConnection, type AnswerMessage, type Connection, type ProgressStage,
+} from './connection';
+
+/** Thinking-bubble text for each progress step of a streamed turn. */
+export const PROGRESS_TEXT: Record<ProgressStage, string> = {
+  retrieving: 'Searching documents…',
+  generating: 'Writing answer…',
+};
 
 /** A message on screen. Every one is also in the stored history until it is capped. */
 export interface ChatMessage {
@@ -41,6 +49,8 @@ export interface UseChatOptions {
 export interface Chat {
   messages: ChatMessage[];
   thinking: boolean;
+  /** The latest progress step of the answer on its way, if the server sent one. */
+  progress: ProgressStage | null;
   startersHidden: boolean;
   corpus: CorpusId;
   status: ChatStatus;
@@ -101,6 +111,7 @@ export function useChat({ apiUrl, store, isActive, onAnswer }: UseChatOptions): 
     () => restored.history.map(m => ({ ...m, id: newId() })),
   );
   const [thinking, setThinking] = useState(false);
+  const [progress, setProgress] = useState<ProgressStage | null>(null);
   const [startersHidden, setStartersHidden] = useState(restored.history.length > 0);
   const [corpus, setCorpus] = useState<CorpusId>(restored.corpus);
   const [status, setStatusState] = useState<ChatStatus>({ text: STATUS_CONNECTING, ok: true });
@@ -151,6 +162,7 @@ export function useChat({ apiUrl, store, isActive, onAnswer }: UseChatOptions): 
         onStatus: (text, ok) => setStatusState({ text, ok }),
         onConnectedChange: setConnected,
         onUnreadableMessage: now(() => setThinking(false)),
+        onProgress: now((stage: ProgressStage) => setProgress(stage)),
 
         // The socket closed after carrying the question, and the server may
         // already have answered it, so it was not resent. It goes back into the
@@ -164,11 +176,13 @@ export function useChat({ apiUrl, store, isActive, onAnswer }: UseChatOptions): 
           const input = inputRef.current;
           if (input && !input.value) input.value = query;
           setThinking(false);
+          setProgress(null);
           setInputEnabled(true);
         }),
 
         onAnswer: now((data: AnswerMessage) => {
           setThinking(false);
+          setProgress(null);
           const citations = Array.isArray(data.citations) ? data.citations.map(String) : [];
           const content = String(data.answer || '');
           // Shown with the server's truthiness, stored as strict booleans (as before).
@@ -212,11 +226,12 @@ export function useChat({ apiUrl, store, isActive, onAnswer }: UseChatOptions): 
     show({ role: 'user', content: query, citations: [], refusal: false, escalated: false });
     recordMessage({ role: 'user', content: query, citations: [], refusal: false, escalated: false });
     setThinking(true);
+    setProgress(null);
     setInputEnabled(false);
 
     transcript.current += `User: ${query}\n`;
     saveTranscript();
-    conn.send({ query, corpus_id: corpus, transcript: transcript.current });
+    conn.send({ query, corpus_id: corpus, transcript: transcript.current, stream: true });
     input.value = '';
   }
 
@@ -237,12 +252,13 @@ export function useChat({ apiUrl, store, isActive, onAnswer }: UseChatOptions): 
     history.current = [];
     saveHistory();
     setThinking(false);
+    setProgress(null);
     setMessages([]);
     setStartersHidden(false);
   }
 
   return {
-    messages, thinking, startersHidden, corpus, status, connected, inputEnabled,
+    messages, thinking, progress, startersHidden, corpus, status, connected, inputEnabled,
     initialInput: restored.input,
     inputRef, formRef, messagesRef,
     submit, askStarter, switchCorpus,
