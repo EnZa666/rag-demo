@@ -24,7 +24,7 @@ How it works:
 | Embeddings | Skylark Embedding Vision, 1024 dimensions, via BytePlus Ark |
 | Vector store and checkpoints | Supabase pgvector (PostgreSQL) |
 | API server | FastAPI, HTTP and WebSocket |
-| Chat UI | Embeddable widget: ES module, Shadow DOM, marked and DOMPurify, built with Vite |
+| Chat UI | Embeddable widget: React and TypeScript, built by Vite into one ES module; Shadow DOM, marked and DOMPurify |
 | Escalation | Slack incoming webhook |
 | Corpus | 45 Markdown documents |
 
@@ -360,7 +360,7 @@ static/
 ├── sample.html               # Sample host page served at /
 └── widget/                   # Widget build output, git-ignored (served at /widget/)
 
-widget/                       # Chat widget source, built by Vite (npm run build)
+widget/                       # Chat widget source: React + TypeScript, built by Vite (npm run build)
 
 config/config.yaml            # Runtime config (no secrets)
 .env.example                  # Every environment variable, with how to get it
@@ -405,7 +405,7 @@ To point the pipeline at your own documents:
 2. In `config/config.yaml`, add `<your_corpus_id>` to `corpus.ids` and its folder to `corpus.paths`.
 3. Add a system prompt for it to `_SYSTEM_TEMPLATES` in `src/agent/nodes/generate.py`.
 4. Add it to the `--corpus-id` choices in `scripts/ingest.py`.
-5. Add the corpus button and starter questions to `CORPORA` and `STARTERS` in `widget/src/rag-widget.js`, then rebuild the widget.
+5. Add the corpus button to `CORPORA` in `widget/src/store.ts` and its starter questions to `STARTERS` in `widget/src/starters.ts`, then rebuild the widget.
 6. Run `uv run python scripts/ingest.py --corpus-id <your_corpus_id>`.
 
 The routing, refusal and escalation logic needs no changes. To swap the LLM or embedding model, edit `config/config.yaml`; its header lists the supported providers (OpenAI-compatible, Anthropic, Google GenAI, Ollama) and the package and key each needs. Changing the embedding model or dimension means recreating the `chunks` table and ingesting again.

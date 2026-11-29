@@ -7,6 +7,11 @@ import { defineConfig } from 'vite';
 
 export default defineConfig({
   publicDir: false,
+  // Library mode leaves process.env alone; React reads NODE_ENV to pick its
+  // build, and a host page has no `process`. Bundle the production build.
+  define: {
+    'process.env.NODE_ENV': JSON.stringify('production'),
+  },
   build: {
     outDir: fileURLToPath(new URL('../static/widget', import.meta.url)),
     emptyOutDir: true,
@@ -15,7 +20,7 @@ export default defineConfig({
     cssCodeSplit: false,
     assetsInlineLimit: 0,
     lib: {
-      entry: fileURLToPath(new URL('./src/main.js', import.meta.url)),
+      entry: fileURLToPath(new URL('./src/main.tsx', import.meta.url)),
       formats: ['es'],
       fileName: () => 'rag-widget.js',
       cssFileName: 'rag-widget',
@@ -23,6 +28,9 @@ export default defineConfig({
     rolldownOptions: {
       output: {
         codeSplitting: false,
+        // Lib mode keeps whitespace in ES output for downstream bundlers; this
+        // bundle goes straight to browsers, so minify it fully (size budget).
+        minify: true,
       },
     },
   },

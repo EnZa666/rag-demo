@@ -151,7 +151,7 @@ Only one widget per page. A second tag is ignored, with a console warning.
 
 ### Widget bundle
 
-* Served as static files at `/widget/` by the FastAPI app, and copyable to any static host or CDN. Files: `rag-widget.js` (ES module), its CSS, and vendored ES module copies of `marked` and `DOMPurify` loaded by relative `import`. No CDN at runtime, no globals added to `window`.
+* Served as static files at `/widget/` by the FastAPI app, and copyable to any static host or CDN. Files: `rag-widget.js` (one ES module) and its CSS. Since PER-46 the source is a React app in `widget/`, built by Vite with `marked` and `DOMPurify` bundled in; there is no `vendor/` folder. No CDN at runtime, no globals added to `window`.
 * Renders into one host element (`<div id="rag-widget-root">`) appended to `<body>`, with an open Shadow DOM. All widget CSS lives inside the shadow root. The host element has `position: fixed` and `z-index: 2147483000`.
 * `data-primary-color` sets a CSS custom property inside the shadow root.
 * Assistant answers are rendered with `DOMPurify.sanitize(marked.parse(...))`, as today. The widget now runs inside the client's page, so an XSS here hits the client's origin. Never use `innerHTML` for any other value.
@@ -230,7 +230,7 @@ Update the clients box in section 2, the WebSocket flow in section 3.1 (widget i
 | "Full screen" | Larger docked panel (LinkedIn style) | Browser Fullscreen API | What you asked for. Works everywhere, no permission prompts. | No true fullscreen. |
 | Position | Owner picks bottom-right or bottom-left, plus offset | Visitor dragging, or any of 4 corners | Predictable, matches common chat products. | Visitors can't move it out of the way. |
 | Branding | Title, colour, greeting from `data-*` | Full theme | Enough for a client to make it theirs. | Fonts and icons need code changes. |
-| Libraries | Vendored ES module copies of `marked` and `DOMPurify` | cdnjs globals, or a bundler | No CDN dependency on client sites, no `window` globals, no build tool. | Library updates are manual file swaps. |
+| Libraries | ~~Vendored ES module copies of `marked` and `DOMPurify`~~ Superseded by PER-46: React app built by Vite, `marked` and `DOMPurify` from npm at pinned versions | cdnjs globals, or a bundler | No CDN dependency on client sites, no `window` globals, no build tool. (PER-46: the owner wants React; one dependency system; upgrades via the lockfile.) | Library updates are manual file swaps. (PER-46: a Node build step in CI, Docker and local dev.) |
 | Conversation persistence | `sessionStorage`, last 50 messages | Memory only, or `localStorage` | Survives page changes in one tab; ends with the tab, like the server session. | Lost on a new tab. |
 | When to connect | On first open | On page load | A closed widget costs no tokens, LLM calls or cold starts. | The first open waits for the connection. |
 | Browser tests | Playwright for Python | Manual checks only | The widget has many states and no tests today. | New dev dependency and browser download in CI. |
