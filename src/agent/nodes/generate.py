@@ -232,30 +232,29 @@ def _split_sources_block(rest: str) -> tuple[str, str]:
     answer.
 
     A citation line, after an optional list bullet, starts with 'Sources:' or
-    holds only bracketed items (_is_strict_block_line). While the block has no
-    bracketed citation, a run of bulleted unbracketed 'Doc — Section' lines
-    (_is_bulleted_source_line) also continues it, if the first line was a bare
-    'Sources:' or a blank line follows the run. A run after a named source
-    that goes straight on into answer text (or the end of the reply) stays in
-    the answer: it is more likely a bulleted answer than more sources.
+    holds only bracketed items (_is_strict_block_line). Bulleted unbracketed
+    'Doc — Section' lines (_is_bulleted_source_line) also continue it, but
+    only in a list that starts below a bare 'Sources:' line and has no
+    bracketed citation.
+
+    After a first line that names a source, such a line is ambiguous: "- Billing
+    FAQ — Refunds" (another source) and "- Monthly plans — no refund" (a
+    bulleted answer) look the same. It is kept in the answer, because taking
+    answer text as a source invents a citation and cuts the answer, while
+    missing a second unbracketed source still leaves the turn cited.
     """
     lines = rest.splitlines(keepends=True)
     bare_first = not lines or not lines[0].strip()
     end = 1
     while end < len(lines):
-        if _is_strict_block_line(lines[end]):
+        line = lines[end]
+        if _is_strict_block_line(line) or (
+            bare_first
+            and _is_bulleted_source_line(line)
+            and not _CITATION_RE.search("".join(lines[:end]))
+        ):
             end += 1
             continue
-        if _is_bulleted_source_line(lines[end]) and not _CITATION_RE.search("".join(lines[:end])):
-            if bare_first:
-                end += 1
-                continue
-            run_end = end
-            while run_end < len(lines) and _is_bulleted_source_line(lines[run_end]):
-                run_end += 1
-            if run_end < len(lines) and not lines[run_end].strip():
-                end = run_end
-                continue
         break
     return "".join(lines[:end]), "".join(lines[end:])
 
