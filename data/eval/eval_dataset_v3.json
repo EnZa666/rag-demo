@@ -1,7 +1,8 @@
 {
-  "version": "3.2",
+  "version": "3.3",
   "description": "Evaluation dataset for the Meridian Labs RAG demo. 28 questions across 3 verticals. v2.0 / v3.0 adds gold_answer and expected_citation_docs verified against corpus; reclassifies cs-05 from answerable to refusal; expands expected_answer_contains to cover verifiable facts rather than question keywords. v3.0: cs-05 reclassified back to answerable (agent surfaces adjacent billing info correctly); hr-05 expected_citation_docs updated to include hr-employee-handbook.",
   "changelog": {
+    "it-04 (v3.3)": "v3.3 (PER-43): it-04's gold_answer is trimmed to the approved storage locations for work files (Google Drive via Google Workspace, Notion, GitHub) and the rule that personal cloud storage is not approved. The sentence on where Restricted data must be stored (Supabase, Google Drive with access controls, 1Password) is removed, and expected_sections drops 'it-data-classification-guide \u2014 Classification Tiers'. Why: neither Supabase (a database) nor 1Password (a password vault) is a cloud storage solution, and the data-classification guide names them only as places where Restricted data must be kept, so the old gold answer asked for facts the question does not ask about. This is a judgement about the test, not a way to raise the score. expected_answer_contains and expected_citation_docs are unchanged; no other case changes.",
     "expected_sections (v3.2)": "v3.2 (PER-41): every answerable case gets expected_sections, the sections that hold its gold answer's key facts, in the citation format 'doc-id \u2014 Section' (the section is the document's ## heading, as stored in each chunk's section_title). scripts/retrieval_eval.py uses it for the section-level check. Cases, queries, gold_answer, expected_answer_contains and expected_citation_docs are unchanged from v3.1.",
     "cs-05 (v3.1)": "v3.1: given a gold_answer so the correctness judge grades it. The corpus does not describe how to cancel; it documents the effect of cancelling (cs-refund-policy), so an answer that invents cancellation steps is graded incorrect. expected_citation_docs set to cs-refund-policy; expected_answer_contains unchanged. Downgrading (Settings \u2192 Billing \u2192 Plan) is left out on purpose: downgrading isn't cancelling.",
     "cs-05": "Reclassified from 'answerable' to 'refusal'. No subscription cancellation steps exist in the corpus. The corpus covers what happens after cancellation (prorated refunds, cycle end) but not the how-to steps. Agent answer should refuse / say the information is not available.",
@@ -330,7 +331,7 @@
       "corpus_id": "internal_it",
       "category": "answerable",
       "query": "What are the approved cloud storage solutions?",
-      "gold_answer": "For work files: Google Drive (via Google Workspace, auto-provisioned), Notion (IT provisions), and GitHub are the approved locations. The backup-recovery-policy explicitly states employees must use Google Drive, Notion, or GitHub for all work files, not laptops. The data-classification-guide specifies that Restricted data must be stored in Supabase, Google Drive (with access controls), or 1Password. Personal cloud storage (personal NAS, personal cloud storage services) is prohibited by the acceptable-use-policy. No third-party cloud storage service (e.g. Dropbox, OneDrive, Box, iCloud) is on the Approved Software List.",
+      "gold_answer": "For work files, the approved locations are Google Drive (via Google Workspace, auto-provisioned), Notion (IT provisions) and GitHub. The backup and recovery policy says work files must go in Google Drive, Notion or GitHub, not on laptops. Personal cloud storage is not approved. No third-party cloud storage service (for example Dropbox, OneDrive, Box or iCloud) is on the Approved Software List.",
       "expected_answer_contains": [
         "Google Drive",
         "Notion",
@@ -344,10 +345,9 @@
       ],
       "expected_sections": [
         "it-approved-software-list \u2014 File Storage",
-        "it-backup-recovery-policy \u2014 Laptop Data",
-        "it-data-classification-guide \u2014 Classification Tiers"
+        "it-backup-recovery-policy \u2014 Laptop Data"
       ],
-      "notes": "The agent refused (refused=true, pass=false in results). This is a FALSE REFUSAL \u2014 the answer IS in the corpus, distributed across three documents. No single document is titled 'approved cloud storage' but the information is unambiguous: Google Drive is the approved storage for work files; personal cloud storage is prohibited. The agent's confidence threshold rejected the answer because no single retrieved chunk answered directly. Pipeline fix: either (a) lower the confidence threshold, (b) improve retrieval to surface all three docs together, or (c) add a dedicated cloud storage section to the IT portal."
+      "notes": "v3.3 (PER-43): gold answer trimmed to the approved storage locations for work files plus 'personal cloud storage is not approved'. The data-classification guide's Restricted-data rule (Supabase, Google Drive with access controls, 1Password) is no longer expected: Supabase and 1Password are not cloud storage solutions, and the question does not ask where Restricted data goes. History: in early runs the agent refused (a false refusal, the answer is in the corpus across it-approved-software-list and it-backup-recovery-policy)."
     },
     {
       "id": "it-05",

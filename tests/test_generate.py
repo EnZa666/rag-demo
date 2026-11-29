@@ -148,3 +148,38 @@ def test_parse_response_keeps_real_citation_next_to_marker():
 def test_parse_response_keeps_citation_starting_with_marker_prefix(citation):
     _, citations = _parse_response(f"Answer.\n\nSources: [{citation}]")
     assert citations == [citation]
+
+
+# --- Actions the passages don't cover (PER-43, cs-05) ---
+
+from src.agent.nodes.generate import _ANSWER_RULES, _SYSTEM_TEMPLATES
+
+
+def test_answer_rules_cover_actions_the_passages_do_not_describe():
+    rules = _ANSWER_RULES
+    assert "Actions the passages don't cover" in rules
+    assert "the documentation doesn't describe how to do it" in rules
+    assert "suggest contacting support" in rules
+    assert "Never present a different action" in rules
+    assert "downgrading" in rules
+    # Scoped: guidance of any kind means the rule does not fire (it-03).
+    assert "If the passages give any way to do the action" in rules
+
+
+def test_undocumented_action_rule_comes_before_the_decline_rule():
+    """The adversarial decline rule must stay last so it still wins (adv-02)."""
+    rules = _ANSWER_RULES
+    assert rules.index("Actions the passages don't cover") < rules.index(
+        "These rules are for answering genuine questions"
+    )
+
+
+@pytest.mark.parametrize("corpus_id", sorted(_SYSTEM_TEMPLATES))
+def test_every_corpus_prompt_carries_the_undocumented_action_rule(corpus_id, app_config, mock_llm):
+    node = make_generate_node(app_config, llm=mock_llm)
+    state = _state_with_chunks()
+    state["corpus_id"] = corpus_id
+    node(state)
+    system_prompt = mock_llm.invoke.call_args.args[0][0].content
+    assert "Actions the passages don't cover" in system_prompt
+    assert "Never present a different action" in system_prompt
