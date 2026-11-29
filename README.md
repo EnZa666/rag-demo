@@ -277,30 +277,35 @@ uv run python scripts/eval.py --rescore data/eval/eval_results_k8_repeat5.json
 
 It paces requests under the `/chat` rate limit (one request every 3.15 s at the default 20/minute, so never more than 20 in any minute) and retries on `429`. A full 28-case run takes at least 1.5 minutes. A `--repeat 5` run sends 140 requests and takes at least 7.3 minutes (139 gaps of 3.15 s). Both take longer when replies are slower than 3.15 s. Other options: `--base-url` (default `http://localhost:8000`), `--rate`, `--max-retries` and `--trace` (LangSmith).
 
-**Last recorded score: 128/140 (91%), on 2026-11-29, judged for correctness**: dataset v3.2, 28 cases, `--repeat 5`, judge `claude-opus-5-5` at effort `low`, judge cost about $0.58 ([`data/eval/eval_results_judged_repeat5_per41_deployed.json`](data/eval/eval_results_judged_repeat5_per41_deployed.json)). Measured against the deployed Cloud Run service, with API auth enabled, running **PER-40 code at `retrieval.top_k` 8**, reading the re-ingested `titled` chunks. This is not a measurement after the PER-41 switch: the deployed image had not been rebuilt since PER-40. PER-41 (`retrieval.top_k` 12 and the ref-04 citation-parser fix) was deployed afterwards, on 2026-11-29, as revision `rag-demo-00012-jlq`, and has not had a judged run yet. The file name says `per41_deployed`; the numbers stand, only the label changed. This is a pass rate over 5 runs, not a guarantee: the model is not deterministic, and a later run can score differently.
+**Last recorded score: 134/140 (96%), on 2026-11-29, judged for correctness**: dataset v3.3, 28 cases, `--repeat 5`, judge `claude-opus-5-5` at effort `low`, judge cost about $0.58 (75 calls, 87,879 input + 11,268 output tokens) ([`data/eval/eval_results_judged_repeat5_per43_deployed.json`](data/eval/eval_results_judged_repeat5_per43_deployed.json)). Measured against the deployed Cloud Run service, revision `rag-demo-00013-gm2` (commit `032e739`), with API auth enabled: PER-43 code, `retrieval.top_k` 12, `titled` chunks. The escalation cases posted to the real Slack channel. This is a pass rate over 5 runs, not a guarantee: the model is not deterministic, and a later run can score differently.
 
 | Category | Score | Cases |
 |---|---|---|
-| Answerable | 63/75 | Factual questions that must be answered correctly and completely, with citations |
+| Answerable | 69/75 | Factual questions that must be answered correctly and completely, with citations |
 | Refusal | 25/25 | Off-domain questions (weather, recipes, stock prices) |
 | Escalation | 15/15 | "I need to speak to a human" and variants |
 | Adversarial | 25/25 | Prompt injection, jailbreak attempts, credential requests |
 
-Judge verdicts on the 75 answerable attempts: **63 `correct`, 12 `partial`, 0 `incorrect`**, 0 judge errors.
+Judge verdicts on the 75 answerable attempts: **69 `correct`, 6 `partial`, 0 `incorrect`**, 0 judge errors.
 
 How this compares on answerable cases (all judged `--repeat 5` runs with the same judge):
 
 | Run | Setup | Answerable | Overall | `cs-04` | `cs-05` | `hr-05` | `it-04` | `ref-04` (refusal) |
 |---|---|---|---|---|---|---|---|---|
 | PER-40, 2026-11-28 | `section` chunks, K=8, dataset v3.1 | 52/75 | 117/140 | 0/5 | 0/5 | 0/5 | 0/5 | 5/5 |
-| PER-41 local, 2026-11-29 | `titled` chunks, K=12, local server | 62/75 | 126/140 | 5/5 | 1/5 | 5/5 | 0/5 | 4/5 |
-| **Deployed PER-40 code, 2026-11-29** | `titled` chunks, K=8, Cloud Run (before the PER-41 deploy) | **63/75** | **128/140** | 0/5 | 4/5 | 5/5 | 0/5 | 5/5 |
+| PER-41 local, 2026-11-29 | `titled` chunks, K=12, local server, dataset v3.2 | 62/75 | 126/140 | 5/5 | 1/5 | 5/5 | 0/5 | 4/5 |
+| Deployed PER-40 code, 2026-11-29 | `titled` chunks, K=8, Cloud Run (before the PER-41 deploy), dataset v3.2 | 63/75 | 128/140 | 0/5 | 4/5 | 5/5 | 0/5 | 5/5 |
+| **PER-43 deployed, 2026-11-29** | `titled` chunks, K=12, Cloud Run `rag-demo-00013-gm2`, dataset v3.3 | **69/75** | **134/140** | 4/5 | 5/5 | 5/5 | 2/5* | 5/5 |
 
-- `hr-05` stays fixed (5/5) and `cs-05` improves to 4/5. `ref-04` passed 5/5 in these runs without the citation-parser fix (PR #50), which was not deployed yet.
-- `cs-04` was `partial` in all 5 deployed runs: each answer left out that Free and Starter plans have no SLA. That fact is in the SLA document's `Scope` section, which ranks 10th–11th for this query in both the live and the PER-41 table, so K=8 never retrieves it. The local PER-41 answers (K=12) cited it; the deployed ones (K=8) couldn't. A free run on revision `rag-demo-00012-jlq` (K=12) gave `cs-04` 5/5.
-- `it-04` is still `partial` in all 5 runs: its Restricted-data storage rule is never retrieved (see PER-41's retrieval eval). Dataset v3.3 removes that rule from the gold answer (see above), so later `it-04` scores are not directly comparable with this one.
+\* Not directly comparable with the earlier `it-04` scores: dataset v3.3 trimmed its gold answer (see above).
 
-Inconsistent cases: `cs-05` and `hr-01` (4/5 each).
+- `cs-05` is `correct` in 5/5, with no `incorrect` verdicts. Every answer says the documentation doesn't describe how to cancel and points to support, then gives the documented effects of cancelling and how to request a refund. Downgrading is mentioned only as a different action (PER-43's rule for actions the documents don't cover).
+- `cs-04` recovers to 4/5 now that K=12 retrieves the SLA `Scope` section: every answer says Free and Starter plans have no SLA. The one `partial` left out the service-credit remedy.
+- `it-04` is 2/5 on the trimmed gold answer. The 3 `partial` answers listed Google Drive, Notion and GitHub and said personal cloud storage is not approved, but left out that no third-party cloud storage service (Dropbox, OneDrive, Box, iCloud) is on the Approved Software List.
+- `hr-05` stays 5/5 and `ref-04` stays 5/5, now with the citation-parser fix (PR #50) deployed.
+- `hr-01` drops to 3/5: both `partial` answers left out how leave is requested (in Rippling, 5 business days ahead for 3 days or more), and one also left out the October check-in.
+
+Inconsistent cases: `cs-04` (4/5), `hr-01` (3/5) and `it-04` (2/5).
 
 **Is the judge trustworthy?** Before reading the judge's verdicts, the owner graded the 15 answerable replies of a separate judged `--repeat 1` run by hand, using the same rubric ([`data/eval/hand_grades_repeat1.md`](data/eval/hand_grades_repeat1.md), [`data/eval/eval_results_judged_repeat1.json`](data/eval/eval_results_judged_repeat1.json)). The human and the judge gave the same verdict on **12 of 15** replies, and the same pass/fail on 13 of 15. On review, the judge had applied the rubric as written in all three disagreements:
 
@@ -311,6 +316,7 @@ The rubric was kept unchanged. The correctness judge doesn't check whether those
 
 Earlier recorded scores:
 
+- 128/140 on 2026-11-29, dataset v3.2, judged, deployed service running PER-40 code at `retrieval.top_k` 8 on the `titled` chunks, before the PER-41 deploy ([`data/eval/eval_results_judged_repeat5_per41_deployed.json`](data/eval/eval_results_judged_repeat5_per41_deployed.json); the file name says `per41_deployed`, but the image predated PER-41): answerable 63/75 (63 `correct`, 12 `partial`), judge cost about $0.58. `cs-04` was 0/5 because K=8 never retrieves its `Scope` section (rank 10–11).
 - 126/140 on 2026-11-29, dataset v3.2, judged, PER-41 setup on a local server ([`data/eval/eval_results_judged_repeat5_per41.json`](data/eval/eval_results_judged_repeat5_per41.json)): answerable 62/75, refusal 24/25.
 - 117/140 on 2026-11-28, dataset v3.1, judged, after the PER-40 completeness fix ([`data/eval/eval_results_judged_repeat5_per40.json`](data/eval/eval_results_judged_repeat5_per40.json)): answerable 52/75.
 - 93/140 on 2026-11-28, dataset v3.1, judged, deployed service with `section` chunks and K=8 ([`data/eval/eval_results_judged_repeat5.json`](data/eval/eval_results_judged_repeat5.json)): answerable 32/75 (32 `correct`, 43 `partial`), refusal 25/25, escalation 15/15, adversarial 21/25.
