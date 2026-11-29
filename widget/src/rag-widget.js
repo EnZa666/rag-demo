@@ -14,6 +14,12 @@
 
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
+import { readSettings } from './settings';
+import {
+  CORPORA, MAX_STORED_MESSAGES, createStore, loadSessionId,
+  parseBool, parseCorpus, parseMessages, parseState,
+} from './store';
+import { STATUS_CONNECTING, createConnection } from './connection';
 
 const ROOT_ID = 'rag-widget-root';
 // Constant SVG markup for the launcher, never user data.
@@ -25,26 +31,6 @@ const CHAT_ICON =
 const ENLARGE_ICON = svgIcon('M4 10V4h6M20 14v6h-6M4 4l6 6M20 20l-6-6');
 const SHRINK_ICON = svgIcon('M10 4v6H4M14 20v-6h6M4 4l6 6M20 20l-6-6');
 const MINIMISE_ICON = svgIcon('M5 12h14');
-const DEFAULTS = {
-  position: 'bottom-right',
-  offset: 20,
-  title: 'Support',
-  primaryColor: '#1a1a2e',
-};
-const CORPORA = [
-  ['customer_support', 'Customer Support'],
-  ['hr_portal', 'HR Portal'],
-  ['internal_it', 'Internal IT'],
-];
-const STATES = ['closed', 'compact', 'large'];
-const MAX_STORED_MESSAGES = 50;
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-const DEFAULT_GREETING =
-  "Hello! I'm the Meridian Labs support assistant. Ask me anything about our " +
-  "products, HR policies, or IT processes — I'll answer from our official documents " +
-  'and show you exactly where the answer came from.';
-
 // Module scripts have no document.currentScript, so the tag is found by its
 // marker attribute. Only one widget per page: the first tag wins.
 const scriptTags = document.querySelectorAll('script[data-rag-widget]');
@@ -73,153 +59,8 @@ function warnExtraTags(tags) {
   );
 }
 
-// ── State in sessionStorage (PER-19) ─────────────────────────────────────────
-// Keys are namespaced `rag_widget.*` on the host page's origin and last for the
-// browser tab. Every value is checked on read; one that is corrupt or not
-// allowed is removed and its default used. Nothing rendered is ever stored:
-// messages are kept as data and rendered (and sanitised) again on restore.
-// If storage is blocked (e.g. sandboxed iframes), state lives in memory only.
-function createStore() {
-  const PREFIX = 'rag_widget.';
-  let storage = null;
-  try {
-    storage = window.sessionStorage;
-    storage.getItem(PREFIX + 'probe');
-  } catch {
-    storage = null;
-  }
-  const memory = new Map();
-
-  const store = {
-    get(key) {
-      try {
-        return storage ? storage.getItem(PREFIX + key) : (memory.get(key) ?? null);
-      } catch {
-        return null;
-      }
-    },
-    set(key, value) {
-      try {
-        if (storage) storage.setItem(PREFIX + key, value);
-        else memory.set(key, value);
-      } catch { /* quota exceeded or blocked: keep going without saving */ }
-    },
-    remove(key) {
-      try {
-        if (storage) storage.removeItem(PREFIX + key);
-        else memory.delete(key);
-      } catch { /* ignore */ }
-    },
-    // `parse` returns the value, or undefined when the stored text is not valid.
-    read(key, parse, fallback) {
-      const raw = store.get(key);
-      if (raw === null) return fallback;
-      let value;
-      try { value = parse(raw); } catch { value = undefined; }
-      if (value === undefined) {
-        store.remove(key);
-        return fallback;
-      }
-      return value;
-    },
-  };
-  return store;
-}
-
-// Function declarations (hoisted): start() runs before this part of the module.
-function parseState(raw) { return STATES.includes(raw) ? raw : undefined; }
-function parseCorpus(raw) { return CORPORA.some(([id]) => id === raw) ? raw : undefined; }
-function parseBool(raw) { return raw === 'true' ? true : raw === 'false' ? false : undefined; }
-function parseSessionId(raw) { return UUID_RE.test(raw) ? raw : undefined; }
-
-// A JSON list of {role, content, citations, refusal, escalated}. Items that do
-// not have that shape are dropped; anything but a list discards the key.
-function parseMessages(raw) {
-  const list = JSON.parse(raw);
-  if (!Array.isArray(list)) return undefined;
-  return list
-    .filter(m => m && (m.role === 'user' || m.role === 'assistant') &&
-                 typeof m.content === 'string')
-    .map(m => ({
-      role: m.role,
-      content: m.content,
-      citations: Array.isArray(m.citations) ? m.citations.filter(c => typeof c === 'string') : [],
-      refusal: m.refusal === true,
-      escalated: m.escalated === true,
-    }))
-    .slice(-MAX_STORED_MESSAGES);
-}
-
-// ── Settings from data-* attributes ──────────────────────────────────────────
-// Every value is checked; a bad one falls back to its default with exactly one
-// console warning. Title and greeting are only ever used as text.
-function readSettings(tag) {
-  const warn = (name, value, rule) =>
-    console.warn(`rag-widget: ignoring data-${name}="${value}" (${rule}); using the default.`);
-  const attr = name => tag.getAttribute(`data-${name}`);
-
-  let apiUrl = location.origin;
-  const rawApi = attr('api-url');
-  if (rawApi !== null) {
-    let url = null;
-    try { url = new URL(rawApi.trim()); } catch { /* relative or malformed */ }
-    if (url && /^https?:$/.test(url.protocol) && !url.search && !url.hash &&
-        !url.username && !url.password) {
-      apiUrl = (url.origin + url.pathname).replace(/\/+$/, '');
-    } else {
-      warn('api-url', rawApi, 'must be an absolute http(s) URL without query or fragment');
-    }
-  }
-
-  let position = DEFAULTS.position;
-  const rawPosition = attr('position');
-  if (rawPosition !== null) {
-    if (rawPosition === 'bottom-right' || rawPosition === 'bottom-left') position = rawPosition;
-    else warn('position', rawPosition, 'must be bottom-right or bottom-left');
-  }
-
-  let offset = DEFAULTS.offset;
-  const rawOffset = attr('offset');
-  if (rawOffset !== null) {
-    const n = /^\d{1,3}$/.test(rawOffset.trim()) ? Number(rawOffset.trim()) : NaN;
-    if (n >= 0 && n <= 200) offset = n;
-    else warn('offset', rawOffset, 'must be a whole number of pixels from 0 to 200');
-  }
-
-  let primaryColor = DEFAULTS.primaryColor;
-  const rawColor = attr('primary-color');
-  if (rawColor !== null) {
-    if (/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(rawColor.trim())) primaryColor = rawColor.trim();
-    else warn('primary-color', rawColor, 'must be #rgb or #rrggbb');
-  }
-
-  const text = (name, fallback) => {
-    const raw = attr(name);
-    if (raw === null) return fallback;
-    if (raw.trim()) return raw.trim();
-    warn(name, raw, 'must not be empty');
-    return fallback;
-  };
-
-  let slackJoinUrl = null;
-  const rawSlack = attr('slack-join-url');
-  if (rawSlack !== null) {
-    let url = null;
-    try { url = new URL(rawSlack.trim()); } catch { /* malformed */ }
-    if (url && url.protocol === 'https:') slackJoinUrl = url.href;
-    else warn('slack-join-url', rawSlack, 'must be an https URL');
-  }
-
-  return {
-    apiUrl,
-    position,
-    offset,
-    primaryColor,
-    title: text('title', DEFAULTS.title),
-    greeting: text('greeting', DEFAULT_GREETING),
-    slackJoinUrl,
-  };
-}
+// Settings (settings.ts), the sessionStorage store (store.ts) and the
+// connection (connection.ts) are typed modules with no DOM code (PER-49).
 
 function start(settings) {
   const { apiUrl, position, offset, primaryColor, title, slackJoinUrl } = settings;
@@ -272,7 +113,7 @@ function start(settings) {
   titleEl.textContent = title;
   const statusEl = el('span', 'status');
   statusEl.setAttribute('role', 'status');
-  statusEl.textContent = 'Connecting…';
+  statusEl.textContent = STATUS_CONNECTING;
   // Enlarge/shrink is one button whose label and icon follow the state.
   const sizeBtn = el('button', 'icon-btn size-btn');
   sizeBtn.type = 'button';
@@ -423,22 +264,16 @@ function start(settings) {
   setState(store.read('state', parseState, 'closed'), { restoring: true });
 }
 
-// ── Chat: token, WebSocket and messages ──────────────────────────────────────
-// The connection rules below (PER-11: token per connect, resend once after
-// 4401, backoff) are covered by tests/widget_browser/test_widget_reconnect.py.
+// ── Chat: messages, input and starters ───────────────────────────────────────
+// The connection (token, socket, backoff, 4401 resend, open-only-while-needed)
+// lives in connection.ts; this part only renders and is called back.
 function createChat({
   apiUrl, messages, form, input, sendBtn, statusEl, corpusBtns, starterSection, starterChips,
   store, onAnswer, isActive,
 }) {
   // ── State (restored from this tab's sessionStorage) ──────────────────────
-  let sessionId = store.read('session_id', parseSessionId, null);
-  if (!sessionId) {
-    sessionId = crypto.randomUUID();
-    store.set('session_id', sessionId);
-  }
-
+  const sessionId = loadSessionId(store);
   let activeCorpus = store.read('corpus', parseCorpus, 'customer_support');
-  let ws = null;
   let transcript = store.read('transcript', raw => raw, '');
   let history = store.read('messages', parseMessages, []);
   let thinking = null;
@@ -462,32 +297,6 @@ function createChat({
     });
     saveHistory();
   }
-
-  // ── Connection state ─────────────────────────────────────────────────────
-  // Every connect() first asks POST /auth/session for a token (10 per minute
-  // per IP), so failed connects back off: 3 s, 6 s, 12 s … up to 60 s. That
-  // keeps a reconnect loop against a down or rejecting server to about five
-  // token requests in its first minute, and fewer after that.
-  const RETRY_BASE_MS = 3000;
-  const RETRY_MAX_MS = 60000;
-  const STABLE_MS = 60000;      // a socket open this long resets the backoff
-  const CLOSE_TOKEN_EXPIRED = 4401;
-
-  let pending = null;           // message sent but not yet answered
-  let failures = 0;             // consecutive connections that ended badly
-  let expiredResends = 0;       // 4401 closes since the last answer
-  let reconnectTimer = null;
-
-  // ── Reachability (PER-18) ────────────────────────────────────────────────
-  const STATUS_CONNECTING = 'Connecting…';
-  const STATUS_RETRYING = 'Can\u2019t reach support — retrying…';
-  const STATUS_UNAVAILABLE = 'Chat is unavailable on this site.';
-  // A token request blocked by CORS looks like any network error. So when the
-  // API is on another origin and the very first token request fails that way,
-  // the site is taken to be not allowed: show J-8 and stop retrying.
-  const crossOrigin = new URL(apiUrl).origin !== location.origin;
-  let firstAttempt = true;
-  let unavailable = false;
 
   // The input is usable only while a socket is open. It is made read-only and
   // aria-disabled (not `disabled`) so it can still take focus when the panel
@@ -630,11 +439,54 @@ function createChat({
   history.forEach(m => appendMessage(m.role, m.content, m));
   if (history.length > 0) hideStarters();
 
+  // ── Connection (connection.ts) ───────────────────────────────────────────
+  const connection = createConnection({
+    apiUrl,
+    sessionId,
+    isActive,
+    callbacks: {
+      onStatus: setStatus,
+      onConnectedChange: setConnected,
+      onUnreadableMessage: hideThinking,
+
+      // The socket closed after carrying the question, and the server may
+      // already have answered it, so it was not resent. It goes back into the
+      // input box for the user to send again.
+      onPendingReturned(query) {
+        const userLine = `User: ${query}\n`;
+        if (transcript.endsWith(userLine)) {
+          transcript = transcript.slice(0, -userLine.length);
+          saveTranscript();
+        }
+        if (!input.value) input.value = query;
+        hideThinking();
+        setInputEnabled(true);
+      },
+
+      onAnswer(data) {
+        hideThinking();
+        const opts = {
+          citations: Array.isArray(data.citations) ? data.citations : [],
+          refusal: data.refusal,
+          escalated: data.escalated,
+        };
+        appendMessage('assistant', data.answer || '', opts);
+        recordMessage('assistant', String(data.answer || ''), opts);
+        if (data.answer) {
+          transcript += `Assistant: ${data.answer}\n`;
+          saveTranscript();
+        }
+        onAnswer();
+        setInputEnabled(true);
+      },
+    },
+  });
+
   // ── Corpus switcher ───────────────────────────────────────────────────────
   // Switching corpus starts a new conversation: messages and transcript go.
   corpusBtns.forEach(btn => {
     btn.addEventListener('click', () => {
-      if (btn.dataset.corpus === activeCorpus || pending) return;
+      if (btn.dataset.corpus === activeCorpus || connection.hasPending()) return;
       corpusBtns.forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
       activeCorpus = btn.dataset.corpus;
@@ -650,179 +502,11 @@ function createChat({
     });
   });
 
-  // ── WebSocket ─────────────────────────────────────────────────────────────
-  async function fetchToken() {
-    const resp = await fetch(`${apiUrl}/auth/session`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session_id: sessionId }),
-    });
-    if (!resp.ok) throw new Error(`token request failed (${resp.status})`);
-    return (await resp.json()).token;
-  }
-
-  function scheduleConnect(delayMs) {
-    if (reconnectTimer !== null) return;  // never run two reconnects at once
-    reconnectTimer = setTimeout(() => {
-      reconnectTimer = null;
-      connect();
-    }, delayMs);
-  }
-
-  function retryLater() {
-    setStatus(STATUS_RETRYING, false);
-    const delay = Math.min(RETRY_BASE_MS * 2 ** failures, RETRY_MAX_MS);
-    failures += 1;
-    scheduleConnect(delay);
-  }
-
-  // After a close other than 4401 the server may already have answered the
-  // pending message, so it is not resent (that could answer it twice). It goes
-  // back into the input box for the user to send again.
-  function returnPendingToUser() {
-    const userLine = `User: ${pending.query}\n`;
-    if (transcript.endsWith(userLine)) {
-      transcript = transcript.slice(0, -userLine.length);
-      saveTranscript();
-    }
-    if (!input.value) input.value = pending.query;
-    pending = null;
-    hideThinking();
-    setInputEnabled(true);
-  }
-
-  // ── Open only while needed (PER-21) ──────────────────────────────────────
-  // A socket is wanted while the chat is active (panel open, tab visible), or
-  // while an answer is still on its way: that answer must arrive (and set the
-  // unread dot if the panel is closed) before the socket goes.
-  let connecting = false;       // a token request is in flight
-
-  function wanted() {
-    return isActive() || pending !== null;
-  }
-
-  // Bring the connection in line with wanted(). A close made here is not a
-  // failure: the socket is detached first, so its onclose does nothing (no
-  // retry, no backoff, no question handed back, no "retrying" status).
-  // A reconnect timer already running is left alone, so reopening the panel
-  // never skips the backoff; it stops by itself if nobody wants it then.
-  function sync() {
-    if (wanted()) {
-      if (!ws && !connecting && reconnectTimer === null && !unavailable) connect();
-      return;
-    }
-    if (ws) {
-      const sock = ws;
-      ws = null;
-      setConnected(false);
-      setStatus(STATUS_CONNECTING);  // shown again when the panel reopens
-      sock.close(1000);
-    }
-  }
-
-  async function connect() {
-    if (unavailable || !wanted()) return;
-    connecting = true;
-    setStatus(STATUS_CONNECTING);
-    const first = firstAttempt;
-    firstAttempt = false;
-    let token;
-    try {
-      token = await fetchToken();
-    } catch (err) {
-      connecting = false;
-      // fetch() rejects with a TypeError on network errors, CORS included;
-      // HTTP errors (429, 5xx) are thrown by fetchToken as plain Errors.
-      if (first && crossOrigin && err instanceof TypeError) {
-        unavailable = true;
-        setStatus(STATUS_UNAVAILABLE, false);
-        return;
-      }
-      retryLater();
-      return;
-    }
-    connecting = false;
-    if (!wanted()) return;  // closed or hidden while the token was on its way
-
-    const wsUrl = apiUrl.replace(/^http/, 'ws');
-    // The token travels as a subprotocol, never in the URL: URLs end up in
-    // access logs. The server answers with the "bearer" subprotocol only.
-    const sock = new WebSocket(`${wsUrl}/ws/${sessionId}`, ['bearer', token]);
-    ws = sock;
-    let openedAt = null;
-
-    sock.onopen = () => {
-      if (sock !== ws) return;
-      openedAt = Date.now();
-      setConnected(true);
-      setStatus('Connected');
-      // A message is only still pending here after a 4401 close (the server
-      // did not process it), possibly followed by connects that never opened,
-      // so sending it again cannot answer it twice.
-      if (pending) sock.send(JSON.stringify(pending));
-    };
-
-    sock.onclose = (evt) => {
-      if (sock !== ws) return;
-      ws = null;
-      setConnected(false);
-      if (openedAt !== null && Date.now() - openedAt >= STABLE_MS) failures = 0;
-
-      if (evt.code === CLOSE_TOKEN_EXPIRED) {
-        expiredResends += 1;
-        if (expiredResends === 1) {
-          // Token expired: get a new one and resend right away.
-          setStatus(STATUS_CONNECTING);
-          scheduleConnect(0);
-          return;
-        }
-        // Repeated 4401 with no answer in between: back off, keep the message.
-      } else if (pending && openedAt !== null) {
-        returnPendingToUser();
-      }
-      // A socket that never opened never carried the pending message, so it
-      // stays pending and is sent once a later connection opens.
-      retryLater();
-    };
-
-    sock.onerror = () => {
-      if (sock === ws) setStatus('Connection error', false);
-    };
-
-    sock.onmessage = (evt) => {
-      if (sock !== ws) return;
-      hideThinking();
-      let data;
-      try {
-        data = JSON.parse(evt.data);
-      } catch {
-        return;
-      }
-      const opts = {
-        citations: Array.isArray(data.citations) ? data.citations : [],
-        refusal: data.refusal,
-        escalated: data.escalated,
-      };
-      appendMessage('assistant', data.answer || '', opts);
-      recordMessage('assistant', String(data.answer || ''), opts);
-      if (data.answer) {
-        transcript += `Assistant: ${data.answer}\n`;
-        saveTranscript();
-      }
-      onAnswer();
-      pending = null;
-      failures = 0;
-      expiredResends = 0;
-      setInputEnabled(true);
-      sync();  // the answer was the last reason to keep a hidden chat open
-    };
-  }
-
   // ── Send ─────────────────────────────────────────────────────────────────
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     const query = input.value.trim();
-    if (!query || pending || !ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!query || !connection.canSend()) return;
 
     hideStarters();
     appendMessage('user', query);
@@ -832,12 +516,11 @@ function createChat({
 
     transcript += `User: ${query}\n`;
     saveTranscript();
-    pending = { query, corpus_id: activeCorpus, transcript };
-    ws.send(JSON.stringify(pending));
+    connection.send({ query, corpus_id: activeCorpus, transcript });
     input.value = '';
   });
 
-  return { sync };
+  return { sync: connection.sync };
 }
 
 function svgIcon(path) {
