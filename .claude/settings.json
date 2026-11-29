@@ -14,6 +14,13 @@
       "Bash(python:*)",
       "Bash(npm test:*)",
       "Bash(npm run:*)"
+    ],
+    "deny": [
+      "Bash(git clean:*)",
+      "Bash(git reset --hard:*)",
+      "Bash(git push --force:*)",
+      "Bash(git push -f:*)",
+      "Bash(git push --force-with-lease:*)"
     ]
   }
 }
