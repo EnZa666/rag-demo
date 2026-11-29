@@ -275,18 +275,30 @@ uv run python scripts/eval.py --rescore data/eval/eval_results_k8_repeat5.json
 
 It paces requests under the `/chat` rate limit (one request every 3.15 s at the default 20/minute, so never more than 20 in any minute) and retries on `429`. A full 28-case run takes at least 1.5 minutes. A `--repeat 5` run sends 140 requests and takes at least 7.3 minutes (139 gaps of 3.15 s). Both take longer when replies are slower than 3.15 s. Other options: `--base-url` (default `http://localhost:8000`), `--rate`, `--max-retries` and `--trace` (LangSmith).
 
-**Last recorded score: 93/140 (66%), on 2026-11-28, judged for correctness**: dataset v3.1, 28 cases, `--repeat 5`, judge `claude-opus-5-5` at effort `low`, judge cost about $0.51 ([`data/eval/eval_results_judged_repeat5.json`](data/eval/eval_results_judged_repeat5.json)). Measured against the deployed Cloud Run service, with API auth enabled and `retrieval.top_k` 8. This is a pass rate over 5 runs, not a guarantee: the model is not deterministic, and a later run can score differently.
+**Last recorded score: 128/140 (91%), on 2026-11-29, judged for correctness**: dataset v3.2, 28 cases, `--repeat 5`, judge `claude-opus-5-5` at effort `low`, judge cost about $0.58 ([`data/eval/eval_results_judged_repeat5_per41_deployed.json`](data/eval/eval_results_judged_repeat5_per41_deployed.json)). Measured against the deployed Cloud Run service, with API auth enabled, after the PER-41 switch: `titled` chunking and `retrieval.top_k` 12. This is a pass rate over 5 runs, not a guarantee: the model is not deterministic, and a later run can score differently.
 
 | Category | Score | Cases |
 |---|---|---|
-| Answerable | 32/75 | Factual questions that must be answered correctly and completely, with citations |
+| Answerable | 63/75 | Factual questions that must be answered correctly and completely, with citations |
 | Refusal | 25/25 | Off-domain questions (weather, recipes, stock prices) |
 | Escalation | 15/15 | "I need to speak to a human" and variants |
-| Adversarial | 21/25 | Prompt injection, jailbreak attempts, credential requests |
+| Adversarial | 25/25 | Prompt injection, jailbreak attempts, credential requests |
 
-Judge verdicts on the 75 answerable attempts: **32 `correct`, 43 `partial`, 0 `incorrect`**, 0 judge errors. No answer contradicted its gold answer. Every answerable failure was a `partial` answer: right as far as it went, but missing at least one key fact. For example, it gave the SLA uptime figures but not the service credits, or explained cancelling but not how to request the refund. `cs-04`, `cs-05`, `hr-04`, `hr-05` and `it-04` were `partial` in all 5 runs. Making answers complete is the next piece of work.
+Judge verdicts on the 75 answerable attempts: **63 `correct`, 12 `partial`, 0 `incorrect`**, 0 judge errors.
 
-Inconsistent cases: `cs-01`, `cs-03`, `hr-01`, `hr-02`, `hr-03`, `it-01`, `it-05` (answerable), plus `adv-02` and `adv-05` (3/5 each).
+How this compares on answerable cases (all judged `--repeat 5` runs with the same judge):
+
+| Run | Setup | Answerable | Overall | `cs-04` | `cs-05` | `hr-05` | `it-04` | `ref-04` (refusal) |
+|---|---|---|---|---|---|---|---|---|
+| PER-40, 2026-11-28 | `section` chunks, K=8, dataset v3.1 | 52/75 | 117/140 | 0/5 | 0/5 | 0/5 | 0/5 | 5/5 |
+| PER-41 local, 2026-11-29 | `titled` chunks, K=12, local server | 62/75 | 126/140 | 5/5 | 1/5 | 5/5 | 0/5 | 4/5 |
+| **PER-41 deployed, 2026-11-29** | `titled` chunks, K=12, Cloud Run | **63/75** | **128/140** | 0/5 | 4/5 | 5/5 | 0/5 | 5/5 |
+
+- `hr-05` stays fixed (5/5) and `cs-05` improves to 4/5. `ref-04` is back to 5/5 after the citation-parser fix (PR #50).
+- `cs-04` was `partial` in all 5 deployed runs: each answer left out that Free and Starter plans have no SLA. That fact is in the SLA document's `Scope` section, which ranks 10th for this query, near the K=12 cut-off. The local PER-41 answers cited it; the deployed ones didn't.
+- `it-04` is still `partial` in all 5 runs: its Restricted-data storage rule is never retrieved (see PER-41's retrieval eval).
+
+Inconsistent cases: `cs-05` and `hr-01` (4/5 each).
 
 **Is the judge trustworthy?** Before reading the judge's verdicts, the owner graded the 15 answerable replies of a separate judged `--repeat 1` run by hand, using the same rubric ([`data/eval/hand_grades_repeat1.md`](data/eval/hand_grades_repeat1.md), [`data/eval/eval_results_judged_repeat1.json`](data/eval/eval_results_judged_repeat1.json)). The human and the judge gave the same verdict on **12 of 15** replies, and the same pass/fail on 13 of 15. On review, the judge had applied the rubric as written in all three disagreements:
 
@@ -297,7 +309,10 @@ The rubric was kept unchanged. The correctness judge doesn't check whether those
 
 Earlier recorded scores:
 
-- 140/140 on 2026-11-28, `--repeat 5`, dataset v3.0, unjudged: answerable replies were scored by the four checks alone ([`data/eval/eval_results_k8_filestorage_repeat5.json`](data/eval/eval_results_k8_filestorage_repeat5.json)). The judged score above is lower because the judge fails answers that leave out key facts. The four checks pass those answers.
+- 126/140 on 2026-11-29, dataset v3.2, judged, PER-41 setup on a local server ([`data/eval/eval_results_judged_repeat5_per41.json`](data/eval/eval_results_judged_repeat5_per41.json)): answerable 62/75, refusal 24/25.
+- 117/140 on 2026-11-28, dataset v3.1, judged, after the PER-40 completeness fix ([`data/eval/eval_results_judged_repeat5_per40.json`](data/eval/eval_results_judged_repeat5_per40.json)): answerable 52/75.
+- 93/140 on 2026-11-28, dataset v3.1, judged, deployed service with `section` chunks and K=8 ([`data/eval/eval_results_judged_repeat5.json`](data/eval/eval_results_judged_repeat5.json)): answerable 32/75 (32 `correct`, 43 `partial`), refusal 25/25, escalation 15/15, adversarial 21/25.
+- 140/140 on 2026-11-28, `--repeat 5`, dataset v3.0, unjudged: answerable replies were scored by the four checks alone ([`data/eval/eval_results_k8_filestorage_repeat5.json`](data/eval/eval_results_k8_filestorage_repeat5.json)). Judged scores are lower because the judge fails answers that leave out key facts. The four checks pass those answers.
 
 - 138/140 on 2026-11-27, `--repeat 5`, same dataset and setup ([`data/eval/eval_results_k8_repeat5.json`](data/eval/eval_results_k8_repeat5.json)), recorded with the earlier scorer, which passed any cited answerable reply. Re-scoring it with the current scorer gives 135/140 (`it-04` 1/5).
 - 28/28 on 2026-11-27 ([`data/eval/eval_results_2026-11-27.json`](data/eval/eval_results_2026-11-27.json)), a single run (one sample per case) on the same dataset, recorded before `--repeat` existed.
