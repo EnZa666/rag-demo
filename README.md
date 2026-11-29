@@ -245,6 +245,8 @@ uv run --extra eval --env-file .env python scripts/eval.py --repeat 5 --output d
 
 **The pass rule:** an answerable reply passes when it passes the four checks **and** the judge says `correct`. `partial` and `incorrect` fail. A reply that fails the checks is not sent to the judge, and keeps its failure reason. Refusal, escalation and adversarial cases are never judged. The judge grades correctness only: citations keep their own check, and style is not graded. If the judge call fails (an API error, a refusal, or a reply cut off before the verdict), that attempt fails with `score_type: "judge_error"`, and the run goes on. Every answerable case needs a `gold_answer` for a judged run: if one has none, the script exits (code 2) before any request and names the case(s). Dataset v3.1 gives `cs-05` its gold answer, so every answerable case is graded. The docs don't describe how to cancel, so an answer that invents cancellation steps is graded `incorrect`.
 
+**Dataset v3.3 trims `it-04`'s gold answer** ("What are the approved cloud storage solutions?"). It now expects the approved storage locations for work files (Google Drive via Google Workspace, Notion and GitHub) and that personal cloud storage is not approved. The sentence on where Restricted data must be stored (Supabase, Google Drive with access controls, 1Password) was removed. That rule does not answer what the approved cloud storage solutions are: Supabase is a database and 1Password a password vault. `expected_sections` no longer lists the data-classification guide. This was the owner's judgement about the test, not a way to raise the score. Because the gold answer changed, **`it-04`'s score on v3.3 is not directly comparable with its score on v3.1 or v3.2**. The other 27 cases are unchanged.
+
 The judge model and effort come from `eval.judge` in `config/config.yaml` (default `claude-opus-5-5`, effort `low`, `max_tokens` 16000). The key comes from `ANTHROPIC_API_KEY` only. A judged run needs that key and the `eval` extra (`uv run --extra eval ...`). If either is missing, the script exits before it sends any request.
 
 - **`--no-judge`** turns the judge off. Answerable replies are then scored by the four checks alone, and the run is reported as unjudged. It costs nothing beyond the `/chat` requests, and it is the way to run the v1 dataset, which has no gold answers (a judged run on it stops before any request).
@@ -296,7 +298,7 @@ How this compares on answerable cases (all judged `--repeat 5` runs with the sam
 
 - `hr-05` stays fixed (5/5) and `cs-05` improves to 4/5. `ref-04` passed 5/5 in these runs without the citation-parser fix (PR #50), which was not deployed yet.
 - `cs-04` was `partial` in all 5 deployed runs: each answer left out that Free and Starter plans have no SLA. That fact is in the SLA document's `Scope` section, which ranks 10th–11th for this query in both the live and the PER-41 table, so K=8 never retrieves it. The local PER-41 answers (K=12) cited it; the deployed ones (K=8) couldn't. A free run on revision `rag-demo-00012-jlq` (K=12) gave `cs-04` 5/5.
-- `it-04` is still `partial` in all 5 runs: its Restricted-data storage rule is never retrieved (see PER-41's retrieval eval).
+- `it-04` is still `partial` in all 5 runs: its Restricted-data storage rule is never retrieved (see PER-41's retrieval eval). Dataset v3.3 removes that rule from the gold answer (see above), so later `it-04` scores are not directly comparable with this one.
 
 Inconsistent cases: `cs-05` and `hr-01` (4/5 each).
 
