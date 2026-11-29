@@ -314,6 +314,59 @@ def test_sources_first_without_blank_line_keeps_multiline_answer():
     )
 
 
+@pytest.mark.parametrize(
+    "raw, citations",
+    [
+        ("Sources: Returns Policy — Returns\n\nWithin 30 days.", ["Returns Policy — Returns"]),
+        ("Sources: Returns Policy — Returns\nWithin 30 days.", ["Returns Policy — Returns"]),
+        ("Sources: refund-policy - Returns\n\nWithin 30 days.", ["refund-policy - Returns"]),
+        (
+            "Sources:\n- Returns Policy — Returns\n• Billing FAQ — Refunds\n\nWithin 30 days.",
+            ["Returns Policy — Returns", "Billing FAQ — Refunds"],
+        ),
+        (
+            "Sources:\n- Returns Policy — Returns\nWithin 30 days.",
+            ["Returns Policy — Returns"],
+        ),
+    ],
+)
+def test_sources_first_keeps_unbracketed_citations(raw, citations):
+    assert _parse_with_format(raw) == ("Within 30 days.", citations, "sources_first")
+
+
+def test_sources_first_unbracketed_placeholder_is_a_refusal():
+    raw = "Sources: None — no relevant passages\n\nI can't find that."
+    assert _parse_with_format(raw)[1:] == ([], "empty_sources")
+
+
+@pytest.mark.parametrize(
+    "first_answer_line",
+    ["[See the portal] is the form.", "- [See the portal] is the form."],
+)
+def test_sources_first_answer_starting_with_brackets_is_not_a_citation(first_answer_line):
+    raw = f"Sources: [refund-policy — Returns]\n{first_answer_line}\nRefunds take 5 days."
+    answer, citations, fmt = _parse_with_format(raw)
+    assert citations == ["refund-policy — Returns"]
+    assert answer == f"{first_answer_line}\nRefunds take 5 days."
+    assert fmt == "sources_first"
+
+
+def test_sources_first_bulleted_answer_after_bracketed_block_is_not_a_citation():
+    raw = "Sources: [refund-policy — Returns]\n- Monthly plans — no refund\n- Annual plans — prorated"
+    answer, citations, _ = _parse_with_format(raw)
+    assert citations == ["refund-policy — Returns"]
+    assert answer == "- Monthly plans — no refund\n- Annual plans — prorated"
+
+
+def test_sources_first_comma_separated_bracket_line_is_a_citation_line():
+    raw = "Sources:\n[refund-policy — Returns], [billing-faq — Refunds]\nWithin 30 days."
+    assert _parse_with_format(raw) == (
+        "Within 30 days.",
+        ["refund-policy — Returns", "billing-faq — Refunds"],
+        "sources_first",
+    )
+
+
 def test_sources_first_drops_trailing_sources_block():
     raw = (
         "Sources: [refund-policy — Returns]\n\n"

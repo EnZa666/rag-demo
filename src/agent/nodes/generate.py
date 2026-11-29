@@ -110,9 +110,11 @@ _DEFAULT_SYSTEM = _SYSTEM_TEMPLATES["customer_support"]
 _CITATION_RE = re.compile(r"\[([^\]]+)\]")
 
 _SOURCES_MARKER = "Sources:"
-# A line that continues a Sources block: "[...]" or "Sources:", after an
-# optional list bullet.
-_BLOCK_LINE_RE = re.compile(r"[ \t]*(?:[-*•][ \t]*)?(?:\[|Sources:)")
+# Lines that continue a Sources block (see _is_block_line): a list bullet,
+# and a line holding nothing but bracketed items separated by commas or
+# spaces, so prose that starts with "[...]" is not taken as a citation.
+_BULLET_RE = re.compile(r"^[-*•][ \t]*")
+_BRACKETS_ONLY_RE = re.compile(r"(?:\[[^\]]+\][ \t]*,?[ \t]*)+")
 # A Sources block the model repeats after a sources-first answer.
 _TRAILING_SOURCES_RE = re.compile(r"^[ \t]*Sources:", re.MULTILINE)
 
@@ -190,7 +192,8 @@ def _parse_with_format(raw: str) -> tuple[str, list[str], str]:
     Sources-first (the reply, after leading whitespace, starts with
     'Sources:'): the Sources block runs to the first blank line, or to the
     first line that is not a citation line if that comes sooner (see
-    _split_sources_block), and its citations are the bracketed items in it. The answer is the rest, with any
+    _split_sources_block). Its citations are the bracketed items in it, or
+    unbracketed 'Doc — Section' lines if it has none (as for sources last). The answer is the rest, with any
     later line starting with 'Sources:' dropped together with everything after
     it. Otherwise (sources last, as before PER-52): split on the FIRST
     'Sources:' and collect all citations after it.
@@ -208,8 +211,7 @@ def _parse_with_format(raw: str) -> tuple[str, list[str], str]:
         if trailing:
             answer = answer[: trailing.start()]
         answer = answer.strip()
-        citations = [c.strip() for c in _CITATION_RE.findall(sources_block)]
-        citations = [c for c in citations if not _is_placeholder(c)]
+        citations = _extract_citations(sources_block)
         if not answer:
             citations = []
         fmt = FORMAT_SOURCES_FIRST if citations else FORMAT_EMPTY_SOURCES
@@ -225,26 +227,42 @@ def _split_sources_block(rest: str) -> tuple[str, str]:
     """Split the text after a leading 'Sources:' into (block, answer).
 
     The first line belongs to the block. The block then runs while lines are
-    citation lines ('[...]' or 'Sources:', optionally after a list bullet), and
-    ends at the first blank line or the first other line. So a reply that
-    omits the blank line after its Sources block keeps its answer.
+    citation lines (see _is_block_line), and ends at the first blank line or
+    the first other line. So a reply that omits the blank line after its
+    Sources block keeps its answer.
     """
     lines = rest.splitlines(keepends=True)
     end = 1
-    while end < len(lines) and _BLOCK_LINE_RE.match(lines[end]):
+    while end < len(lines) and _is_block_line(lines[end], "".join(lines[:end])):
         end += 1
     return "".join(lines[:end]), "".join(lines[end:])
 
 
-def _parse_sources_last(raw: str) -> tuple[str, list[str]]:
-    """Split on the FIRST 'Sources:' occurrence and collect all citations after it."""
-    idx = raw.find(_SOURCES_MARKER)
-    if idx == -1:
-        return raw.strip(), []
+def _is_block_line(line: str, block_so_far: str) -> bool:
+    """True if line continues a Sources block.
 
-    answer = raw[:idx].strip()
-    sources_block = raw[idx + len(_SOURCES_MARKER):]
+    After an optional list bullet, a citation line starts with 'Sources:' or
+    holds only bracketed items. A bulleted unbracketed 'Doc — Section' line
+    also counts, but only while the block has no bracketed citation yet.
+    """
+    text = line.strip()
+    core = _BULLET_RE.sub("", text)
+    if not core:
+        return False
+    if core.startswith(_SOURCES_MARKER) or _BRACKETS_ONLY_RE.fullmatch(core):
+        return True
+    return (
+        core != text
+        and not _CITATION_RE.search(block_so_far)
+        and (" — " in core or " - " in core)
+    )
 
+
+def _extract_citations(sources_block: str) -> list[str]:
+    """Citations in a Sources block: bracketed items, else 'Doc — Section' lines.
+
+    Placeholders are dropped.
+    """
     # Grab every [...] bracketed citation anywhere in the sources block
     citations = [c.strip() for c in _CITATION_RE.findall(sources_block)]
 
@@ -255,5 +273,13 @@ def _parse_sources_last(raw: str) -> tuple[str, list[str]]:
             if line and (" — " in line or " - " in line):
                 citations.append(line.lstrip("•- ").strip())
 
-    citations = [c for c in citations if not _is_placeholder(c)]
-    return answer, citations
+    return [c for c in citations if not _is_placeholder(c)]
+
+
+def _parse_sources_last(raw: str) -> tuple[str, list[str]]:
+    """Split on the FIRST 'Sources:' occurrence and collect all citations after it."""
+    idx = raw.find(_SOURCES_MARKER)
+    if idx == -1:
+        return raw.strip(), []
+    answer = raw[:idx].strip()
+    return answer, _extract_citations(raw[idx + len(_SOURCES_MARKER):])
