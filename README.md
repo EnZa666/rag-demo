@@ -275,7 +275,7 @@ uv run python scripts/eval.py --rescore data/eval/eval_results_k8_repeat5.json
 
 It paces requests under the `/chat` rate limit (one request every 3.15 s at the default 20/minute, so never more than 20 in any minute) and retries on `429`. A full 28-case run takes at least 1.5 minutes. A `--repeat 5` run sends 140 requests and takes at least 7.3 minutes (139 gaps of 3.15 s). Both take longer when replies are slower than 3.15 s. Other options: `--base-url` (default `http://localhost:8000`), `--rate`, `--max-retries` and `--trace` (LangSmith).
 
-**Last recorded score: 128/140 (91%), on 2026-11-29, judged for correctness**: dataset v3.2, 28 cases, `--repeat 5`, judge `claude-opus-5-5` at effort `low`, judge cost about $0.58 ([`data/eval/eval_results_judged_repeat5_per41_deployed.json`](data/eval/eval_results_judged_repeat5_per41_deployed.json)). Measured against the deployed Cloud Run service, with API auth enabled, after the PER-41 switch: `titled` chunking and `retrieval.top_k` 12. This is a pass rate over 5 runs, not a guarantee: the model is not deterministic, and a later run can score differently.
+**Last recorded score: 128/140 (91%), on 2026-11-29, judged for correctness**: dataset v3.2, 28 cases, `--repeat 5`, judge `claude-opus-5-5` at effort `low`, judge cost about $0.58 ([`data/eval/eval_results_judged_repeat5_per41_deployed.json`](data/eval/eval_results_judged_repeat5_per41_deployed.json)). Measured against the deployed Cloud Run service, with API auth enabled, running **PER-40 code at `retrieval.top_k` 8**, reading the re-ingested `titled` chunks. This is not a measurement after the PER-41 switch: the deployed image had not been rebuilt since PER-40. PER-41 (`retrieval.top_k` 12 and the ref-04 citation-parser fix) was deployed afterwards, on 2026-11-29, as revision `rag-demo-00012-jlq`, and has not had a judged run yet. The file name says `per41_deployed`; the numbers stand, only the label changed. This is a pass rate over 5 runs, not a guarantee: the model is not deterministic, and a later run can score differently.
 
 | Category | Score | Cases |
 |---|---|---|
@@ -292,10 +292,10 @@ How this compares on answerable cases (all judged `--repeat 5` runs with the sam
 |---|---|---|---|---|---|---|---|---|
 | PER-40, 2026-11-28 | `section` chunks, K=8, dataset v3.1 | 52/75 | 117/140 | 0/5 | 0/5 | 0/5 | 0/5 | 5/5 |
 | PER-41 local, 2026-11-29 | `titled` chunks, K=12, local server | 62/75 | 126/140 | 5/5 | 1/5 | 5/5 | 0/5 | 4/5 |
-| **PER-41 deployed, 2026-11-29** | `titled` chunks, K=12, Cloud Run | **63/75** | **128/140** | 0/5 | 4/5 | 5/5 | 0/5 | 5/5 |
+| **Deployed PER-40 code, 2026-11-29** | `titled` chunks, K=8, Cloud Run (before the PER-41 deploy) | **63/75** | **128/140** | 0/5 | 4/5 | 5/5 | 0/5 | 5/5 |
 
-- `hr-05` stays fixed (5/5) and `cs-05` improves to 4/5. `ref-04` is back to 5/5 after the citation-parser fix (PR #50).
-- `cs-04` was `partial` in all 5 deployed runs: each answer left out that Free and Starter plans have no SLA. That fact is in the SLA document's `Scope` section, which ranks 10th for this query, near the K=12 cut-off. The local PER-41 answers cited it; the deployed ones didn't.
+- `hr-05` stays fixed (5/5) and `cs-05` improves to 4/5. `ref-04` passed 5/5 in these runs without the citation-parser fix (PR #50), which was not deployed yet.
+- `cs-04` was `partial` in all 5 deployed runs: each answer left out that Free and Starter plans have no SLA. That fact is in the SLA document's `Scope` section, which ranks 10th–11th for this query in both the live and the PER-41 table, so K=8 never retrieves it. The local PER-41 answers (K=12) cited it; the deployed ones (K=8) couldn't. A free run on revision `rag-demo-00012-jlq` (K=12) gave `cs-04` 5/5.
 - `it-04` is still `partial` in all 5 runs: its Restricted-data storage rule is never retrieved (see PER-41's retrieval eval).
 
 Inconsistent cases: `cs-05` and `hr-01` (4/5 each).
