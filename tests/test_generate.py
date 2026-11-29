@@ -278,6 +278,42 @@ def test_sources_first_empty_answer_has_no_citations(raw):
     assert fmt == "empty_sources"
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "Sources: [refund-policy — Returns]\nReturns are accepted within 30 days.",
+        "Sources: [refund-policy — Returns]\r\nReturns are accepted within 30 days.",
+        "Sources: [refund-policy — Returns]\n[billing-faq — Refunds]\n"
+        "Returns are accepted within 30 days.",
+        "Sources: [refund-policy — Returns]\nSources: [billing-faq — Refunds]\n"
+        "Returns are accepted within 30 days.",
+        "Sources:\n- [refund-policy — Returns]\n* [billing-faq — Refunds]\n"
+        "Returns are accepted within 30 days.",
+    ],
+)
+def test_sources_first_without_blank_line_keeps_the_answer(raw):
+    answer, citations, fmt = _parse_with_format(raw)
+    assert answer == "Returns are accepted within 30 days."
+    assert citations[0] == "refund-policy — Returns"
+    assert fmt == "sources_first"
+
+
+def test_sources_first_without_blank_line_keeps_multiline_answer():
+    raw = (
+        "Sources: [refund-policy — Returns]\n"
+        "Returns are accepted within 30 days.\n"
+        "[See the portal] for the form.\n\n"
+        "Refunds take 5 days."
+    )
+    answer, citations, _ = _parse_with_format(raw)
+    assert citations == ["refund-policy — Returns"]
+    assert answer == (
+        "Returns are accepted within 30 days.\n"
+        "[See the portal] for the form.\n\n"
+        "Refunds take 5 days."
+    )
+
+
 def test_sources_first_drops_trailing_sources_block():
     raw = (
         "Sources: [refund-policy — Returns]\n\n"

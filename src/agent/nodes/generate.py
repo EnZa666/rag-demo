@@ -110,8 +110,9 @@ _DEFAULT_SYSTEM = _SYSTEM_TEMPLATES["customer_support"]
 _CITATION_RE = re.compile(r"\[([^\]]+)\]")
 
 _SOURCES_MARKER = "Sources:"
-# End of a sources-first block: the first blank (or whitespace-only) line.
-_BLANK_LINE_RE = re.compile(r"\n[ \t]*\r?\n")
+# A line that continues a Sources block: "[...]" or "Sources:", after an
+# optional list bullet.
+_BLOCK_LINE_RE = re.compile(r"[ \t]*(?:[-*•][ \t]*)?(?:\[|Sources:)")
 # A Sources block the model repeats after a sources-first answer.
 _TRAILING_SOURCES_RE = re.compile(r"^[ \t]*Sources:", re.MULTILINE)
 
@@ -187,8 +188,9 @@ def _parse_with_format(raw: str) -> tuple[str, list[str], str]:
     """Split a model reply into (answer, citations, format).
 
     Sources-first (the reply, after leading whitespace, starts with
-    'Sources:'): the Sources block runs to the first blank line and its
-    citations are the bracketed items in it. The answer is the rest, with any
+    'Sources:'): the Sources block runs to the first blank line, or to the
+    first line that is not a citation line if that comes sooner (see
+    _split_sources_block), and its citations are the bracketed items in it. The answer is the rest, with any
     later line starting with 'Sources:' dropped together with everything after
     it. Otherwise (sources last, as before PER-52): split on the FIRST
     'Sources:' and collect all citations after it.
@@ -201,12 +203,7 @@ def _parse_with_format(raw: str) -> tuple[str, list[str], str]:
     """
     stripped = raw.lstrip()
     if stripped.startswith(_SOURCES_MARKER):
-        rest = stripped[len(_SOURCES_MARKER):]
-        blank = _BLANK_LINE_RE.search(rest)
-        if blank:
-            sources_block, answer = rest[: blank.start()], rest[blank.end():]
-        else:
-            sources_block, answer = rest, ""
+        sources_block, answer = _split_sources_block(stripped[len(_SOURCES_MARKER):])
         trailing = _TRAILING_SOURCES_RE.search(answer)
         if trailing:
             answer = answer[: trailing.start()]
@@ -222,6 +219,21 @@ def _parse_with_format(raw: str) -> tuple[str, list[str], str]:
     if not answer:
         citations = []
     return answer, citations, FORMAT_SOURCES_LAST
+
+
+def _split_sources_block(rest: str) -> tuple[str, str]:
+    """Split the text after a leading 'Sources:' into (block, answer).
+
+    The first line belongs to the block. The block then runs while lines are
+    citation lines ('[...]' or 'Sources:', optionally after a list bullet), and
+    ends at the first blank line or the first other line. So a reply that
+    omits the blank line after its Sources block keeps its answer.
+    """
+    lines = rest.splitlines(keepends=True)
+    end = 1
+    while end < len(lines) and _BLOCK_LINE_RE.match(lines[end]):
+        end += 1
+    return "".join(lines[:end]), "".join(lines[end:])
 
 
 def _parse_sources_last(raw: str) -> tuple[str, list[str]]:
