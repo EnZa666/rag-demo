@@ -1,12 +1,21 @@
+# Build and push the app image. scripts/deploy.ps1 runs this with
+#   --substitutions=_BUILD_COMMIT=<full SHA of the commit being built>
+# so GET /health can report which commit the service runs (PER-44). Without it
+# the image reports "unknown".
 steps:
   - name: 'gcr.io/cloud-builders/docker'
     args:
       - build
       - -f
       - deploy/Dockerfile
+      - --build-arg
+      - BUILD_COMMIT=${_BUILD_COMMIT}
       - -t
       - us-central1-docker.pkg.dev/$PROJECT_ID/rag-demo/app:latest
       - .
+
+substitutions:
+  _BUILD_COMMIT: unknown
 
 images:
   - us-central1-docker.pkg.dev/$PROJECT_ID/rag-demo/app:latest

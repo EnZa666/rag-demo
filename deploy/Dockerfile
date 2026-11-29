@@ -24,6 +24,13 @@ COPY main.py ./
 RUN adduser --disabled-password --gecos "" appuser && chown -R appuser /app
 USER appuser
 
+# The git commit this image is built from, reported by GET /health (PER-44).
+# cloudbuild.yaml passes it from the _BUILD_COMMIT substitution; a plain
+# `docker build` without --build-arg reports "unknown". Set late so a new
+# commit doesn't invalidate the dependency layers above.
+ARG BUILD_COMMIT=unknown
+ENV BUILD_COMMIT=${BUILD_COMMIT}
+
 # Cloud Run expects the PORT env var; default 8080
 ENV PORT=8080
 
