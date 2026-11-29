@@ -206,7 +206,7 @@ uv run --frozen --extra dev playwright install chromium   # once: the browser fo
 uv run --frozen --extra dev pytest -q
 ```
 
-The tests need no `.env` and no network: they stub Supabase, Ark and Slack. `tests/widget_browser/` drives the built widget in headless Chromium against a local server, so build it first. CI (`.github/workflows/ci.yml`) runs the same commands on every pull request and on pushes to `master`, plus `tsc --noEmit` in `widget/` and a check that the gzipped `rag-widget.js` stays at or under 90 KB.
+The tests need no `.env` and no network: they stub Supabase, Ark and Slack. `tests/widget_browser/` drives the built widget in headless Chromium against a local server, so build it first. CI (`.github/workflows/ci.yml`) runs the same commands on every pull request and on pushes to `master`, plus `tsc --noEmit` in `widget/` and a check that the gzipped `rag-widget.js` stays at or under 105 KB (the owner raised the PER-46 budget from 90 KB because React plus react-dom is about 69 KB gzipped, not the estimated 45 KB).
 
 ### Eval
 

@@ -151,7 +151,7 @@ Only one widget per page. A second tag is ignored, with a console warning.
 
 ### Widget bundle
 
-* Served as static files at `/widget/` by the FastAPI app, and copyable to any static host or CDN. Files: `rag-widget.js` (one ES module) and its CSS. Since PER-46 the source is a React app in `widget/`, built by Vite with `marked` and `DOMPurify` bundled in; there is no `vendor/` folder. No CDN at runtime, no globals added to `window`.
+* Served as static files at `/widget/` by the FastAPI app, and copyable to any static host or CDN. Files: `rag-widget.js` (one ES module) and its CSS. Since PER-46 the source is a React app in `widget/`, built by Vite with `marked` and `DOMPurify` bundled in; there is no `vendor/` folder. No CDN at runtime, no globals added to `window`. Size budget: `rag-widget.js` at most 105 KB gzipped, checked in CI (PER-50: the owner raised the PER-46 budget from 90 KB because React plus react-dom is about 69 KB gzipped, not the estimated 45 KB).
 * Renders into one host element (`<div id="rag-widget-root">`) appended to `<body>`, with an open Shadow DOM. All widget CSS lives inside the shadow root. The host element has `position: fixed` and `z-index: 2147483000`.
 * `data-primary-color` sets a CSS custom property inside the shadow root.
 * Assistant answers are rendered with `DOMPurify.sanitize(marked.parse(...))`, as today. The widget now runs inside the client's page, so an XSS here hits the client's origin. Never use `innerHTML` for any other value.
