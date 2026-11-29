@@ -44,7 +44,16 @@ def eval_module(monkeypatch):
         raise AssertionError("tests must not build a real Anthropic client")
 
     monkeypatch.setattr(module, "anthropic_client", no_real_client)
+    # GET /health is stubbed by default so the /chat mocks see only /chat requests;
+    # the target tests below call the real one (module.real_fetch_target).
+    module.real_fetch_target = module.fetch_target
+    monkeypatch.setattr(
+        module, "fetch_target", lambda base_url, timeout=30.0: dict(STUB_TARGET, base_url=base_url)
+    )
     return module
+
+
+STUB_TARGET = {"base_url": "", "commit": "6a3d518775319cb424aeeca126bff0fc9a0528f4", "top_k": 12}
 
 
 # Token usage every fake Claude reply reports, so judge totals can be checked.
@@ -803,8 +812,8 @@ def test_repeat_output_saves_every_attempt_and_summary(eval_module, per_case, mo
     out = tmp_path / "results.json"
     _run(eval_module, monkeypatch, "--repeat", "2", "--rate", "0", "--output", str(out))
     saved = json.loads(out.read_text(encoding="utf-8"))
-    assert set(saved) == {"dataset", "repeat", "judge", "complete", "attempts_done",
-                          "attempts_total", "summary", "results"}
+    assert set(saved) == {"dataset", "target", "repeat", "judge", "complete",
+                          "attempts_done", "attempts_total", "summary", "results"}
     assert (saved["complete"], saved["attempts_done"], saved["attempts_total"]) == (True, 6, 6)
     # Judging is on: the 3 attempts that pass the checks are judged (fake: correct).
     assert saved["judge"] == {"model": "claude-opus-5-5", "effort": "low", "calls": 3,
@@ -1634,8 +1643,8 @@ def test_results_file_shape_from_a_fake_judged_run(eval_module, per_case, fake_c
     _run(eval_module, monkeypatch, "--rate", "0", "--repeat", "2", "--output", str(out))
     saved = json.loads(out.read_text(encoding="utf-8"))
 
-    assert set(saved) == {"dataset", "repeat", "judge", "complete", "attempts_done",
-                          "attempts_total", "summary", "results"}
+    assert set(saved) == {"dataset", "target", "repeat", "judge", "complete",
+                          "attempts_done", "attempts_total", "summary", "results"}
     assert (saved["complete"], saved["attempts_done"], saved["attempts_total"]) == (True, 6, 6)
     assert set(saved["judge"]) == JUDGE_INFO_KEYS
     assert saved["judge"] == {
@@ -2091,3 +2100,127 @@ def test_rescore_older_complete_files_without_the_new_fields(
 def test_rescore_and_resume_together_are_refused(eval_module, no_network, monkeypatch, capsys):
     assert _rescore(eval_module, monkeypatch, "a.json", "--resume", "b.json") == 2
     assert "can't be used together" in capsys.readouterr().err
+
+
+# ── target: the build under test, from GET /health (PER-44) ───────────────
+
+
+def _health_client(eval_module, monkeypatch, handler):
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        eval_module.httpx, "Client",
+        lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
+    )
+
+
+def test_fetch_target_reads_commit_and_top_k(eval_module, monkeypatch):
+    seen: list[str] = []
+
+    def handler(request):
+        seen.append(f"{request.method} {request.url}")
+        return httpx.Response(200, json={"status": "ok", "db": "ok", "commit": "abc1234",
+                                         "retrieval": {"top_k": 12}})
+
+    _health_client(eval_module, monkeypatch, handler)
+    target = eval_module.real_fetch_target("https://svc.example")
+    assert target == {"base_url": "https://svc.example", "commit": "abc1234", "top_k": 12}
+    assert seen == ["GET https://svc.example/health"]
+
+
+@pytest.mark.parametrize(
+    "response, error",
+    [
+        (httpx.Response(503), "GET /health failed"),
+        (httpx.Response(200, text="not json"), "GET /health failed"),
+        (httpx.Response(200, json={"status": "ok", "db": "ok"}), "did not report"),
+    ],
+    ids=["http-error", "not-json", "old-build"],
+)
+def test_fetch_target_records_why_the_build_is_unknown(eval_module, monkeypatch, response, error):
+    _health_client(eval_module, monkeypatch, lambda _r: response)
+    target = eval_module.real_fetch_target("http://x")
+    assert (target["commit"], target["top_k"]) == (None, None)
+    assert error in target["error"]
+
+
+def test_fetch_target_survives_a_connection_error(eval_module, monkeypatch):
+    def handler(request):
+        raise httpx.ConnectError("refused", request=request)
+
+    _health_client(eval_module, monkeypatch, handler)
+    target = eval_module.real_fetch_target("http://x")
+    assert target["commit"] is None and "ConnectError" in target["error"]
+
+
+def test_main_records_the_target_in_the_results_file(
+    eval_module, per_case, monkeypatch, capsys, tmp_path
+):
+    out = tmp_path / "results.json"
+    _run(eval_module, monkeypatch, "--rate", "0", "--base-url", "https://svc.example",
+         "--output", str(out))
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert saved["target"] == dict(STUB_TARGET, base_url="https://svc.example")
+    assert f"commit {STUB_TARGET['commit']}, retrieval.top_k 12" in capsys.readouterr().out
+
+
+def test_main_health_request_goes_to_the_target(eval_module, monkeypatch, tmp_path):
+    """Unstubbed: main itself GETs /health on --base-url and saves what it says."""
+    monkeypatch.setattr(eval_module, "fetch_target", eval_module.real_fetch_target)
+    sent: list[str] = []
+
+    def handler(request):
+        sent.append(f"{request.method} {request.url.path}")
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok", "db": "ok", "commit": "unknown",
+                                             "retrieval": {"top_k": 8}})
+        return httpx.Response(200, json=OK_BODY)
+
+    _health_client(eval_module, monkeypatch, handler)
+    _stub_dataset(eval_module, monkeypatch, [RECORD])
+    monkeypatch.setenv("CHAT_API_KEY", "k")
+    out = tmp_path / "results.json"
+    _run(eval_module, monkeypatch, "--no-judge", "--rate", "0", "--output", str(out))
+    assert sent == ["GET /health", "POST /chat"]
+    target = json.loads(out.read_text(encoding="utf-8"))["target"]
+    assert (target["commit"], target["top_k"]) == ("unknown", 8)
+
+
+@pytest.mark.parametrize("key, saved_value", [("commit", "0000000"), ("top_k", 8)])
+def test_resume_refuses_a_different_build(
+    eval_module, per_case, fake_claude, monkeypatch, capsys, tmp_path, key, saved_value
+):
+    attempt = {"id": "stable", "run": 1, "pass": True, "score_type": "refusal", "answer": "",
+               "citations": [], "refused": True, "escalated": False}
+    content = _resume_file(eval_module, [attempt])
+    content["target"] = dict(STUB_TARGET, **{key: saved_value})
+    path = tmp_path / "results.json"
+    path.write_text(json.dumps(content), encoding="utf-8")
+
+    with pytest.raises(SystemExit) as exc:
+        _run(eval_module, monkeypatch, "--rate", "0", "--resume", str(path))
+    assert exc.value.code == 2
+    assert f"target {key}: the file measured {saved_value!r}" in capsys.readouterr().err
+    assert per_case["sent"] == []
+
+
+def test_resume_of_a_file_without_target_records_the_current_one(
+    eval_module, per_case, fake_claude, monkeypatch, tmp_path
+):
+    attempt = {"id": "stable", "run": 1, "pass": True, "score_type": "refusal", "answer": "",
+               "citations": [], "refused": True, "escalated": False}
+    path = tmp_path / "results.json"
+    path.write_text(json.dumps(_resume_file(eval_module, [attempt])), encoding="utf-8")
+    _run(eval_module, monkeypatch, "--rate", "0", "--resume", str(path))
+    assert json.loads(path.read_text(encoding="utf-8"))["target"]["commit"] == STUB_TARGET["commit"]
+
+
+def test_rescore_keeps_the_saved_target(eval_module, per_case, monkeypatch, tmp_path):
+    first = tmp_path / "first.json"
+    _run(eval_module, monkeypatch, "--rate", "0", "--output", str(first))
+    monkeypatch.setattr(eval_module.httpx, "Client", lambda **_kw: pytest.fail("no network"))
+    again = tmp_path / "again.json"
+    with pytest.raises(SystemExit) as exc:
+        _run(eval_module, monkeypatch, "--rescore", str(first), "--output", str(again))
+    assert exc.value.code == 0
+    saved = json.loads(first.read_text(encoding="utf-8"))
+    assert json.loads(again.read_text(encoding="utf-8"))["target"] == saved["target"]

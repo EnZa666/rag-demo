@@ -137,20 +137,24 @@ def _fake_pool(conn):
     return pool
 
 
-def test_health_uses_shared_pool(client):
+def test_health_uses_shared_pool(client, monkeypatch):
+    monkeypatch.delenv("BUILD_COMMIT", raising=False)
     conn = MagicMock()
     conn.execute = AsyncMock()
     client.app.state.pool = _fake_pool(conn)
     with patch("psycopg.connect") as direct_connect:
         resp = client.get("/health")
     assert resp.status_code == 200
-    assert resp.json() == {"status": "ok", "db": "ok"}
+    assert resp.json() == {
+        "status": "ok", "db": "ok", "commit": "unknown", "retrieval": {"top_k": 5},
+    }
     client.app.state.pool.connection.assert_called_once()
     conn.execute.assert_awaited_once_with("SELECT 1")
     direct_connect.assert_not_called()
 
 
-def test_health_reports_db_error(client, caplog):
+def test_health_reports_db_error(client, caplog, monkeypatch):
+    monkeypatch.delenv("BUILD_COMMIT", raising=False)
     conn = MagicMock()
     conn.execute = AsyncMock(side_effect=RuntimeError("boom"))
     client.app.state.pool = _fake_pool(conn)
@@ -158,13 +162,65 @@ def test_health_reports_db_error(client, caplog):
         resp = client.get("/health")
     assert resp.status_code == 200
     # AC-11: the DB error text is not returned to the (unauthenticated) caller...
-    assert resp.json() == {"status": "ok", "db": "error"}
+    assert resp.json() == {
+        "status": "ok", "db": "error", "commit": "unknown", "retrieval": {"top_k": 5},
+    }
     assert "detail" not in resp.json()
     assert "boom" not in resp.text
     # ...but it is logged on the server.
     assert any(
         r.levelno == logging.ERROR and "boom" in r.getMessage() for r in caplog.records
     )
+
+
+def _ok_pool():
+    conn = MagicMock()
+    conn.execute = AsyncMock()
+    return _fake_pool(conn)
+
+
+def test_health_reports_build_commit_and_top_k(client, monkeypatch):
+    """PER-44: /health shows which build runs and its retrieval.top_k."""
+    sha = "6a3d518775319cb424aeeca126bff0fc9a0528f4"
+    monkeypatch.setenv("BUILD_COMMIT", sha)
+    client.app.state.pool = _ok_pool()
+    body = client.get("/health").json()
+    assert body["commit"] == sha
+    assert body["retrieval"] == {"top_k": 5}
+
+
+def test_health_top_k_follows_config(client, app_config):
+    app_module._app_state["config"] = replace(
+        app_config, retrieval=replace(app_config.retrieval, top_k=12)
+    )
+    client.app.state.pool = _ok_pool()
+    assert client.get("/health").json()["retrieval"] == {"top_k": 12}
+
+
+@pytest.mark.parametrize(
+    "value", ["", "unknown", "   ", "not-a-sha", "abc12", "sk-live-0123456789", "a" * 41]
+)
+def test_health_commit_unknown_unless_a_sha(client, monkeypatch, value):
+    """Local runs have no BUILD_COMMIT; anything that isn't a hex SHA reads as unknown,
+    so a mistaken value (even a secret) is never echoed by the public /health."""
+    monkeypatch.setenv("BUILD_COMMIT", value)
+    client.app.state.pool = _ok_pool()
+    resp = client.get("/health")
+    assert resp.json()["commit"] == "unknown"
+    if value.strip():
+        assert value.strip() not in resp.text or value.strip() == "unknown"
+
+
+def test_health_exposes_no_other_config(client, monkeypatch):
+    """Only status, db, commit and retrieval.top_k: no secrets, no other settings."""
+    monkeypatch.setenv("BUILD_COMMIT", "abcdef1")
+    client.app.state.pool = _ok_pool()
+    body = client.get("/health").json()
+    assert set(body) == {"status", "db", "commit", "retrieval"}
+    assert set(body["retrieval"]) == {"top_k"}
+    config = app_module._app_state["config"]
+    for secret in (config.chat_api_key, config.session_token_secret, config.admin_api_key):
+        assert secret and secret not in json.dumps(body)
 
 
 # ── /chat rate limit ──────────────────────────────────────────────────────────

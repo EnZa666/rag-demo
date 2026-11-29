@@ -7,6 +7,8 @@
 
 > **History.** The first version of this runbook targeted `master` at `7fd108d` (API auth only, PER-8 to PER-11) and was tested locally against that commit (see "History" under 6.4). PER-12 is still open: that version was not deployed. `master` has since gained the embedded widget, the CORS / `/ws` `Origin` check and per-visitor rate limits. **Deploy `b4502fa` or later, not `7fd108d`.**
 
+> **Routine deploys (PER-44).** To ship a new `master` without changing env vars, use `scripts/deploy.ps1`, described in [section 12](#12-routine-deploys-scriptsdeployps1-per-44). It builds from a clean clone or worktree at `origin/master`, stops at the first failure, deploys the digest of its own build and checks `/health` afterwards. Sections 1–11 are the one-off PER-12 rollout.
+
 **How to read the markers**
 
 * No marker: read from the ticket, `docs/api-auth/spec.md` or the code.
@@ -296,25 +298,28 @@ Caveat **[inferred]**: values passed on a command line (`--update-env-vars …=$
 
 ### Step 4 (spec): build and push the image
 
-```bash
-gcloud builds submit --config cloudbuild.yaml .
-```
+> ⚠️ **Updated for PER-44.** This step used to read the digest from `:latest` and cross-check it with `gcloud builds list --limit=1`. Don't: on 2026-11-29 gcloud was missing from the PATH, `builds submit` never ran, and `builds list --limit=1` returned the **previous** build, so a stale image was deployed. Take the digest from **your** build's ID, as below, or let `scripts/deploy.ps1` do this whole step (section 12).
 
-Then get the digest of what was just pushed:
+Run from a clean clone or worktree at `origin/master` (3.4), never from a folder with local work:
 
 ```bash
-DIGEST=$(gcloud artifacts docker images describe $IMAGE:latest \
-  --format="value(image_summary.digest)")
+set -e   # stop at the first failed command
+command -v gcloud >/dev/null || { echo "gcloud is not on the PATH"; exit 1; }
+DEPLOY_COMMIT=$(git rev-parse HEAD)
+BUILD_ID=$(gcloud builds submit --config cloudbuild.yaml \
+  --substitutions=_BUILD_COMMIT=$DEPLOY_COMMIT --async --format="value(id)" .)
+echo "BUILD_ID=$BUILD_ID"
+# Wait until it is done; it must end SUCCESS.
+while :; do
+  STATUS=$(gcloud builds describe $BUILD_ID --format="value(status)"); echo "$STATUS"
+  case $STATUS in QUEUED|PENDING|WORKING) sleep 10;; *) break;; esac
+done
+[ "$STATUS" = SUCCESS ] || { echo "build $BUILD_ID: $STATUS, stop"; exit 1; }
+DIGEST=$(gcloud builds describe $BUILD_ID --format="value(results.images[0].digest)")
 echo "DIGEST=$DIGEST"                                  # sha256:…  (not secret)
 ```
 
-Cross-check that the digest belongs to **your** build, since `cloudbuild.yaml` only pushes the moving `:latest` tag **[inferred]**:
-
-```bash
-gcloud builds list --limit=1 --format="value(id,createTime,status,results.images[0].digest)"
-```
-
-The status must be `SUCCESS` and the digest must equal `$DIGEST`. If not (someone else built at the same time), take the digest from your build's row instead. Write `DEPLOY_COMMIT` and `DIGEST` in your deploy notes.
+`_BUILD_COMMIT` puts the commit into the image, so `/health` reports it (PER-44). Write `DEPLOY_COMMIT`, `BUILD_ID` and `DIGEST` in your deploy notes.
 
 Alternatively, if the right image is already in Artifact Registry, skip the build and set `DIGEST` to that image's `sha256:…` digest. Make sure it was built from `b4502fa` or later (an image built from `7fd108d` lacks the widget, the origin check and `TRUSTED_PROXY_HOPS`).
 
@@ -1263,7 +1268,7 @@ Secret values go only into the password manager.
 - [ ] `TRUSTED_PROXY_HOPS=1` ready; `CORS_ALLOWED_ORIGINS` deliberately **not** set (decision box in 4.5)
 
 **Build and deploy**
-- [ ] `gcloud builds submit --config cloudbuild.yaml .` succeeded
+- [ ] `gcloud builds submit` succeeded; `DIGEST` taken from **that** build's ID (`builds describe $BUILD_ID`), not from `builds list --limit=1`
 - [ ] `DIGEST` recorded and matches my build
 - [ ] ONE `gcloud run deploy` with `--image $IMAGE@$DIGEST` and `--update-env-vars CHAT_API_KEY=…,SESSION_TOKEN_SECRET=…,TRUSTED_PROXY_HOPS=1` (**not** `--set-env-vars`), with `--no-traffic --tag per12` (option A) or without (option B)
 - [ ] **10** env vars on the service (7 + 3; `count: 10`, all plain); `TRUSTED_PROXY_HOPS` = `1`; no `CORS_ALLOWED_ORIGINS`; new revision's digest = `DIGEST`
@@ -1315,3 +1320,93 @@ Items 1–9 were found for `7fd108d` and still hold on `b4502fa` unless noted. I
 14. **PER-20's note "if `/ws` refuses same-origin browsers, check that `--proxy-headers` is in the deployed image".** `--proxy-headers` is in the image, but it is not what makes the same-origin check work on Cloud Run: `/ws` builds its own origin from `X-Forwarded-Proto` and `Host` directly (`_ws_origin_allowed`; the Dockerfile comment says so too), and uvicorn ignores forwarded headers from Google's front end anyway (`--forwarded-allow-ips` defaults to `127.0.0.1`). If g2 fails, check `$URL` and the image digest (6.4, case g).
 15. **`--proxy-headers` does not give the client IP on Cloud Run** (PER-22 notes). That is why the rate-limit key uses `TRUSTED_PROXY_HOPS` instead. Do not "fix" it with `--forwarded-allow-ips '*'`: uvicorn would then take the leftmost, client-controlled `X-Forwarded-For` entry.
 16. **PER-22 assumes `--max-instances 1`.** Nothing in the repo (`cloudbuild.yaml`, `deploy/`, the docs) records it and this deploy does not set it, and the in-memory limits are per instance. 3.5 checks it (read-only); a higher value makes the 6.8 B result inconclusive, not failed.
+
+---
+
+## 12. Routine deploys: `scripts/deploy.ps1` (PER-44)
+
+Use this to ship the latest `origin/master` when the env vars stay as they are. It is written for Windows PowerShell 5.1 and also runs on PowerShell 7. Added 2026-11-29, after a deploy reported success but shipped the previous image.
+
+### 12.1 What it does, and where it stops
+
+The script runs these steps in order and **stops at the first one that fails**. It checks the exit code of every command.
+
+1. **gcloud and git are on the PATH.** If not, it stops before running anything else.
+2. **The checkout is clean and is the latest `origin/master`.** It runs `git fetch origin master`. It then refuses any changed or untracked file (`git status --porcelain --untracked-files=all` must print nothing), and any `HEAD` other than `origin/master`: a feature branch, an unpushed commit or a stale checkout.
+3. **Account, project and service.** It reads the active account, the project (`-Project`, else `gcloud config get-value project`), the service's current revision and its URL. These are read-only commands, always with `--format`, so no env var value is printed.
+4. **Build.** `gcloud builds submit --config cloudbuild.yaml --substitutions=_BUILD_COMMIT=<HEAD> --async` returns the ID of **this** build. The script polls `gcloud builds describe <ID>` and stops unless the status is `SUCCESS`.
+5. **Digest from that build.** It reads `gcloud builds describe <ID>`. The build's `_BUILD_COMMIT` must equal `HEAD`, and the digest is the one the build lists for `…/rag-demo/app:latest`. It never uses `gcloud builds list --limit=1` or the moving `:latest` tag.
+6. **Deploy.** `gcloud run deploy rag-demo --region us-central1 --image <image>@<digest> --quiet`. Only `--image` is passed, so the service keeps all its env vars. No secret is passed on the command line or printed.
+7. **Checks after the deploy.** A **new** Ready revision must serve **100%** of traffic and run that digest. `GET <service URL>/health` must report the commit that was built; the script retries for up to 3 minutes. If a check fails, the script prints the rollback command.
+
+`-DryRun` runs steps 1–3 and prints the commands of steps 4–7 without running them. Nothing is built or deployed.
+
+### 12.2 How to run it
+
+**Never run it from `D:\GitHub\rag-demo`.** That folder may have unpushed commits or local files. `gcloud builds submit` uploads the local folder, not GitHub's `master` (the script would refuse that folder anyway if it is not clean and at `origin/master`). Use a fresh clone, or a worktree made with `git worktree add --detach <dir> origin/master` from a clean clone:
+
+```powershell
+# Open a NEW PowerShell window, so the PATH is current. gcloud must answer:
+gcloud --version
+gcloud auth list --filter=status:ACTIVE --format="value(account)"   # your own account
+
+# A fresh clone at origin/master, outside D:\GitHub\rag-demo
+$dir = Join-Path $env:TEMP ("rag-demo-deploy-" + (Get-Date -Format yyyyMMdd-HHmmss))
+git clone --quiet https://github.com/EnZa666/rag-demo.git $dir
+cd $dir
+git log --oneline -1          # the commit that will ship
+
+# 1. Checks only
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\deploy.ps1 -DryRun
+# 2. The real deploy
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\deploy.ps1
+```
+
+Add `-Project <PROJECT_ID>` if `gcloud config get-value project` is not the rag-demo project. The script sets the project for its own process only.
+
+If gcloud is installed but not found, add its folder to the PATH of this window. The folder depends on where the SDK was installed (it may be on another drive; `where.exe gcloud` in a window where gcloud works shows it). For example:
+
+```powershell
+$env:Path = "$env:LOCALAPPDATA\Google\Cloud SDK\google-cloud-sdk\bin;$env:Path"
+```
+
+### 12.3 What success looks like
+
+The script ends with `==> Deployed`. It prints the commit, the build ID, the digest, `<old revision> -> <new revision> (100% of traffic)`, what `/health` reports (`commit`, `retrieval.top_k`) and the rollback command. Write these in the ticket. Any other ending is a stop: read the `STOPPED:` line.
+
+You can check `/health` yourself:
+
+```powershell
+Invoke-RestMethod https://<service URL>/health
+# status: ok, db: ok, commit: <40-character SHA>, retrieval: @{top_k=12}
+```
+
+A local server (no `BUILD_COMMIT`) reports `"commit": "unknown"`.
+
+`scripts/eval.py` reads the same `/health` before its first request and saves `target: {base_url, commit, top_k}` in its results file, so every score says which build it measured. If a results file's `target.commit` is not the deployed commit, it does not measure that deploy. `--resume` refuses to mix runs from different commits or `top_k` values.
+
+### 12.4 When it stops
+
+| Message | What it means | What to do |
+|---|---|---|
+| `gcloud is not on the PATH` | Nothing ran. | Fix the PATH (12.2), open a new window, run again. |
+| `the working tree is not clean` | Changed or untracked files. Nothing ran in gcloud. | Use a fresh clone (12.2). Don't stash and retry in `D:\GitHub\rag-demo`. |
+| `HEAD is … but the latest origin/master is …` | Wrong branch, unpushed commit or stale checkout. Nothing ran in gcloud. | Merge first, or use a fresh clone. |
+| `build … ended with status FAILURE` (or `TIMEOUT`, …) | The build failed. Nothing was deployed. | Read the build log URL the script printed. |
+| `build … was made with _BUILD_COMMIT=…` or `lists no digest` | The build is not the expected one. Nothing was deployed. | Find out why before retrying. |
+| `… run deploy … failed` | Cloud Run refused the revision, for example because it did not start. Traffic stays on the old revision. | Read the service's logs (`gcloud logging read`, see Step 5 above). |
+| `no new Ready revision` or `serves N% of traffic, not 100%` | The deploy ran, but users are not on the new code. Traffic may be pinned after a rollback. | Check, then `gcloud run services update-traffic rag-demo --region us-central1 --to-latest`, or roll back with the printed command. |
+| `/health reports commit '…', expected …` | The service answers with another build, or `/health` does not answer. | Check the revision and its image digest. Roll back with the printed command if needed. |
+
+### 12.5 How it is tested
+
+`tests/test_deploy_script.py` runs the real script with PowerShell against a throwaway git origin and a **fake** `gcloud` that logs every call. Nothing reaches Google Cloud. The tests cover:
+
+* gcloud missing from the PATH: the script stops before any other command, also with `-DryRun`;
+* a changed file, an untracked file, an unpushed commit, a stale clone and a feature branch: each is refused before any gcloud call;
+* `-DryRun`: every check passes, and nothing is built or deployed;
+* `builds submit` failing, a build ending `FAILURE`, `TIMEOUT` or `CANCELLED`, and a build made for another commit: no `run deploy`;
+* `run deploy` failing, no new revision, traffic pinned to the old revision, and `/health` reporting another commit: each one fails, and prints the rollback command once a deploy has run;
+* a full run: exactly one `run deploy`, with `--image <image>@<this build's digest>` and nothing else; every `builds describe` uses this build's ID; `builds list` is never called; every `describe` has a `--format`.
+
+The first real deploy with the script needs the owner's go-ahead.

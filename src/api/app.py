@@ -11,7 +11,8 @@ Routes:
   WS   /ws/{session_id} → WebSocket chat; requires subprotocols
                        ["bearer", <CHAT_API_KEY or session token>]; a browser
                        Origin must be the API's own or in CORS_ALLOWED_ORIGINS
-  GET  /health       → SELECT 1 via the shared pool (keeps Supabase warm)
+  GET  /health       → SELECT 1 via the shared pool (keeps Supabase warm), plus
+                       the build commit and retrieval.top_k (no secrets)
   POST /admin/upload → corpus ingestion (admin key required)
 
 CORS headers are sent only to origins in CORS_ALLOWED_ORIGINS (none if empty).
@@ -22,6 +23,7 @@ import asyncio
 import ipaddress
 import logging
 import os
+import re
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -211,18 +213,49 @@ async def root():
     return JSONResponse({"status": "RAG Demo API"})
 
 
+# Set at image build time (deploy/Dockerfile ARG, from cloudbuild.yaml's
+# _BUILD_COMMIT); absent in local runs.
+BUILD_COMMIT_ENV = "BUILD_COMMIT"
+UNKNOWN_COMMIT = "unknown"
+_COMMIT_RE = re.compile(r"[0-9a-f]{7,40}")
+
+
+def build_commit() -> str:
+    """The git commit this image was built from, or "unknown".
+
+    Only a lowercase hex SHA is reported: /health is public, so any other value
+    (empty, a placeholder, or something set by mistake) reads as "unknown".
+    """
+    value = os.environ.get(BUILD_COMMIT_ENV, "").strip().lower()
+    return value if _COMMIT_RE.fullmatch(value) else UNKNOWN_COMMIT
+
+
+def _build_info() -> dict[str, Any]:
+    """What /health says about the running build: the commit and retrieval.top_k.
+
+    Nothing else from config goes here: /health is unauthenticated.
+    """
+    config = _app_state.get("config")
+    top_k = config.retrieval.top_k if config is not None else None
+    return {"commit": build_commit(), "retrieval": {"top_k": top_k}}
+
+
 @app.get("/health")
 async def health(request: Request):
-    """Health check — executes SELECT 1 on the shared pool to keep Supabase warm."""
+    """Health check — executes SELECT 1 on the shared pool to keep Supabase warm.
+
+    Also reports the build commit and retrieval.top_k, so anyone can see which
+    build the service runs (PER-44).
+    """
     try:
         async with request.app.state.pool.connection() as conn:
             await conn.execute("SELECT 1")
-        return {"status": "ok", "db": "ok"}
+        return {"status": "ok", "db": "ok", **_build_info()}
     except Exception as exc:
         # Log the exception server-side only: the error text can expose hostnames and
         # connection details, and /health is unauthenticated (keep-alive job).
         logger.error("Health check DB error: %s", exc)
-        return JSONResponse({"status": "ok", "db": "error"}, status_code=200)
+        return JSONResponse({"status": "ok", "db": "error", **_build_info()}, status_code=200)
 
 
 @app.post("/auth/session", response_model=SessionTokenResponse)

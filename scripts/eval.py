@@ -15,6 +15,8 @@ Usage:
 
 With --output, the results file is saved after every attempt, so a crash loses
 at most the attempt in flight; "complete" says whether every attempt finished.
+"target" records the build under test, read from the service's GET /health
+before the first request: its commit and retrieval.top_k (PER-44).
 
 By default a Claude judge grades each answerable reply against the case's
 gold_answer (settings: eval.judge in config/config.yaml); the run stops before
@@ -827,6 +829,47 @@ class ResultsError(Exception):
     """A results file to re-score or resume is missing or doesn't match the run."""
 
 
+# ── Target: which build the run measures (PER-44) ─────────────────────────
+
+
+def fetch_target(base_url: str, timeout: float = 30.0) -> dict[str, Any]:
+    """What the service under test runs, from its GET /health.
+
+    {"base_url", "commit", "top_k"}; commit is the build's git SHA ("unknown"
+    for a local server without BUILD_COMMIT) and top_k is retrieval.top_k.
+    When /health can't be read, commit and top_k are null and "error" says why;
+    the run goes on, but the results file shows the build was not identified.
+    """
+    target: dict[str, Any] = {"base_url": base_url, "commit": None, "top_k": None}
+    try:
+        with httpx.Client() as client:
+            resp = client.get(f"{base_url}/health", timeout=timeout)
+        resp.raise_for_status()
+        body = resp.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        target["error"] = f"GET /health failed: {type(exc).__name__}: {exc}"
+        return target
+    commit = body.get("commit") if isinstance(body, dict) else None
+    retrieval = body.get("retrieval") if isinstance(body, dict) else None
+    top_k = retrieval.get("top_k") if isinstance(retrieval, dict) else None
+    target["commit"] = commit if isinstance(commit, str) else None
+    target["top_k"] = top_k if isinstance(top_k, int) and not isinstance(top_k, bool) else None
+    if target["commit"] is None or target["top_k"] is None:
+        target["error"] = "GET /health did not report commit and retrieval.top_k (built before PER-44?)"
+    return target
+
+
+def describe_target(target: dict[str, Any]) -> str:
+    """One console line naming the build under test."""
+    commit = target["commit"] or "not reported"
+    top_k = target["top_k"] if target["top_k"] is not None else "not reported"
+    line = f"Target: {target['base_url']} (commit {commit}, retrieval.top_k {top_k})"
+    if target.get("error"):
+        line += (f"\n!! {target['error']}. "
+                 "The results file can't say which build it measured.")
+    return line
+
+
 # ── Results file: incremental, crash-safe writes ──────────────────────────
 
 
@@ -879,10 +922,16 @@ def results_payload(
     summary: dict[str, Any],
     results: list[dict[str, Any]],
     status: dict[str, Any],
+    target: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """The results file written by --output."""
+    """The results file written by --output.
+
+    target is what the service under test reported on GET /health: its build
+    commit and retrieval.top_k (see fetch_target). null in files from before PER-44.
+    """
     return {
         "dataset": info,
+        "target": target,
         "repeat": repeat,
         "judge": judge_info,
         **status,
@@ -1053,8 +1102,12 @@ def rescore_main(results_arg: str, dataset_arg: str | None, output: str | None) 
     if output:
         out_path = Path(output)
         # judge is null when unjudged; else the saved run's judge object.
+        saved_target = saved.get("target")
         write_results_file(
-            out_path, results_payload(info, repeat, judge_info, summary, results, status)
+            out_path, results_payload(
+                info, repeat, judge_info, summary, results, status,
+                saved_target if isinstance(saved_target, dict) else None,
+            )
         )
         print(f"\nResults saved to {out_path}")
     return 0
@@ -1074,9 +1127,21 @@ def resume_mismatches(
     info: dict[str, Any],
     repeat: int,
     judge_config: dict[str, Any] | None,
+    target: dict[str, Any] | None = None,
 ) -> list[str]:
-    """How the saved run's setup differs from this run's (empty when they match)."""
+    """How the saved run's setup differs from this run's (empty when they match).
+
+    The target's commit and top_k are compared only when both the file and this
+    run know them (files from before PER-44 have no target).
+    """
     problems: list[str] = []
+    saved_target = saved.get("target") if isinstance(saved.get("target"), dict) else {}
+    for key in ("commit", "top_k"):
+        old, new = saved_target.get(key), (target or {}).get(key)
+        if old is not None and new is not None and old != new:
+            problems.append(
+                f"target {key}: the file measured {old!r}, the service now reports {new!r}"
+            )
     dataset = saved.get("dataset") if isinstance(saved.get("dataset"), dict) else {}
     for key in ("path", "version"):
         if dataset.get(key) != info[key]:
@@ -1107,15 +1172,16 @@ def load_resume(
     records: list[dict],
     repeat: int,
     judge_config: dict[str, Any] | None,
+    target: dict[str, Any] | None = None,
 ) -> Resume:
     """The saved attempts of a results file to resume, or ResultsError.
 
-    Refuses a file whose dataset (path, version), --repeat or judge setting
-    (judged or not, model, effort) differ from this run, so results from
-    different setups are never mixed.
+    Refuses a file whose dataset (path, version), --repeat, judge setting
+    (judged or not, model, effort) or target build (commit, top_k) differ from
+    this run, so results from different setups are never mixed.
     """
     saved = load_results(path)
-    problems = resume_mismatches(saved, info, repeat, judge_config)
+    problems = resume_mismatches(saved, info, repeat, judge_config, target)
     if problems:
         raise ResultsError(
             f"Cannot resume {display_path(path)}: it was saved by a different run setup.\n  "
@@ -1240,11 +1306,14 @@ def main() -> None:
             sys.exit(2)
 
     judge_config = None if args.no_judge else configured_judge()
+    target = fetch_target(args.base_url)
+    print(describe_target(target))
     resume: Resume | None = None
     if args.resume is not None:
         try:
             resume = load_resume(
-                Path(args.resume).expanduser().resolve(), info, dataset, args.repeat, judge_config
+                Path(args.resume).expanduser().resolve(), info, dataset, args.repeat,
+                judge_config, target,
             )
         except ResultsError as exc:
             print(exc, file=sys.stderr)
@@ -1322,7 +1391,7 @@ def main() -> None:
         write_results_file(out_path, results_payload(
             info, repeat, judge.report() if judge is not None else None,
             summarize(dataset, results, repeat), results,
-            completeness(results, attempts_total),
+            completeness(results, attempts_total), target,
         ))
 
     try:
