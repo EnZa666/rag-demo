@@ -125,6 +125,12 @@ export function App({ settings, store }: { settings: Settings; store: Store }) {
           progress={chat.progress}
           stream={chat.stream}
           onAsk={chat.askStarter}
+          atBottom={chat.atBottom}
+          onJump={keyboard => {
+            chat.jumpToLatest();
+            // The button hides once at the bottom; keyboard focus goes on to the input.
+            if (keyboard) chat.inputRef.current?.focus();
+          }}
         />
         <InputArea
           formRef={chat.formRef}

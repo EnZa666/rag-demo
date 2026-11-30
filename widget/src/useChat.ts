@@ -41,8 +41,9 @@ export interface StreamPreview {
   content: string;
 }
 
-// A list counts as "at the bottom" within this many pixels of it.
-const BOTTOM_SLACK_PX = 4;
+// A list counts as "at the bottom" within this many pixels of it. Streaming
+// auto-scroll and the "jump to latest" button (PER-56) share this test.
+const BOTTOM_SLACK_PX = 40;
 
 function isAtBottom(list: HTMLElement): boolean {
   return list.scrollHeight - list.scrollTop - list.clientHeight <= BOTTOM_SLACK_PX;
@@ -81,6 +82,10 @@ export interface Chat {
   inputRef: RefObject<HTMLInputElement | null>;
   formRef: RefObject<HTMLFormElement | null>;
   messagesRef: RefObject<HTMLDivElement | null>;
+  /** The message list is at (or near) its bottom, or does not overflow. */
+  atBottom: boolean;
+  /** Scroll the list to the newest message (the "jump to latest" button). */
+  jumpToLatest(): void;
   submit(e: FormEvent<HTMLFormElement>): void;
   askStarter(question: string): void;
   switchCorpus(corpus: CorpusId): void;
@@ -167,19 +172,68 @@ export function useChat({ apiUrl, store, isActive, onAnswer }: UseChatOptions): 
   // animation frame. Stream updates keep the list scrolled to the bottom only
   // if it was there before the update (a reader who scrolled up stays put).
   const streamText = useRef('');
+  // ── "Jump to latest" (PER-56) ──────────────────────────────────────────────
+  // atBottom drives the button. A jump in progress (smooth scrolling) keeps
+  // following new text until the list reaches the bottom or stops scrolling.
+  const [atBottom, setAtBottom] = useState(true);
+  const jumping = useRef(false);
+
+  function checkBottom(): void {
+    const list = messagesRef.current;
+    if (!list) return;
+    const bottom = isAtBottom(list);
+    if (bottom) jumping.current = false;
+    setAtBottom(bottom);
+  }
+
+  function scrollToEnd(list: HTMLElement): void {
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    list.scrollTo({ top: list.scrollHeight, behavior: reduce ? 'auto' : 'smooth' });
+  }
+
+  function jumpToLatest(): void {
+    const list = messagesRef.current;
+    if (!list) return;
+    jumping.current = true;
+    scrollToEnd(list);
+  }
+
+  // Scrolling by any means, and the list changing size (panel opened,
+  // enlarged or shrunk), can move the list to or from the bottom.
+  useLayoutEffect(() => {
+    const list = messagesRef.current;
+    if (!list) return;
+    const onScrollEnd = (): void => { jumping.current = false; checkBottom(); };
+    const resize = new ResizeObserver(checkBottom);
+    list.addEventListener('scroll', checkBottom);
+    list.addEventListener('scrollend', onScrollEnd);
+    resize.observe(list);
+    return () => {
+      list.removeEventListener('scroll', checkBottom);
+      list.removeEventListener('scrollend', onScrollEnd);
+      resize.disconnect();
+    };
+  }, []);
+
+
   const streamCitations = useRef<string[] | null>(null);
   const frame = useRef<number | null>(null);
 
   function applyStream(): void {
     const list = messagesRef.current;
-    const follow = list !== null && isAtBottom(list);
+    const follow = list !== null && (isAtBottom(list) || jumping.current);
     const citations = streamCitations.current;
     flushSync(() => setStream(
       citations === null && !streamText.current
         ? null
         : { citations: citations ?? [], content: streamText.current },
     ));
-    if (follow && list) list.scrollTop = list.scrollHeight;
+    if (follow && list) {
+      // A jump still on its way retargets to the new bottom.
+      if (jumping.current) scrollToEnd(list);
+      else list.scrollTop = list.scrollHeight;
+    }
+    checkBottom();
   }
 
   function cancelFrame(): void {
@@ -285,6 +339,7 @@ export function useChat({ apiUrl, store, isActive, onAnswer }: UseChatOptions): 
     if (!rendered.current) { rendered.current = true; return; }
     const list = messagesRef.current;
     if (list) list.scrollTop = list.scrollHeight;
+    checkBottom();
   }, [messages, thinking]);
 
   function submit(e: FormEvent<HTMLFormElement>): void {
@@ -332,7 +387,7 @@ export function useChat({ apiUrl, store, isActive, onAnswer }: UseChatOptions): 
   return {
     messages, thinking, progress, stream, startersHidden, corpus, status, connected, inputEnabled,
     initialInput: restored.input,
-    inputRef, formRef, messagesRef,
+    inputRef, formRef, messagesRef, atBottom, jumpToLatest,
     submit, askStarter, switchCorpus,
     sync: conn.sync,
   };

@@ -2,9 +2,11 @@
 // "Thinking" bubble while an answer is on its way (with the progress step's
 // text once a streamed turn reports one). Once the sources of a streamed answer
 // arrive, that bubble becomes the answer being written: chips, then the text
-// as it grows (PER-54).
-import { useMemo, type RefObject } from 'react';
+// as it grows (PER-54). Scrolled up away from the newest message, a round
+// "jump to latest" button shows over the bottom of the list (PER-56).
+import { useMemo, type MouseEvent, type RefObject } from 'react';
 import { renderAnswer } from './answer';
+import { ChevronDownIcon } from './icons';
 import { STARTERS } from './starters';
 import type { CorpusId } from './store';
 import type { ProgressStage } from './connection';
@@ -62,6 +64,7 @@ function Starters({ corpus, hidden, onAsk }: {
 
 export function MessageList({
   listRef, greeting, corpus, startersHidden, messages, thinking, progress, stream, onAsk,
+  atBottom, onJump,
 }: {
   listRef: RefObject<HTMLDivElement | null>;
   greeting: string;
@@ -72,27 +75,41 @@ export function MessageList({
   progress: ProgressStage | null;
   stream: StreamPreview | null;
   onAsk(question: string): void;
+  atBottom: boolean;
+  /** keyboard: the button was pressed with the keyboard (not clicked or tapped). */
+  onJump(keyboard: boolean): void;
 }) {
   return (
-    <div className="messages" aria-live="polite" aria-label="Chat messages" ref={listRef}>
-      <div className="message assistant">
-        <div className="bubble">{greeting}</div>
+    <div className="messages-wrap">
+      <div className="messages" aria-live="polite" aria-label="Chat messages" ref={listRef}>
+        <div className="message assistant">
+          <div className="bubble">{greeting}</div>
+        </div>
+        <Starters corpus={corpus} hidden={startersHidden} onAsk={onAsk} />
+        {messages.map(m => <Message key={m.id} message={m} />)}
+        {thinking && (stream === null
+          ? (
+            <div className="message assistant">
+              <ThinkingBubble progress={progress} />
+            </div>
+          ) : (
+            <div className="message assistant streaming">
+              {stream.content
+                ? <AnswerBubble className="bubble" content={stream.content} />
+                : <ThinkingBubble progress={progress} />}
+              <Citations citations={stream.citations} />
+            </div>
+          ))}
       </div>
-      <Starters corpus={corpus} hidden={startersHidden} onAsk={onAsk} />
-      {messages.map(m => <Message key={m.id} message={m} />)}
-      {thinking && (stream === null
-        ? (
-          <div className="message assistant">
-            <ThinkingBubble progress={progress} />
-          </div>
-        ) : (
-          <div className="message assistant streaming">
-            {stream.content
-              ? <AnswerBubble className="bubble" content={stream.content} />
-              : <ThinkingBubble progress={progress} />}
-            <Citations citations={stream.citations} />
-          </div>
-        ))}
+      <button
+        type="button"
+        className="jump-latest"
+        aria-label="Jump to latest message"
+        hidden={atBottom}
+        onClick={(e: MouseEvent<HTMLButtonElement>) => onJump(e.detail === 0)}
+      >
+        <ChevronDownIcon />
+      </button>
     </div>
   );
 }
