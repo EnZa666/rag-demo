@@ -12,48 +12,42 @@ import json
 import re
 from typing import Any
 
-from widget_helpers import shadow_eval, wait_for_widget
+from widget_helpers import ChatRoutes, final, shadow_eval, wait_for_widget
 
 SNIPPET = '<script type="module" src="/widget/rag-widget.js" data-rag-widget></script>'
 KEYS = ["session_id", "state", "corpus", "messages", "transcript", "unread"]
 
 
 class Api:
-    """Stubbed token endpoint and chat socket. Answers wait for `reply()` unless
+    """Stubbed token endpoint and chat stream. Answers wait for `reply()` unless
     `auto` is set, so a test can let one arrive while the panel is closed."""
 
     def __init__(self, page: Any, *, auto: bool = True) -> None:
         self.auto = auto
         self.token_bodies: list[dict[str, Any]] = []
-        self.sockets: list[Any] = []
-        self.sent: list[dict[str, Any]] = []
         self.api_calls: list[str] = []
         page.on("request", lambda r: self.api_calls.append(r.url)
                 if "/auth/session" in r.url or "/chat" in r.url else None)
         page.on("websocket", lambda ws: self.api_calls.append(ws.url))
         page.route("**/auth/session", self._token)
-        page.route_web_socket(re.compile(r"/ws/"), self._socket)
+        self.chat = ChatRoutes(page, self._auto_reply)
+
+    @property
+    def sent(self) -> list[dict[str, Any]]:
+        return self.chat.sent
 
     def _token(self, route: Any) -> None:
         self.token_bodies.append(json.loads(route.request.post_data or "{}"))
         route.fulfill(status=200, content_type="application/json",
                       body=json.dumps({"token": "t", "expires_at": 0}))
 
-    def _socket(self, ws: Any) -> None:
-        self.sockets.append(ws)
-
-        def on_message(message: str | bytes) -> None:
-            frame = json.loads(message)
-            self.sent.append(frame)
-            if self.auto:
-                self.reply(f"Answer to {frame['query']}", ["doc.md — Section"])
-
-        ws.on_message(on_message)
+    def _auto_reply(self, body: dict[str, Any]) -> list[dict[str, Any]] | None:
+        if not self.auto:
+            return None  # held until reply()
+        return [final(f"Answer to {body['query']}", ["doc.md — Section"])]
 
     def reply(self, answer: str, citations: list[str] | None = None) -> None:
-        self.sockets[-1].send(json.dumps({
-            "answer": answer, "citations": citations or [], "refusal": False, "escalated": False,
-        }))
+        self.chat.answer(final(answer, citations))
 
 
 def second_page(page: Any, server_url: str) -> str:
@@ -211,7 +205,7 @@ def test_persistence_state_corpus_and_messages_come_back_on_next_page(page, serv
         "transcript": "User: How do I request parental leave?\n"
                       "Assistant: Answer to How do I request parental leave?\n"
                       "User: And adoption leave?\n",
-        "stream": True,
+        "session_id": session_id,
     }
 
 
@@ -260,7 +254,8 @@ def test_persistence_switching_corpus_clears_messages_and_transcript(page, serve
     assert (saved["messages"], saved["transcript"], saved["corpus"]) == ("[]", "", "internal_it")
 
     ask(page, "q2")
-    assert api.sent[-1] == {"query": "q2", "corpus_id": "internal_it", "transcript": "User: q2\n", "stream": True}
+    assert api.sent[-1] == {"query": "q2", "corpus_id": "internal_it",
+                            "session_id": stored(page)["session_id"], "transcript": "User: q2\n"}
 
     page.goto(second_page(page, server_url))
     wait_for_widget(page)
@@ -410,6 +405,12 @@ def test_persistence_corpus_switch_waits_for_a_pending_answer(page, server_url):
     )
 
     api.reply("a1")
+    # The forced click above left the button enabled in the DOM, so wait for
+    # the answer itself first.
+    page.wait_for_function(
+        "() => !document.getElementById('rag-widget-root').shadowRoot"
+        ".querySelector('.bubble.thinking')"
+    )
     page.wait_for_function(
         "() => !document.getElementById('rag-widget-root').shadowRoot"
         ".querySelector('[data-corpus=hr_portal]').disabled"
@@ -422,4 +423,5 @@ def test_persistence_corpus_switch_waits_for_a_pending_answer(page, server_url):
     assert conversation(page) == []
     api.auto = True
     ask(page, "q2")
-    assert api.sent[-1] == {"query": "q2", "corpus_id": "hr_portal", "transcript": "User: q2\n", "stream": True}
+    assert api.sent[-1] == {"query": "q2", "corpus_id": "hr_portal",
+                            "session_id": stored(page)["session_id"], "transcript": "User: q2\n"}

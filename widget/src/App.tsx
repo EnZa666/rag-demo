@@ -14,8 +14,8 @@ const PANEL_ID = 'rw-panel';
 // Panel state is one of 'closed', 'compact' or 'large'. Every change goes
 // through changeState(), which also saves it for the next page in this tab.
 // Sizes live in the CSS, keyed on data-state; below 640 px an open panel
-// fills the screen. The chat socket is open only while the panel is open and
-// the tab is visible (PER-21); see chat.sync().
+// fills the screen. A token is requested only while the panel is open and the
+// tab is visible; nothing stays open between answers (PER-61). See chat.sync().
 export function App({ settings, store }: { settings: Settings; store: Store }) {
   const { apiUrl, position, offset, primaryColor, title, greeting, slackJoinUrl } = settings;
 
@@ -46,8 +46,8 @@ export function App({ settings, store }: { settings: Settings; store: Store }) {
     apiUrl,
     store,
     onAnswer: () => { if (panelRef.current === 'closed') setUnread(true); },
-    // Whether anyone is looking at the chat. Only then is a socket kept open:
-    // on Cloud Run an open socket is an open, billed request.
+    // Whether anyone is looking at the chat. Only then are token requests
+    // (and their retries) made.
     isActive: () => panelRef.current !== 'closed' && document.visibilityState !== 'hidden',
   });
 
@@ -80,7 +80,7 @@ export function App({ settings, store }: { settings: Settings; store: Store }) {
     root.style.setProperty('--primary', primaryColor);
   }, [offset, primaryColor]);
 
-  // Save the restored state and connect if it is open. The restored state
+  // Save the restored state and get a token if it is open. The restored state
   // does not take focus from wherever the host page put it.
   useEffect(() => {
     store.set('unread', String(restored.unread));

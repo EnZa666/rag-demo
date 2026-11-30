@@ -12,7 +12,7 @@ export function InputArea({
   slackJoinUrl: string | null;
   onSubmit(e: FormEvent<HTMLFormElement>): void;
 }) {
-  // The input is usable only while a socket is open. It is made read-only and
+  // The input is usable only once a token is held. It is made read-only and
   // aria-disabled (not `disabled`) so it can still take focus when the panel
   // opens; Send is disabled. `enabled` is the separate "waiting for an
   // answer" lock. The value is uncontrolled (see useChat.ts).

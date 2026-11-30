@@ -1,6 +1,6 @@
 // ── Chat state: messages, input lock, corpus, status ─────────────────────────
-// A hook over connection.ts (token, socket, backoff, 4401 resend, open only
-// while needed), which stays a plain module the UI is called back from. This
+// A hook over connection.ts (token, one streamed request per question,
+// backoff), which stays a plain module the UI is called back from. This
 // hook keeps what the components render and what sessionStorage holds in step.
 //
 // The text input is uncontrolled: what is in the box is the DOM value (read
@@ -73,7 +73,7 @@ export interface Chat {
   startersHidden: boolean;
   corpus: CorpusId;
   status: ChatStatus;
-  /** A socket is open: the input is writable. */
+  /** A token is held: the input is writable. */
   connected: boolean;
   /** No answer is on its way: the input, Send and the corpus picker are usable. */
   inputEnabled: boolean;
@@ -89,7 +89,7 @@ export interface Chat {
   submit(e: FormEvent<HTMLFormElement>): void;
   askStarter(question: string): void;
   switchCorpus(corpus: CorpusId): void;
-  /** Bring the socket in line with isActive() (call on every change). */
+  /** Start a token request if the chat is active and has none (call on every change). */
   sync(): void;
 }
 
@@ -102,7 +102,7 @@ interface Restored {
 }
 
 // This tab's chat from sessionStorage. A question still unanswered when the
-// last page unloaded never got its answer here, so (as after a dropped socket)
+// last page unloaded never got its answer here, so (as after a broken stream)
 // it goes back into the input instead of being shown as sent.
 function restore(store: Store): Restored {
   const sessionId = loadSessionId(store);
@@ -252,8 +252,8 @@ export function useChat({ apiUrl, store, isActive, onAnswer }: UseChatOptions): 
     setMessages(list => [...list, { ...m, id: newId() }]);
   }
 
-  // Socket events update the DOM within the event's own task, as the widget
-  // did before React (the answer is on screen when onmessage returns).
+  // Stream events update the DOM within the event's own task, as the widget
+  // did before React (the answer is on screen when its callback returns).
   const now = <A extends unknown[]>(fn: (...args: A) => void) =>
     (...args: A): void => flushSync(() => fn(...args));
 
@@ -282,15 +282,15 @@ export function useChat({ apiUrl, store, isActive, onAnswer }: UseChatOptions): 
             });
           }
         },
-        // The partial bubble goes; the turn restarts at "Thinking" (resent
-        // after 4401) or ends with the question back in the input.
+        // The partial bubble goes; the turn ends with the question back in
+        // the input.
         onStreamDropped: now(() => {
           clearStream();
           setProgress(null);
         }),
 
-        // The socket closed after carrying the question, and the server may
-        // already have answered it, so it was not resent. It goes back into the
+        // The question's stream failed, and the server may already have
+        // answered it, so it was not resent. It goes back into the
         // input box for the user to send again.
         onPendingReturned: now((query: string) => {
           const userLine = `User: ${query}\n`;
@@ -358,7 +358,7 @@ export function useChat({ apiUrl, store, isActive, onAnswer }: UseChatOptions): 
 
     transcript.current += `User: ${query}\n`;
     saveTranscript();
-    conn.send({ query, corpus_id: corpus, transcript: transcript.current, stream: true });
+    conn.send({ query, corpus_id: corpus, transcript: transcript.current });
     input.value = '';
   }
 

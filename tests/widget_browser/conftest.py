@@ -2,53 +2,103 @@
 
 A local static server serves the real widget files the way the FastAPI app does
 (`/` sample page, `/static`, `/widget`), so no backend, database or LLM is
-needed. It also answers WebSocket handshakes on `/ws/*` (see `ws_server`), for
-tests that need real handshakes: it records the offered subprotocols and
-completes or refuses each handshake as the test plans.
+needed. It also answers `POST …/chat/stream` (see `chat_stream`) with a
+scripted Server-Sent Events response that the test writes chunk by chunk, with
+real flushes: events split mid-line, several events in one chunk, a body that
+ends without `final`, a connection cut mid-stream.
 
-Tests stub only the API: `POST /auth/session` with `page.route` and the
-WebSocket with `page.route_web_socket`. The widget's own modules, DOMPurify and
-`sessionStorage` are never stubbed.
+Tests stub only the API: `POST /auth/session` with `page.route`, and whole
+`POST /chat/stream` responses with `page.route` (widget_helpers.ChatRoutes).
+Streams read piece by piece come from the test server. The widget's own
+modules, DOMPurify and `sessionStorage` are never stubbed.
 """
 from __future__ import annotations
 
-import base64
-import hashlib
+import json
 import os
+import queue
 import threading
-from collections.abc import Callable, Iterator
+import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from widget_helpers import CUT, END, sse
 
 sync_api = pytest.importorskip("playwright.sync_api")
 
 STATIC = Path(__file__).resolve().parents[2] / "static"
 
-_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_STREAM_IDLE_S = 30  # a stream nobody writes to for this long is cut
 
 
 @dataclass
-class WsServer:
-    """Test control for handshakes on `/ws/*`.
+class StreamRequest:
+    """One POST /chat/stream the widget made, and the steps still to write."""
 
-    `accept(n)` decides whether the n-th handshake (1-based) succeeds; a refused
-    one gets 404, which the browser reports as error + close 1006 without ever
-    opening. Each handshake's offered subprotocols are recorded in order.
+    path: str
+    headers: dict[str, str]
+    body: dict[str, Any]
+    steps: queue.Queue = field(default_factory=queue.Queue)
+    closed: threading.Event = field(default_factory=threading.Event)
+
+
+@dataclass
+class ChatStreamServer:
+    """Test control for `POST …/chat/stream` on the test server.
+
+    Each request is answered `200 text/event-stream` (chunked) at once; its body
+    is what the test then writes to the newest request: `chunk()` raw text,
+    `event()` one SSE event, `end()` a clean end, `cut()` a cut connection.
+    `script`, if set, is written to every new request by itself (text or bytes, pauses
+    in seconds, END, CUT).
     """
 
-    accept: Callable[[int], bool] = lambda n: True
-    handshakes: list[dict[str, object]] = field(default_factory=list)
+    requests: list[StreamRequest] = field(default_factory=list)
+    script: list[Any] | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def reset(self) -> None:
         with self.lock:
-            self.accept = lambda n: True
-            self.handshakes.clear()
+            for req in self.requests:
+                req.steps.put(CUT)
+            self.requests.clear()
+            self.script = None
+
+    def _new(self, path: str, headers: dict[str, str], body: dict[str, Any]) -> StreamRequest:
+        req = StreamRequest(path=path, headers=headers, body=body)
+        with self.lock:
+            for step in self.script or []:
+                req.steps.put(step)
+            self.requests.append(req)
+        return req
+
+    # ── Test side ─────────────────────────────────────────────────────────────
+
+    def wait_for_requests(self, page: Any, n: int) -> None:
+        """Wait (letting the page run) until `n` requests have arrived."""
+        for _ in range(250):
+            if len(self.requests) >= n:
+                return
+            page.wait_for_timeout(20)
+        raise AssertionError(f"expected {n} chat stream requests, got {len(self.requests)}")
+
+    def chunk(self, text: str | bytes) -> None:
+        self.requests[-1].steps.put(text)
+
+    def event(self, event: dict[str, Any]) -> None:
+        self.chunk(sse(event))
+
+    def end(self) -> None:
+        self.requests[-1].steps.put(END)
+
+    def cut(self) -> None:
+        self.requests[-1].steps.put(CUT)
 
 
 class _Handler(SimpleHTTPRequestHandler):
@@ -76,44 +126,56 @@ class _Handler(SimpleHTTPRequestHandler):
     def end_headers(self) -> None:
         # `/?csp=<policy>` serves the sample page with that Content-Security-Policy
         # header, sent by the server so the browser really enforces it (a page
-        # made by page.route counts as public and may not open local sockets).
+        # made by page.route counts as public and may not reach local servers).
         query = parse_qs(urlsplit(self.path).query)
         if urlsplit(self.path).path == "/" and "csp" in query:
             self.send_header("Content-Security-Policy", query["csp"][0])
         super().end_headers()
 
-    def do_GET(self) -> None:  # noqa: N802
-        if self.path.startswith("/ws/") and "websocket" in self.headers.get("Upgrade", "").lower():
-            self._websocket()
-        else:
-            super().do_GET()
-
-    def _websocket(self) -> None:
-        ws: WsServer = self.server.ws  # type: ignore[attr-defined]
-        protocols = [p.strip() for p in self.headers.get("Sec-WebSocket-Protocol", "").split(",")]
-        with ws.lock:
-            ws.handshakes.append({"path": self.path, "protocols": [p for p in protocols if p]})
-            accepted = ws.accept(len(ws.handshakes))
-        if not accepted:
+    def do_POST(self) -> None:  # noqa: N802
+        if not urlsplit(self.path).path.endswith("/chat/stream"):
             self.send_error(404)
             return
-        key = self.headers.get("Sec-WebSocket-Key", "")
-        digest = hashlib.sha1((key + _WS_GUID).encode()).digest()
-        self.send_response(101, "Switching Protocols")
-        self.send_header("Upgrade", "websocket")
-        self.send_header("Connection", "Upgrade")
-        self.send_header("Sec-WebSocket-Accept", base64.b64encode(digest).decode())
-        self.send_header("Sec-WebSocket-Protocol", "bearer")
+        server: ChatStreamServer = self.server.chat_stream  # type: ignore[attr-defined]
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        req = server._new(
+            self.path,
+            {k.lower(): v for k, v in self.headers.items()},
+            json.loads(raw or b"{}"),
+        )
+        # Chunked HTTP/1.1, as Cloud Run streams: a body closed without its
+        # last chunk is a network error in the browser, not a clean end.
+        self.protocol_version = "HTTP/1.1"
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.flush()
-        # Hold the connection open until the client goes away. Frames from the
-        # page are intercepted by the test's route_web_socket and never get here.
-        self.close_connection = True
         try:
-            while self.connection.recv(4096):
-                pass
+            while True:
+                try:
+                    step = req.steps.get(timeout=_STREAM_IDLE_S)
+                except queue.Empty:
+                    break
+                if step == CUT:
+                    break
+                if step == END:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                    break
+                if isinstance(step, (int, float)):
+                    time.sleep(step)
+                    continue
+                data = step if isinstance(step, bytes) else step.encode()
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+                self.wfile.flush()
         except OSError:
-            pass
+            pass  # the page went away
+        finally:
+            req.closed.set()
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         pass
@@ -122,12 +184,14 @@ class _Handler(SimpleHTTPRequestHandler):
 @pytest.fixture(scope="session")
 def _static_server() -> Iterator[ThreadingHTTPServer]:
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), partial(_Handler, directory=str(STATIC)))
-    httpd.ws = WsServer()  # type: ignore[attr-defined]
+    httpd.daemon_threads = True
+    httpd.chat_stream = ChatStreamServer()  # type: ignore[attr-defined]
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
         yield httpd
     finally:
+        httpd.chat_stream.reset()  # type: ignore[attr-defined]
         httpd.shutdown()
         httpd.server_close()
 
@@ -138,11 +202,11 @@ def server_url(_static_server: ThreadingHTTPServer) -> str:
 
 
 @pytest.fixture
-def ws_server(_static_server: ThreadingHTTPServer) -> Iterator[WsServer]:
-    ws: WsServer = _static_server.ws  # type: ignore[attr-defined]
-    ws.reset()
-    yield ws
-    ws.reset()
+def chat_stream(_static_server: ThreadingHTTPServer) -> Iterator[ChatStreamServer]:
+    server: ChatStreamServer = _static_server.chat_stream  # type: ignore[attr-defined]
+    server.reset()
+    yield server
+    server.reset()
 
 
 @pytest.fixture(scope="session")
