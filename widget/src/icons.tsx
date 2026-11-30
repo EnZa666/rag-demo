@@ -1,5 +1,6 @@
 // Constant SVG icons, never user data: the launcher's chat bubble and the
-// header's enlarge, shrink and minimise strokes.
+// header's enlarge, shrink and minimise strokes, and the message list's
+// "jump to latest" chevron.
 
 export function ChatIcon() {
   return (
@@ -23,3 +24,4 @@ function StrokeIcon({ path }: { path: string }) {
 export const EnlargeIcon = () => <StrokeIcon path="M4 10V4h6M20 14v6h-6M4 4l6 6M20 20l-6-6" />;
 export const ShrinkIcon = () => <StrokeIcon path="M10 4v6H4M14 20v-6h6M4 4l6 6M20 20l-6-6" />;
 export const MinimiseIcon = () => <StrokeIcon path="M5 12h14" />;
+export const ChevronDownIcon = () => <StrokeIcon path="M6 9l6 6 6-6" />;
