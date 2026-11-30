@@ -63,5 +63,11 @@ def mock_llm():
         "You can return products within 30 days of purchase.\n"
         "Sources: [Returns Policy — Returns]"
     )
-    llm.invoke = MagicMock(return_value=response)
+    llm.response = response
+
+    async def stream(messages):
+        # The generate node reads the model with astream (PER-53).
+        yield MagicMock(content=llm.response.content)
+
+    llm.astream = MagicMock(side_effect=stream)
     return llm

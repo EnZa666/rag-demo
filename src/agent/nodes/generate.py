@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Callable
+from contextlib import aclosing
+from typing import Awaitable, Callable
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -143,9 +144,9 @@ def _is_placeholder(citation: str) -> bool:
 def make_generate_node(
     app_config: AppConfig,
     llm: BaseChatModel,
-) -> Callable[[AgentState], dict]:
-    def generate(state: AgentState) -> dict:
-        # Progress event for streamed /ws turns; dropped under ainvoke/invoke.
+) -> Callable[[AgentState], Awaitable[dict]]:
+    async def generate(state: AgentState) -> dict:
+        # Progress event for streamed /ws turns; dropped under ainvoke.
         emit({"stage": STAGE_GENERATING})
         chunks = state["retrieved_chunks"]
         context_parts = []
@@ -162,22 +163,149 @@ def make_generate_node(
             SystemMessage(content=system_prompt),
             HumanMessage(content=state["query"]),
         ]
-        response = llm.invoke(messages)
-        content = response.content if hasattr(response, "content") else response
-        if isinstance(content, list):
-            # Gemini returns a list of content parts; join text parts
-            raw = "".join(
-                part["text"] if isinstance(part, dict) else str(part)
-                for part in content
-            )
-        else:
-            raw = str(content)
+        # PER-53: read the model as a stream. _StreamReader sends `sources`
+        # and `token` events (dropped under ainvoke) and says when to stop:
+        # an empty Sources block closes the model stream before any answer.
+        reader = _StreamReader()
+        async with aclosing(llm.astream(messages)) as stream:
+            async for message_chunk in stream:
+                if reader.feed(_content_text(message_chunk)):
+                    break
+        reader.finish()
 
-        answer, citations, fmt = _parse_with_format(raw)
+        if reader.empty_sources:
+            answer, citations, fmt = "", [], FORMAT_EMPTY_SOURCES
+        else:
+            answer, citations, fmt = _parse_with_format(reader.raw)
         logger.info("generate format=%s", fmt)
         return {"answer": answer, "citations": citations}
 
     return generate
+
+
+def _content_text(message: object) -> str:
+    """The text of a model message or chunk."""
+    content = message.content if hasattr(message, "content") else message
+    if isinstance(content, list):
+        # Gemini returns a list of content parts; join text parts
+        return "".join(
+            part.get("text", "") if isinstance(part, dict) else str(part)
+            for part in content
+        )
+    return str(content)
+
+
+# _StreamReader states (PER-47 "Output format and parsing").
+_PREFIX = "prefix"
+_SOURCES = "sources"
+_ANSWER = "answer"
+_FALLBACK = "fallback"
+_DONE = "done"
+
+
+class _StreamReader:
+    """Reads a streamed model reply and emits `sources` and `token` events.
+
+    1. Prefix: buffer while the reply (after leading whitespace) could still
+       start with 'Sources:'. If it cannot, switch to fallback.
+    2. Sources: buffer until the Sources block ends (the same rule as
+       _split_sources_block: the first blank line or other non-citation line,
+       once that line is complete). If it has no citations, stop reading;
+       otherwise emit the `sources` event.
+    3. Answer: emit answer text as `token` events, without leading or
+       trailing whitespace, and hold back a last line that could still start
+       a later 'Sources:' line; stop emitting once one appears.
+    4. Fallback: emit nothing; the reply is parsed at the end.
+
+    The emitted tokens join to the answer _parse_with_format gives for `raw`.
+    """
+
+    def __init__(self) -> None:
+        self.raw = ""
+        self.empty_sources = False  # stopped reading at an empty Sources block
+        self._state = _PREFIX
+        self._answer_start = 0  # index in raw where the answer region starts
+        self._emitted = 0  # characters of the (stripped) answer already sent
+
+    def feed(self, text: str) -> bool:
+        """Add a chunk of the reply. Returns True to stop reading the model."""
+        self.raw += text
+        if self._state == _PREFIX:
+            stripped = self.raw.lstrip()
+            if stripped.startswith(_SOURCES_MARKER):
+                self._state = _SOURCES
+            elif not _SOURCES_MARKER.startswith(stripped):
+                self._state = _FALLBACK
+        if self._state == _SOURCES and self._end_sources_block(final=False):
+            return True
+        if self._state == _ANSWER:
+            self._emit_answer(final=False)
+        return False
+
+    def finish(self) -> None:
+        """The model stream ended: send the rest of the answer."""
+        if self._state == _SOURCES:
+            self._end_sources_block(final=True)
+        if self._state == _ANSWER:
+            self._emit_answer(final=True)
+        self._state = _DONE
+
+    def _end_sources_block(self, final: bool) -> bool:
+        """Leave the Sources state once the block is known; True to stop reading."""
+        block = self._sources_block(final)
+        if block is None:
+            return False
+        block_start, block_end = block
+        citations = _extract_citations(self.raw[block_start:block_end])
+        if not citations:
+            self.empty_sources = True
+            self._state = _DONE
+            return True
+        emit({"type": "sources", "citations": citations})
+        self._answer_start = block_end
+        self._state = _ANSWER
+        return False
+
+    def _sources_block(self, final: bool) -> tuple[int, int] | None:
+        """(start, end) in raw of the Sources block after its 'Sources:'
+        marker, or None while its end is unknown."""
+        stripped = self.raw.lstrip()
+        rest = stripped[len(_SOURCES_MARKER):]
+        block, answer = _split_sources_block(rest)
+        if not answer and not final:
+            return None  # every line so far could still belong to the block
+        lines = rest.splitlines(keepends=True)
+        breaking = len(block.splitlines(keepends=True))
+        if not final and breaking == len(lines) - 1 and not _ends_line(lines[breaking]):
+            return None  # the line that ends the block may still change
+        start = len(self.raw) - len(stripped) + len(_SOURCES_MARKER)
+        return start, start + len(block)
+
+    def _emit_answer(self, final: bool) -> None:
+        text = self.raw[self._answer_start:]
+        trailing = _TRAILING_SOURCES_RE.search(text)
+        if trailing:
+            limit = trailing.start()
+        elif final:
+            limit = len(text)
+        else:
+            last_line = text.rfind("\n") + 1
+            core = text[last_line:].lstrip(" \t")
+            limit = last_line if _SOURCES_MARKER.startswith(core) else len(text)
+        answer = text[:limit].strip()
+        if len(answer) > self._emitted:
+            emit({"type": "token", "text": answer[self._emitted:]})
+            self._emitted = len(answer)
+        if trailing:
+            self._state = _DONE
+
+
+def _ends_line(line: str) -> bool:
+    """True if a splitlines() piece ends in a line break that cannot grow.
+
+    A lone carriage return may still become CRLF with the next chunk.
+    """
+    return len(line.splitlines()[0]) < len(line) and not line.endswith('\r')
 
 
 def _parse_response(raw: str) -> tuple[str, list[str]]:

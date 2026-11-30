@@ -1,4 +1,4 @@
-"""Streamed /ws turns (PER-51): progress events, then one typed `final`.
+"""Streamed /ws turns (PER-51, PER-53): status, sources and token events, then one typed `final`.
 
 Everything runs through the real FastAPI app and the real compiled graph
 (`build_graph` with an in-memory checkpointer). Only the chat model and the
@@ -10,13 +10,18 @@ import json
 import logging
 from unittest.mock import MagicMock
 
+from typing import Any
+
 import pytest
 from fastapi.testclient import TestClient
+from langchain_core.language_models import BaseChatModel
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, AIMessageChunk
+from langchain_core.outputs import ChatGenerationChunk
 from langgraph.checkpoint.memory import InMemorySaver
 
 from src.agent.graph import build_graph
+from src.agent.nodes.generate import _parse_response
 from src.agent.nodes.escalate import _ESCALATION_CONFIRMATION
 from src.agent.nodes.refuse import _REFUSAL_MESSAGE
 from src.api import app as app_module
@@ -50,6 +55,45 @@ def _vector_store(score: float) -> MagicMock:
 
 def _fake_llm(*replies: str) -> GenericFakeChatModel:
     return GenericFakeChatModel(messages=iter([AIMessage(content=r) for r in replies]))
+
+
+class _ChunkedChatModel(BaseChatModel):
+    """Streams each reply in exactly the given chunks (one list per call).
+
+    An exception in a chunk list is raised when the stream reaches it.
+    `sent` counts the chunks handed out, so a test can see the stream was
+    closed before its end.
+    """
+
+    replies: list[list[Any]]
+    calls: int = 0
+    sent: int = 0
+
+    @property
+    def _llm_type(self) -> str:
+        return "chunked-fake"
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        raise AssertionError("the generate node must read the model with astream")
+
+    async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+        chunks = self.replies[self.calls]
+        self.calls += 1
+        for chunk in chunks:
+            if isinstance(chunk, Exception):
+                raise chunk
+            self.sent += 1
+            yield ChatGenerationChunk(message=AIMessageChunk(content=chunk))
+
+
+# A sources-first reply whose chunks split "Sources:", the citation and the
+# blank line, with a repeated Sources block at the end that must not stream.
+FIRST_ANSWER = "You can return products within 30 days.\n\nRefunds take 5 days."
+SOURCES_FIRST_CHUNKS = [
+    "Sour", "ces: [Returns Policy — Ret", "urns]", "\n", "\nYou can return",
+    " products within 30 days.\n", "\nRefunds take 5 days.", "\nSour",
+    "ces: [Returns Policy — Returns]",
+]
 
 
 @pytest.fixture
@@ -130,8 +174,7 @@ def test_streamed_unsourced_answer_ends_in_refusal_final(make_client):
 
 def test_streamed_graph_error_sends_generic_final_and_socket_stays_open(make_client, caplog):
     detail = "connection to db-host.internal:5432 failed: password=hunter2"
-    llm = MagicMock()
-    llm.invoke = MagicMock(side_effect=[RuntimeError(detail), AIMessage(content=REPLY)])
+    llm = _ChunkedChatModel(replies=[[RuntimeError(detail)], [REPLY]])
     client = make_client(llm)
     with caplog.at_level(logging.ERROR, logger=app_module.logger.name):
         with client.websocket_connect("/ws/s1", subprotocols=SUBPROTOCOLS) as ws:
@@ -178,3 +221,76 @@ def test_post_chat_unchanged_through_real_graph(make_client):
     assert _without_request_id(resp.json()) == {
         "answer": ANSWER, "citations": ["Returns Policy — Returns"], "refusal": False, "escalated": False,
     }
+
+
+def _types(messages: list[dict]) -> list[str]:
+    return [m["type"] if m["type"] != "status" else m["stage"] for m in messages]
+
+
+def test_streamed_sources_first_answer_sends_sources_then_tokens(make_client):
+    """AC-1: statuses, one `sources`, tokens, then `final`; tokens join to the answer."""
+    client = make_client(_ChunkedChatModel(replies=[SOURCES_FIRST_CHUNKS]))
+    with client.websocket_connect("/ws/s1", subprotocols=SUBPROTOCOLS) as ws:
+        ws.send_json(STREAMED)
+        messages = _turn(ws)
+    types = _types(messages)
+    assert types[:3] == ["retrieving", "generating", "sources"]
+    assert types[-1] == "final"
+    assert set(types[3:-1]) == {"token"} and len(types[3:-1]) >= 2
+    assert messages[2] == {"type": "sources", "citations": ["Returns Policy — Returns"]}
+    tokens = [m["text"] for m in messages if m["type"] == "token"]
+    assert not any("Sources:" in t for t in tokens)
+    final = _without_request_id(messages[-1])
+    assert "".join(tokens) == final["answer"] == FIRST_ANSWER
+    assert final == _final(FIRST_ANSWER, ["Returns Policy — Returns"])
+
+
+def test_post_chat_gives_the_same_result_as_a_streamed_turn(make_client):
+    """The node returns the parse of the full reply, streamed or not."""
+    client = make_client(_ChunkedChatModel(replies=[SOURCES_FIRST_CHUNKS]))
+    resp = client.post("/chat", json=QUESTION, headers={"Authorization": f"Bearer {CHAT_API_KEY}"})
+    assert resp.status_code == 200
+    assert _without_request_id(resp.json()) == {
+        "answer": FIRST_ANSWER, "citations": ["Returns Policy — Returns"], "refusal": False, "escalated": False,
+    }
+    assert _parse_response("".join(SOURCES_FIRST_CHUNKS)) == (FIRST_ANSWER, ["Returns Policy — Returns"])
+
+
+def test_streamed_empty_sources_refuses_and_closes_the_model_stream(make_client):
+    """AC-2: no `sources`, no `token`, a refusal `final`, and the stream stops early."""
+    chunks = ["Sour", "ces:", "\n", "\nI could", " not find", " that in", " the documents."]
+    llm = _ChunkedChatModel(replies=[chunks])
+    client = make_client(llm)
+    with client.websocket_connect("/ws/s1", subprotocols=SUBPROTOCOLS) as ws:
+        ws.send_json(STREAMED)
+        messages = _turn(ws)
+    assert messages[:2] == [RETRIEVING, GENERATING]
+    assert len(messages) == 3
+    assert _without_request_id(messages[2]) == _final(_REFUSAL_MESSAGE, [], refusal=True)
+    assert llm.sent < len(chunks)
+
+
+def test_streamed_sources_last_reply_sends_no_tokens(make_client):
+    """AC-3: sources written last → fallback: no tokens, `final` equals today's parse."""
+    chunks = ["You can return", " products within", " 30 days.\nSour", "ces: [Returns Policy", " — Returns]"]
+    client = make_client(_ChunkedChatModel(replies=[chunks]))
+    with client.websocket_connect("/ws/s1", subprotocols=SUBPROTOCOLS) as ws:
+        ws.send_json(STREAMED)
+        messages = _turn(ws)
+    assert _types(messages) == ["retrieving", "generating", "final"]
+    answer, citations = _parse_response("".join(chunks))
+    assert _without_request_id(messages[-1]) == _final(answer, citations)
+    assert citations == ["Returns Policy — Returns"]
+
+
+def test_streamed_error_after_tokens_sends_generic_final(make_client):
+    """J-5: a model error mid-answer still ends the turn with the generic `final`."""
+    llm = _ChunkedChatModel(replies=[SOURCES_FIRST_CHUNKS[:6] + [RuntimeError("secret-detail")]])
+    client = make_client(llm)
+    with client.websocket_connect("/ws/s1", subprotocols=SUBPROTOCOLS) as ws:
+        ws.send_json(STREAMED)
+        messages = _turn(ws)
+    assert _types(messages)[:4] == ["retrieving", "generating", "sources", "token"]
+    assert messages[-1] == {"type": "final", "answer": app_module.WS_ERROR_ANSWER, "citations": [],
+                            "refusal": False, "escalated": False, "request_id": ""}
+    assert "secret-detail" not in json.dumps(messages)
