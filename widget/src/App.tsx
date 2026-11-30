@@ -123,6 +123,7 @@ export function App({ settings, store }: { settings: Settings; store: Store }) {
           messages={chat.messages}
           thinking={chat.thinking}
           progress={chat.progress}
+          stream={chat.stream}
           onAsk={chat.askStarter}
         />
         <InputArea

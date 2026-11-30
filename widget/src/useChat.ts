@@ -32,6 +32,22 @@ export interface ChatMessage {
   escalated: boolean;
 }
 
+/**
+ * The answer being written (PER-54): its sources and the text so far. Only a
+ * preview: never stored; the final answer replaces it.
+ */
+export interface StreamPreview {
+  citations: string[];
+  content: string;
+}
+
+// A list counts as "at the bottom" within this many pixels of it.
+const BOTTOM_SLACK_PX = 4;
+
+function isAtBottom(list: HTMLElement): boolean {
+  return list.scrollHeight - list.scrollTop - list.clientHeight <= BOTTOM_SLACK_PX;
+}
+
 export interface ChatStatus {
   text: string;
   ok: boolean;
@@ -51,6 +67,8 @@ export interface Chat {
   thinking: boolean;
   /** The latest progress step of the answer on its way, if the server sent one. */
   progress: ProgressStage | null;
+  /** The answer being written, once its sources arrived; null otherwise. */
+  stream: StreamPreview | null;
   startersHidden: boolean;
   corpus: CorpusId;
   status: ChatStatus;
@@ -112,6 +130,7 @@ export function useChat({ apiUrl, store, isActive, onAnswer }: UseChatOptions): 
   );
   const [thinking, setThinking] = useState(false);
   const [progress, setProgress] = useState<ProgressStage | null>(null);
+  const [stream, setStream] = useState<StreamPreview | null>(null);
   const [startersHidden, setStartersHidden] = useState(restored.history.length > 0);
   const [corpus, setCorpus] = useState<CorpusId>(restored.corpus);
   const [status, setStatusState] = useState<ChatStatus>({ text: STATUS_CONNECTING, ok: true });
@@ -143,6 +162,38 @@ export function useChat({ apiUrl, store, isActive, onAnswer }: UseChatOptions): 
     saveHistory();
   }
 
+  // ── The answer being written (PER-54) ─────────────────────────────────────
+  // Tokens collect in streamText; the bubble shows them at most once per
+  // animation frame. Stream updates keep the list scrolled to the bottom only
+  // if it was there before the update (a reader who scrolled up stays put).
+  const streamText = useRef('');
+  const streamCitations = useRef<string[] | null>(null);
+  const frame = useRef<number | null>(null);
+
+  function applyStream(): void {
+    const list = messagesRef.current;
+    const follow = list !== null && isAtBottom(list);
+    const citations = streamCitations.current;
+    flushSync(() => setStream(
+      citations === null && !streamText.current
+        ? null
+        : { citations: citations ?? [], content: streamText.current },
+    ));
+    if (follow && list) list.scrollTop = list.scrollHeight;
+  }
+
+  function cancelFrame(): void {
+    if (frame.current !== null) cancelAnimationFrame(frame.current);
+    frame.current = null;
+  }
+
+  function clearStream(): void {
+    cancelFrame();
+    streamText.current = '';
+    streamCitations.current = null;
+    setStream(null);
+  }
+
   function show(m: Omit<ChatMessage, 'id'>): void {
     setMessages(list => [...list, { ...m, id: newId() }]);
   }
@@ -163,6 +214,26 @@ export function useChat({ apiUrl, store, isActive, onAnswer }: UseChatOptions): 
         onConnectedChange: setConnected,
         onUnreadableMessage: now(() => setThinking(false)),
         onProgress: now((stage: ProgressStage) => setProgress(stage)),
+        onSources: (citations: string[]) => {
+          streamCitations.current = citations;
+          cancelFrame();
+          applyStream();
+        },
+        onToken: (text: string) => {
+          streamText.current += text;
+          if (frame.current === null) {
+            frame.current = requestAnimationFrame(() => {
+              frame.current = null;
+              applyStream();
+            });
+          }
+        },
+        // The partial bubble goes; the turn restarts at "Thinking" (resent
+        // after 4401) or ends with the question back in the input.
+        onStreamDropped: now(() => {
+          clearStream();
+          setProgress(null);
+        }),
 
         // The socket closed after carrying the question, and the server may
         // already have answered it, so it was not resent. It goes back into the
@@ -181,6 +252,7 @@ export function useChat({ apiUrl, store, isActive, onAnswer }: UseChatOptions): 
         }),
 
         onAnswer: now((data: AnswerMessage) => {
+          clearStream();
           setThinking(false);
           setProgress(null);
           const citations = Array.isArray(data.citations) ? data.citations.map(String) : [];
@@ -258,7 +330,7 @@ export function useChat({ apiUrl, store, isActive, onAnswer }: UseChatOptions): 
   }
 
   return {
-    messages, thinking, progress, startersHidden, corpus, status, connected, inputEnabled,
+    messages, thinking, progress, stream, startersHidden, corpus, status, connected, inputEnabled,
     initialInput: restored.input,
     inputRef, formRef, messagesRef,
     submit, askStarter, switchCorpus,

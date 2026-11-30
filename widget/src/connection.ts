@@ -22,7 +22,8 @@ export const STATUS_ERROR = 'Connection error';
 
 /**
  * What the widget sends: one question with its corpus and transcript.
- * `stream: true` asks /ws for progress events before the answer (PER-51).
+ * `stream: true` asks /ws for progress events, then the sources and the
+ * answer text as it is written, before the answer itself (PER-51, PER-54).
  */
 export interface OutgoingMessage {
   query: string;
@@ -53,6 +54,16 @@ export interface ConnectionCallbacks {
   onAnswer(answer: AnswerMessage): void;
   /** The server reached a step of the pending message; it is still pending. */
   onProgress(stage: ProgressStage): void;
+  /** The sources of the answer being written (a preview; the answer decides). */
+  onSources(citations: string[]): void;
+  /** The next piece of the answer being written (a preview; the answer decides). */
+  onToken(text: string): void;
+  /**
+   * The socket that carried the pending message closed before its answer, so
+   * any preview of that answer (sources, text) is void. Called before the
+   * message is resent (after 4401) or handed back (onPendingReturned).
+   */
+  onStreamDropped(): void;
   /** Status line text; `ok` false shows it as an error. */
   onStatus(text: string, ok: boolean): void;
   /** A socket opened (true) or went away (false): only then can a message be sent. */
@@ -86,7 +97,10 @@ export interface Connection {
 }
 
 export function createConnection({ apiUrl, sessionId, isActive, callbacks }: ConnectionOptions): Connection {
-  const { onAnswer, onProgress, onStatus, onConnectedChange, onPendingReturned, onUnreadableMessage } = callbacks;
+  const {
+    onAnswer, onProgress, onSources, onToken, onStreamDropped,
+    onStatus, onConnectedChange, onPendingReturned, onUnreadableMessage,
+  } = callbacks;
   const setStatus = (text: string, ok = true): void => onStatus(text, ok);
 
   let ws: WebSocket | null = null;
@@ -213,6 +227,7 @@ export function createConnection({ apiUrl, sessionId, isActive, callbacks }: Con
       ws = null;
       onConnectedChange(false);
       if (openedAt !== null && Date.now() - openedAt >= STABLE_MS) failures = 0;
+      if (pending && openedAt !== null) onStreamDropped();
 
       if (evt.code === CLOSE_TOKEN_EXPIRED) {
         expiredResends += 1;
@@ -253,8 +268,18 @@ export function createConnection({ apiUrl, sessionId, isActive, callbacks }: Con
         if (pending && PROGRESS_STAGES.includes(stage)) onProgress(stage as ProgressStage);
         return;
       }
-      // Any other typed event is a preview a later step of the stream adds;
-      // only `final` (or no `type`) answers the pending message.
+      if (type === 'sources') {
+        const citations = (data as { citations?: unknown }).citations;
+        if (pending && Array.isArray(citations)) onSources(citations.map(String));
+        return;
+      }
+      if (type === 'token') {
+        const text = (data as { text?: unknown }).text;
+        if (pending && typeof text === 'string') onToken(text);
+        return;
+      }
+      // Any other typed event is unknown here and ignored; only `final` (or no
+      // `type`) answers the pending message.
       if (type !== undefined && type !== 'final') return;
       pending = null;
       failures = 0;
