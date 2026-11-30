@@ -18,6 +18,8 @@ import json
 import re
 from typing import Any
 
+import pytest
+
 from widget_helpers import shadow_eval, wait_for_widget
 
 QUESTION = "What is the refund policy?"
@@ -453,3 +455,140 @@ def test_stream_follows_the_text_only_when_already_at_the_bottom(page, server_ur
     after = scroll_state(page)
     assert after["height"] > before["height"], "the text grew"
     assert after["top"] == 0, "scrolled up: the list stays where the reader left it"
+
+
+# ── Chips stay under the answer while it streams (PER-55; PER-47 AC-12) ─────
+# The chips of the answer being written sit after its bubble, in the same
+# message, as in a finished answer: they appear under the "Writing answer…"
+# bubble, the text grows above them, and they keep their place when `final`
+# arrives.
+
+CHIPS = [CHIP, "sla.md — Uptime", "billing.md — Invoices"]
+COMPACT = {"width": 1280, "height": 800}
+PHONE = {"width": 390, "height": 844}
+
+
+def chip_layout(page: Any, selector: str) -> dict[str, Any] | None:
+    """Order of the message's children, its chips, and where they sit, measured
+    from the top of the list's content (so scrolling does not change it)."""
+    return shadow_eval(page, f"""(() => {{
+        const m = s.querySelector({json.dumps(selector)});
+        if (!m) return null;
+        const list = s.querySelector('.messages');
+        const top0 = list.getBoundingClientRect().top - list.scrollTop;
+        const box = el => {{
+            const r = el.getBoundingClientRect();
+            return {{top: Math.round(r.top - top0), bottom: Math.round(r.bottom - top0),
+                     left: Math.round(r.left)}};
+        }};
+        const bubble = m.querySelector('.bubble');
+        const cites = m.querySelector('.citations');
+        return {{
+            children: [...m.children].map(c => c.className),
+            chips: [...m.querySelectorAll('.citation-chip')].map(c => c.textContent),
+            bubble: box(bubble),
+            citations: cites && box(cites),
+            chipBoxes: [...m.querySelectorAll('.citation-chip')].map(box),
+            sameCitations: !!(cites && cites.__per55),
+        }};
+    }})()""")
+
+
+def tag_citations(page: Any) -> None:
+    """Mark the streaming message's chips block, to tell later whether it was re-created."""
+    shadow_eval(page, "(s.querySelector('.message.streaming .citations').__per55 = true)")
+
+
+def assert_chips_under_bubble(layout: dict[str, Any]) -> None:
+    assert layout["children"][0].split()[0] == "bubble"
+    assert layout["children"][1:] == ["citations"], "one chips block, after the bubble"
+    assert layout["citations"]["top"] >= layout["bubble"]["bottom"], "chips sit under the bubble"
+    assert all(c["top"] >= layout["bubble"]["bottom"] for c in layout["chipBoxes"])
+
+
+@pytest.mark.parametrize("viewport", [COMPACT, PHONE], ids=["compact", "phone"])
+def test_chips_stay_under_the_growing_bubble_and_keep_their_place(page, server_url, viewport):
+    page.set_viewport_size(viewport)
+    api = start(page, server_url)
+    ask(page, api)
+    api.send(page, RETRIEVING)
+    api.send(page, GENERATING)
+
+    # The chips appear early, under the still-empty ("Writing answer…") bubble.
+    api.send(page, {"type": "sources", "citations": CHIPS})
+    layout = chip_layout(page, ".message.streaming")
+    assert layout["children"] == ["bubble thinking progress", "citations"]
+    assert layout["chips"] == CHIPS
+    assert_chips_under_bubble(layout)
+    tag_citations(page)
+
+    # Each token grows the bubble above the chips, which move down with it and
+    # stay the same block.
+    text = ""
+    bottoms = []
+    for part in ["Annual plans ", "can be refunded within **30 days**.\n\n",
+                 "Monthly plans are not refunded.\n\n", "Contact billing for help."]:
+        text += part
+        api.send(page, token(part))
+        page.wait_for_function(
+            """(n) => document.getElementById('rag-widget-root').shadowRoot
+                .querySelector('.message.streaming .bubble:not(.thinking)')
+                ?.textContent.includes(n)""",
+            arg=part.replace("**", "").strip(),
+        )
+        layout = chip_layout(page, ".message.streaming")
+        assert layout["children"] == ["bubble", "citations"]
+        assert layout["chips"] == CHIPS
+        assert layout["sameCitations"], "tokens do not re-create the chips"
+        assert_chips_under_bubble(layout)
+        bottoms.append(layout["bubble"]["bottom"])
+    assert bottoms == sorted(bottoms) and bottoms[-1] > bottoms[0], "the bubble grew"
+    streamed = layout
+
+    # `final` with the same answer: the chips keep their position and order.
+    api.send(page, {**FINAL, "answer": text, "citations": CHIPS})
+    assert streaming_bubble(page) is None
+    final = chip_layout(page, ".message.assistant:last-child")
+    assert final["children"] == ["bubble", "citations"]
+    assert final["chips"] == CHIPS
+    assert final["bubble"] == streamed["bubble"], "the bubble does not move"
+    assert final["citations"] == streamed["citations"], "the chips do not move"
+    assert final["chipBoxes"] == streamed["chipBoxes"]
+
+
+def test_fallback_turn_shows_chips_under_the_bubble_with_the_final_message(page, server_url):
+    api = start(page, server_url)
+    ask(page, api)
+    api.send(page, RETRIEVING)
+    api.send(page, GENERATING)
+    assert chips(page) == [], "no sources event: no chips while waiting"
+    assert streaming_bubble(page) is None
+
+    api.send(page, {**FINAL, "citations": CHIPS})
+    layout = chip_layout(page, ".message.assistant:last-child")
+    assert layout["children"] == ["bubble", "citations"]
+    assert layout["chips"] == CHIPS
+    assert_chips_under_bubble(layout)
+
+
+def test_empty_sources_refusal_never_shows_chips(page, server_url):
+    api = start(page, server_url)
+    # Record every chips block ever added to the message list.
+    page.evaluate("""() => {
+        const s = document.getElementById('rag-widget-root').shadowRoot;
+        window.__chipsSeen = 0;
+        new MutationObserver(records => {
+            for (const r of records) for (const n of r.addedNodes) {
+                if (n.nodeType === 1 && (n.matches('.citations, .citation-chip')
+                    || n.querySelector('.citations, .citation-chip'))) window.__chipsSeen += 1;
+            }
+        }).observe(s.querySelector('.messages'), {childList: true, subtree: true});
+    }""")
+    ask(page, api)
+    api.send(page, RETRIEVING)
+    api.send(page, GENERATING)
+    refusal = "I don't have a confident answer for that based on the available documents."
+    api.send(page, {**FINAL, "answer": refusal, "citations": [], "refusal": True})
+    assert assistant_bubbles(page) == [refusal]
+    assert page.evaluate("() => window.__chipsSeen") == 0, "no chips at any point"
+    assert chips(page) == []
