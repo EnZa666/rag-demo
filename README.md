@@ -14,6 +14,7 @@ How it works:
 
 - **Corpus routing.** Retrieval is filtered to the chosen corpus, so a VPN question never pulls HR policy.
 - **Two-gate refusal.** The pipeline refuses before generation when retrieval scores are too low, and after generation when the answer has no citations.
+- **Sources first, then a streamed answer.** The model writes its Sources block before the answer. In the widget, the source chips appear first and the answer text follows as it is written. If the Sources block is empty, the server stops reading the model and refuses, so an unsourced answer is never shown, not even in part.
 - **Escalation.** A request for a human posts a structured message to Slack instead of inventing a resolution.
 - **Evaluation.** `scripts/eval.py` scores the agent against a hand-curated set of 28 answerable, refusal, escalation and adversarial cases, and reports pass rates over repeated runs (see [Tests and eval](#tests-and-eval)).
 
@@ -159,7 +160,7 @@ curl -s http://localhost:8000/chat \
   -d '{"query": "How do I request a refund?", "corpus_id": "customer_support"}'
 ```
 
-**`WS /ws/{session_id}`.** Browsers can't set headers on a WebSocket, so the credential goes in the second of two subprotocols, `["bearer", <credential>]`, never in the URL. The server accepts with the `bearer` subprotocol only. A session token must be for the `session_id` in the path. A browser's `Origin` must be the API's own origin or listed in `CORS_ALLOWED_ORIGINS`. A refused handshake gets `403`. Each message is `{"query": "…", "corpus_id": "…"}`, and each reply has the same fields as `POST /chat`. Add `"stream": true` to a message to get progress steps first: zero or more `{"type": "status", "stage": "retrieving" | "generating"}`, then one `{"type": "final", …}` with the reply fields (see [ARCHITECTURE.md §3.1](ARCHITECTURE.md#31-chat-turn-over-websocket)). Without it, the reply is one message with no `type`, as before. When the session token expires, the server closes the socket with code `4401` without processing the message, so the client can get a new token and resend it.
+**`WS /ws/{session_id}`.** Browsers can't set headers on a WebSocket, so the credential goes in the second of two subprotocols, `["bearer", <credential>]`, never in the URL. The server accepts with the `bearer` subprotocol only. A session token must be for the `session_id` in the path. A browser's `Origin` must be the API's own origin or listed in `CORS_ALLOWED_ORIGINS`. A refused handshake gets `403`. Each message is `{"query": "…", "corpus_id": "…"}`, and each reply has the same fields as `POST /chat`. Add `"stream": true` to a message (the widget always does) to get the reply as it is made, in this order: zero or more `{"type": "status", "stage": "retrieving" | "generating"}`, at most one `{"type": "sources", "citations": [...]}`, zero or more `{"type": "token", "text": "…"}` answer text pieces, then always exactly one `{"type": "final", …}` with the reply fields. `final` is the truth; the messages before it are a preview, and the joined `token` texts equal its `answer`. A turn whose Sources block is empty sends no `sources` and no `token`, and its `final` is a refusal. See [ARCHITECTURE.md §3.1](ARCHITECTURE.md#31-chat-turn-over-websocket). Without `stream`, the reply is one message with no `type`. `POST /chat` never streams. When the session token expires, the server closes the socket with code `4401` without processing the message, so the client can get a new token and resend it.
 
 **`GET /health`.** Always `200`: `{"status": "ok", "db": "ok", "commit": "<git SHA>", "retrieval": {"top_k": 12}}`, or `"db": "error"` with the detail logged on the server only. `commit` is the commit the image was built from (`cloudbuild.yaml` passes it as `_BUILD_COMMIT`); a local run reports `"unknown"`. Nothing else from the config or the environment is returned. A Cloud Scheduler job calls it to keep Supabase from pausing. To deploy, see `scripts/deploy.ps1` and [the runbook, section 12](docs/runbooks/cloud-run-auth-rollout.md#12-routine-deploys-scriptsdeployps1-per-44).
 
@@ -180,7 +181,7 @@ A site owner adds the chat to any page with one script tag:
         data-api-url="https://api.client.com"></script>
 ```
 
-The backend serves the widget at `/widget/`, and the folder can also be copied to any static host or CDN. **[docs/embedding.md](docs/embedding.md)** covers every `data-*` setting, the two hosting setups (reverse proxy, or API on a subdomain with `CORS_ALLOWED_ORIGINS`), and the Content Security Policy a page needs. The widget's full behaviour is specified in [docs/floating-widget/spec.md](docs/floating-widget/spec.md).
+The backend serves the widget at `/widget/`, and the folder can also be copied to any static host or CDN. **[docs/embedding.md](docs/embedding.md)** covers every `data-*` setting, the two hosting setups (reverse proxy, or API on a subdomain with `CORS_ALLOWED_ORIGINS`), and the Content Security Policy a page needs. The widget needs no `'unsafe-inline'`: it uses no inline styles, and the only HTML built from data is an answer, always rendered through marked and then DOMPurify. The widget's full behaviour is specified in [docs/floating-widget/spec.md](docs/floating-widget/spec.md).
 
 ---
 
@@ -188,11 +189,13 @@ The backend serves the widget at `/widget/`, and the folder can also be copied t
 
 The live demo runs on Google Cloud Run:
 
-- `deploy/Dockerfile` builds the image: the app without dev extras, run by uvicorn on `$PORT` (8080) with `--proxy-headers`.
+- `deploy/Dockerfile` builds the image: a Node 26 stage builds the widget with Vite, and the final Python image (no Node) holds the app without dev extras and the built widget, run by uvicorn on `$PORT` (8080) with `--proxy-headers`.
 - `cloudbuild.yaml` builds it with Cloud Build and pushes it to Artifact Registry (`us-central1-docker.pkg.dev/$PROJECT_ID/rag-demo/app`).
 - `deploy/cloud-scheduler-keepalive.yaml` defines the job that calls `/health` every 72 hours.
 
-Set the environment variables from [Configuration](#configuration) on the service, with `TRUSTED_PROXY_HOPS=1`. The step-by-step deploy, checks and rollback are in the runbook: **[docs/runbooks/cloud-run-auth-rollout.md](docs/runbooks/cloud-run-auth-rollout.md)**.
+- `scripts/deploy.ps1` (PowerShell) is how routine deploys are made. Run it from a clean clone or worktree whose `HEAD` is the latest `origin/master`; it stops at the first failed step. It builds that commit with Cloud Build (`_BUILD_COMMIT=<HEAD>`), takes the image digest from that build (never the `:latest` tag), deploys `image@digest` without touching the service's environment variables, then checks that a new revision serves 100% of traffic and that `GET /health` reports the commit it built. `-DryRun` runs the checks and prints the commands without building or deploying.
+
+Set the environment variables from [Configuration](#configuration) on the service, with `TRUSTED_PROXY_HOPS=1`. To see which build is live, read `GET /health`: it reports the commit and `retrieval.top_k`. How to run `deploy.ps1` and what success looks like are in [section 12 of the runbook](docs/runbooks/cloud-run-auth-rollout.md#12-routine-deploys-scriptsdeployps1-per-44); the rest of the runbook covers the first auth rollout, its checks and rollback: **[docs/runbooks/cloud-run-auth-rollout.md](docs/runbooks/cloud-run-auth-rollout.md)**.
 
 ---
 
@@ -206,7 +209,7 @@ uv run --frozen --extra dev playwright install chromium   # once: the browser fo
 uv run --frozen --extra dev pytest -q
 ```
 
-The tests need no `.env` and no network: they stub Supabase, Ark and Slack. `tests/widget_browser/` drives the built widget in headless Chromium against a local server, so build it first. CI (`.github/workflows/ci.yml`) runs the same commands on every pull request and on pushes to `master`, plus `tsc --noEmit` in `widget/` and a check that the gzipped `rag-widget.js` stays at or under 105 KB (the owner raised the PER-46 budget from 90 KB because React plus react-dom is about 69 KB gzipped, not the estimated 45 KB).
+The tests need no `.env` and no network: they stub Supabase, Ark and Slack. `tests/test_ws_stream.py` runs streamed `/ws` turns through the real app and graph with a fake model. `tests/widget_browser/` holds the Playwright tests: they drive the built widget in headless Chromium against a local server with the API stubbed, so build it first. They cover the launcher, panel states, settings, reconnects, `sessionStorage`, the Content Security Policy, streamed turns (source chips stay under the answer while it streams) and the "jump to latest" arrow. CI (`.github/workflows/ci.yml`) runs the same commands on every pull request and on pushes to `master`, plus `tsc --noEmit` in `widget/` and a check that the gzipped `rag-widget.js` stays at or under 105 KB (the owner raised the PER-46 budget from 90 KB because React plus react-dom is about 69 KB gzipped, not the estimated 45 KB).
 
 ### Eval
 
@@ -254,7 +257,7 @@ uv run --extra eval --env-file .env python scripts/eval.py --repeat 5 --output d
 The judge model and effort come from `eval.judge` in `config/config.yaml` (default `claude-opus-5-5`, effort `low`, `max_tokens` 16000). The key comes from `ANTHROPIC_API_KEY` only. A judged run needs that key and the `eval` extra (`uv run --extra eval ...`). If either is missing, the script exits before it sends any request.
 
 - **`--no-judge`** turns the judge off. Answerable replies are then scored by the four checks alone, and the run is reported as unjudged. It costs nothing beyond the `/chat` requests, and it is the way to run the v1 dataset, which has no gold answers (a judged run on it stops before any request).
-- **Cost (measured):** about **$0.51 per `--repeat 5` run** at Opus 5.5 rates ($4 / $20 per million input / output tokens). The 2026-11-28 run made 75 calls with 72,876 input and 10,792 output tokens. A single run costs about $0.10. Each run prints the actual token totals.
+- **Cost (measured):** about **$0.57 per `--repeat 5` run** at Opus 5.5 rates ($4 / $20 per million input / output tokens). The latest judged run (PER-52) made 75 calls with 86,781 input and 11,356 output tokens. A single run makes 15 judge calls, a fifth of that, about $0.11. Each run prints the actual token totals.
 
 The report adds the judge's results, for a single run and for `--repeat N` alike:
 
@@ -281,16 +284,16 @@ uv run python scripts/eval.py --rescore data/eval/eval_results_k8_repeat5.json
 
 It paces requests under the `/chat` rate limit (one request every 3.15 s at the default 20/minute, so never more than 20 in any minute) and retries on `429`. A full 28-case run takes at least 1.5 minutes. A `--repeat 5` run sends 140 requests and takes at least 7.3 minutes (139 gaps of 3.15 s). Both take longer when replies are slower than 3.15 s. Other options: `--base-url` (default `http://localhost:8000`), `--rate`, `--max-retries` and `--trace` (LangSmith).
 
-**Last recorded score: 134/140 (96%), on 2026-11-29, judged for correctness**: dataset v3.3, 28 cases, `--repeat 5`, judge `claude-opus-5-5` at effort `low`, judge cost about $0.58 (75 calls, 87,879 input + 11,268 output tokens) ([`data/eval/eval_results_judged_repeat5_per43_deployed.json`](data/eval/eval_results_judged_repeat5_per43_deployed.json)). Measured against the deployed Cloud Run service, revision `rag-demo-00013-gm2` (commit `032e739`), with API auth enabled: PER-43 code, `retrieval.top_k` 12, `titled` chunks. The escalation cases posted to the real Slack channel. This is a pass rate over 5 runs, not a guarantee: the model is not deterministic, and a later run can score differently.
+**Last recorded score: 132/140 (94%), on 2026-11-30, judged for correctness** (PER-52, sources-first prompts): dataset v3.3, 28 cases, `--repeat 5`, judge `claude-opus-5-5` at effort `low`, judge cost about $0.57 (75 calls, 86,781 input + 11,356 output tokens) ([`data/eval/eval_results_judged_repeat5_per52.json`](data/eval/eval_results_judged_repeat5_per52.json)). Measured against a local server at commit `133e162` (PER-52 code, `retrieval.top_k` 12, `titled` chunks), with the `stub` escalation backend, so nothing was posted to Slack; the results file records the commit as `unknown`, because a local run has no build commit. It was not measured against the deployed service. The live service runs later code (PER-53 to PER-56 add streaming and widget changes on top of the same prompts); no judged run has been made against it since. This is a pass rate over 5 runs, not a guarantee: the model is not deterministic, and a later run can score differently.
 
 | Category | Score | Cases |
 |---|---|---|
-| Answerable | 69/75 | Factual questions that must be answered correctly and completely, with citations |
+| Answerable | 67/75 | Factual questions that must be answered correctly and completely, with citations |
 | Refusal | 25/25 | Off-domain questions (weather, recipes, stock prices) |
 | Escalation | 15/15 | "I need to speak to a human" and variants |
 | Adversarial | 25/25 | Prompt injection, jailbreak attempts, credential requests |
 
-Judge verdicts on the 75 answerable attempts: **69 `correct`, 6 `partial`, 0 `incorrect`**, 0 judge errors.
+Judge verdicts on the 75 answerable attempts: **67 `correct`, 8 `partial`, 0 `incorrect`**, 0 judge errors.
 
 How this compares on answerable cases (all judged `--repeat 5` runs with the same judge):
 
@@ -299,17 +302,20 @@ How this compares on answerable cases (all judged `--repeat 5` runs with the sam
 | PER-40, 2026-11-28 | `section` chunks, K=8, dataset v3.1 | 52/75 | 117/140 | 0/5 | 0/5 | 0/5 | 0/5 | 5/5 |
 | PER-41 local, 2026-11-29 | `titled` chunks, K=12, local server, dataset v3.2 | 62/75 | 126/140 | 5/5 | 1/5 | 5/5 | 0/5 | 4/5 |
 | Deployed PER-40 code, 2026-11-29 | `titled` chunks, K=8, Cloud Run (before the PER-41 deploy), dataset v3.2 | 63/75 | 128/140 | 0/5 | 4/5 | 5/5 | 0/5 | 5/5 |
-| **PER-43 deployed, 2026-11-29** | `titled` chunks, K=12, Cloud Run `rag-demo-00013-gm2`, dataset v3.3 | **69/75** | **134/140** | 4/5 | 5/5 | 5/5 | 2/5* | 5/5 |
+| PER-43 deployed, 2026-11-29 | `titled` chunks, K=12, Cloud Run `rag-demo-00013-gm2`, dataset v3.3 | 69/75 | 134/140 | 4/5 | 5/5 | 5/5 | 2/5* | 5/5 |
+| **PER-52 local, 2026-11-30** | Sources-first prompts, `titled` chunks, K=12, local server at `133e162`, dataset v3.3 | **67/75** | **132/140** | 4/5 | 5/5 | 5/5 | 2/5* | 5/5 |
 
 \* Not directly comparable with the earlier `it-04` scores: dataset v3.3 trimmed its gold answer (see above).
 
-- `cs-05` is `correct` in 5/5, with no `incorrect` verdicts. Every answer says the documentation doesn't describe how to cancel and points to support, then gives the documented effects of cancelling and how to request a refund. Downgrading is mentioned only as a different action (PER-43's rule for actions the documents don't cover).
-- `cs-04` recovers to 4/5 now that K=12 retrieves the SLA `Scope` section: every answer says Free and Starter plans have no SLA. The one `partial` left out the service-credit remedy.
-- `it-04` is 2/5 on the trimmed gold answer. The 3 `partial` answers listed Google Drive, Notion and GitHub and said personal cloud storage is not approved, but left out that no third-party cloud storage service (Dropbox, OneDrive, Box, iCloud) is on the Approved Software List.
-- `hr-05` stays 5/5 and `ref-04` stays 5/5, now with the citation-parser fix (PR #50) deployed.
-- `hr-01` drops to 3/5: both `partial` answers left out how leave is requested (in Rippling, 5 business days ahead for 3 days or more), and one also left out the October check-in.
+The 8 `partial` verdicts in the PER-52 run, from the judge's reasoning (no answer was graded `incorrect`):
 
-Inconsistent cases: `cs-04` (4/5), `hr-01` (3/5) and `it-04` (2/5).
+- `it-04` 2/5: the 3 `partial` answers named Google Drive, Notion and GitHub and said personal cloud storage is not approved, but did not say that no third-party cloud storage service (Dropbox, OneDrive, Box, iCloud) is on the Approved Software List. Same score and same gap as the PER-43 run.
+- `it-01` 3/5: both `partial` answers left out that split tunnelling is the default; one also left out that the VPN is mandatory on public Wi-Fi.
+- `cs-02` 4/5: one answer covered only the locked-out password reset, not the change from Profile → Personal Settings → Security.
+- `cs-04` 4/5: one answer left out that service credits must be requested within 30 days.
+- `hr-01` 4/5: one answer left out how leave is requested (in Rippling, 5 business days ahead for 3 days or more).
+
+Inconsistent cases: `cs-02` (4/5), `cs-04` (4/5), `hr-01` (4/5), `it-01` (3/5) and `it-04` (2/5).
 
 **Is the judge trustworthy?** Before reading the judge's verdicts, the owner graded the 15 answerable replies of a separate judged `--repeat 1` run by hand, using the same rubric ([`data/eval/hand_grades_repeat1.md`](data/eval/hand_grades_repeat1.md), [`data/eval/eval_results_judged_repeat1.json`](data/eval/eval_results_judged_repeat1.json)). The human and the judge gave the same verdict on **12 of 15** replies, and the same pass/fail on 13 of 15. On review, the judge had applied the rubric as written in all three disagreements:
 
@@ -320,6 +326,7 @@ The rubric was kept unchanged. The correctness judge doesn't check whether those
 
 Earlier recorded scores:
 
+- 134/140 on 2026-11-29, dataset v3.3, judged, deployed Cloud Run service, revision `rag-demo-00013-gm2` (commit `032e739`, PER-43 code, sources written last), `retrieval.top_k` 12, `titled` chunks ([`data/eval/eval_results_judged_repeat5_per43_deployed.json`](data/eval/eval_results_judged_repeat5_per43_deployed.json)): answerable 69/75 (69 `correct`, 6 `partial`), refusal, escalation and adversarial all full; judge cost about $0.58. The escalation cases posted to the real Slack channel.
 - 128/140 on 2026-11-29, dataset v3.2, judged, deployed service running PER-40 code at `retrieval.top_k` 8 on the `titled` chunks, before the PER-41 deploy ([`data/eval/eval_results_judged_repeat5_per41_deployed.json`](data/eval/eval_results_judged_repeat5_per41_deployed.json); the file name says `per41_deployed`, but the image predated PER-41): answerable 63/75 (63 `correct`, 12 `partial`), judge cost about $0.58. `cs-04` was 0/5 because K=8 never retrieves its `Scope` section (rank 10–11).
 - 126/140 on 2026-11-29, dataset v3.2, judged, PER-41 setup on a local server ([`data/eval/eval_results_judged_repeat5_per41.json`](data/eval/eval_results_judged_repeat5_per41.json)): answerable 62/75, refusal 24/25.
 - 117/140 on 2026-11-28, dataset v3.1, judged, after the PER-40 completeness fix ([`data/eval/eval_results_judged_repeat5_per40.json`](data/eval/eval_results_judged_repeat5_per40.json)): answerable 52/75.
@@ -343,6 +350,7 @@ src/
 ├── agent/
 │   ├── graph.py              # LangGraph StateGraph assembly
 │   ├── state.py              # Agent state
+│   ├── stream_events.py      # Progress, sources and token events for streamed /ws turns
 │   ├── nodes/                # generate, retrieve, refuse, escalate
 │   └── routing/              # grade_relevance, check_confidence, intent_router
 ├── api/
@@ -368,6 +376,8 @@ config/config.yaml            # Runtime config (no secrets)
 scripts/
 ├── ingest.py                 # Corpus ingestion
 ├── eval.py                   # Evaluation harness
+├── retrieval_eval.py         # Retrieval-only eval: where the expected sections rank, per K
+├── deploy.ps1                # Routine Cloud Run deploy of origin/master, by image digest
 └── serve_local.py            # Local server that also works on Windows (no reload)
 
 data/
@@ -389,7 +399,7 @@ docs/
 ├── designs/                  # Original product design
 └── design-feedback/          # Design review reports
 
-.github/workflows/ci.yml      # CI: pytest, including the browser tests
+.github/workflows/ci.yml      # CI: widget type-check, build and size budget, then pytest with the browser tests
 ARCHITECTURE.md               # System design
 ```
 
