@@ -1334,12 +1334,13 @@ The script runs these steps in order and **stops at the first one that fails**. 
 1. **gcloud and git are on the PATH.** If not, it stops before running anything else.
 2. **The checkout is clean and is the latest `origin/master`.** It runs `git fetch origin master`. It then refuses any changed or untracked file (`git status --porcelain --untracked-files=all` must print nothing), and any `HEAD` other than `origin/master`: a feature branch, an unpushed commit or a stale checkout.
 3. **Account, project and service.** It reads the active account, the project (`-Project`, else `gcloud config get-value project`), the service's current revision and its URL. These are read-only commands, always with `--format`, so no env var value is printed.
-4. **Build.** `gcloud builds submit --config cloudbuild.yaml --substitutions=_BUILD_COMMIT=<HEAD> --async` returns the ID of **this** build. The script polls `gcloud builds describe <ID>` and stops unless the status is `SUCCESS`.
+4. **Build.** `gcloud builds submit --config cloudbuild.yaml --substitutions=_BUILD_COMMIT=<HEAD> --async` returns the ID of **this** build. The script polls `gcloud builds describe <ID>`. When the build ends, it deletes **this** build's source upload from the `<project>_cloudbuild` bucket (that bucket is in the US multi-region, which is not free-tier storage), then stops unless the status is `SUCCESS`.
 5. **Digest from that build.** It reads `gcloud builds describe <ID>`. The build's `_BUILD_COMMIT` must equal `HEAD`, and the digest is the one the build lists for `…/rag-demo/app:latest`. It never uses `gcloud builds list --limit=1` or the moving `:latest` tag.
 6. **Deploy.** `gcloud run deploy rag-demo --region us-central1 --image <image>@<digest> --quiet`. Only `--image` is passed, so the service keeps all its env vars. No secret is passed on the command line or printed.
-7. **Checks after the deploy.** A **new** Ready revision must serve **100%** of traffic and run that digest. `GET <service URL>/health` must report the commit that was built; the script retries for up to 3 minutes. If a check fails, the script prints the rollback command.
+7. **Checks after the deploy.** A **new** Ready revision must serve **100%** of traffic and run that digest. `GET <service URL>/health` must report the commit that was built; the script retries for up to 3 minutes. If a check fails, the script prints the rollback command. Nothing is deleted in that case, so that command still works.
+8. **Free-tier cleanup (PER-58).** Only after every check in step 7 passed, it deletes every other image in `…/rag-demo/app`, so the registry holds just the live image (the 0.5 GB free tier fits one ~336 MB image). It refuses to delete anything if the live digest is not in the list. Deletes are sent with `--async` and finish in the background within minutes; waiting on them made gcloud report `PERMISSION_DENIED` on the operation even for a project Owner. A failed cleanup prints `WARNING` but the deploy still counts as done.
 
-`-DryRun` runs steps 1–3 and prints the commands of steps 4–7 without running them. Nothing is built or deployed.
+`-DryRun` runs steps 1–3 and prints the commands of steps 4–8 without running them. Nothing is built, deployed or deleted.
 
 ### 12.2 How to run it
 
@@ -1372,7 +1373,9 @@ $env:Path = "$env:LOCALAPPDATA\Google\Cloud SDK\google-cloud-sdk\bin;$env:Path"
 
 ### 12.3 What success looks like
 
-The script ends with `==> Deployed`. It prints the commit, the build ID, the digest, `<old revision> -> <new revision> (100% of traffic)`, what `/health` reports (`commit`, `retrieval.top_k`) and the rollback command. Write these in the ticket. Any other ending is a stop: read the `STOPPED:` line.
+The script ends with `==> Deployed`. It prints the commit, the build ID, the digest, `<old revision> -> <new revision> (100% of traffic)`, what `/health` reports (`commit`, `retrieval.top_k`) and how to roll back. Write these in the ticket.
+
+**Rollback after a routine deploy.** Step 8 deletes the previous image, so `update-traffic --to-revisions=<old>=100` no longer works once the script has finished: the old revision has no image to start from. Roll back by reverting the change on `master` and running the script again. If the script stopped at step 7, nothing was deleted and the printed `update-traffic` command still works. Any other ending is a stop: read the `STOPPED:` line.
 
 You can check `/health` yourself:
 

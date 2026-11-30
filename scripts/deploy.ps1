@@ -9,19 +9,24 @@
        latest origin/master (after git fetch);
     3. the gcloud account, project and the service's current revision are readable;
     4. gcloud builds submit --async, with _BUILD_COMMIT=<HEAD>, and the ID of THIS
-       build; waits for it and stops unless its status is SUCCESS;
+       build; waits for it, deletes THIS build's source upload from Cloud Storage
+       (whatever the outcome), and stops unless its status is SUCCESS;
     5. the digest comes from that build (gcloud builds describe <id>), never from
        gcloud builds list --limit=1 or the moving :latest tag;
     6. gcloud run deploy --image <image>@<digest> only, so the service keeps its
        env vars (no secret is passed or printed);
     7. a NEW revision is Ready, serves 100% of traffic and runs that digest, and
-       GET /health reports the commit that was built.
+       GET /health reports the commit that was built;
+    8. only then, deletes every other image in the repository (PER-58), so storage
+       stays in the free tier (0.5 GB holds one ~336 MB image). The previous
+       revision's image is gone afterwards: roll back by reverting on master and
+       deploying again. A failed cleanup is a WARNING; the deploy still succeeded.
 
   Run it from a clean clone or worktree at origin/master, never from a checkout
   with work in progress (see docs/runbooks/cloud-run-auth-rollout.md, section 12).
 
   -DryRun runs every check in 1-3 and prints the commands it would run, without
-  building or deploying anything.
+  building, deploying or deleting anything.
 
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\deploy.ps1 -DryRun
@@ -105,8 +110,79 @@ function Get-ServiceRevision {
         "--format=value(status.latestReadyRevisionName)"))
 }
 
+function Write-CleanupWarning([string]$Message) {
+    $script:CleanupWarnings += $Message
+    Write-Host "WARNING: $Message"
+}
+
+function Remove-BuildSource([string]$BuildId) {
+    <#
+      Delete the source tarball THIS build uploaded (PER-58). The bucket is in the
+      US multi-region, which is not free-tier storage. Never throws: a failure is
+      a warning, because the build and deploy do not depend on it.
+    #>
+    try {
+        $json = (Invoke-Gcloud @("builds", "describe", $BuildId, "--format=json(source.storageSource)")) -join "`n"
+        $src = $json | ConvertFrom-Json
+        $bucket = ""; $object = ""
+        if ($null -ne $src -and $null -ne $src.PSObject.Properties["source"] -and
+            $null -ne $src.source.PSObject.Properties["storageSource"]) {
+            $ss = $src.source.storageSource
+            # Strict mode: read only properties that exist.
+            if ($null -ne $ss -and $null -ne $ss.PSObject.Properties["bucket"]) { $bucket = [string]$ss.bucket }
+            if ($null -ne $ss -and $null -ne $ss.PSObject.Properties["object"]) { $object = [string]$ss.object }
+        }
+        if ($bucket -eq "" -or $object -eq "") {
+            Write-CleanupWarning "build $BuildId lists no source upload; nothing deleted from Cloud Storage."
+            return
+        }
+        $null = Invoke-Gcloud @("storage", "rm", "gs://$bucket/$object", "--quiet")
+        Write-Host "Deleted the build's source upload gs://$bucket/$object"
+    } catch {
+        Write-CleanupWarning "could not delete the source upload of build ${BuildId}: $($_.Exception.Message)"
+    }
+}
+
+function Remove-OldImages([string]$Image, [string]$Keep) {
+    <#
+      Delete every image in the repository except $Keep, the digest that now
+      serves 100% (PER-58). Deletes are sent with --async: waiting on them made
+      gcloud report PERMISSION_DENIED on the operation even for a project Owner,
+      while the delete itself went through. Never throws.
+    #>
+    try {
+        $versions = @(Invoke-Gcloud @("artifacts", "docker", "images", "list", $Image, "--format=value(version)") |
+            ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+    } catch {
+        Write-CleanupWarning "could not list the images in ${Image}: $($_.Exception.Message)"
+        return
+    }
+    if ($versions -notcontains $Keep) {
+        # The live digest must be in the list, or this is not the repo we think.
+        Write-CleanupWarning "$Keep is not listed in $Image; no image was deleted."
+        return
+    }
+    $queued = 0
+    foreach ($v in $versions) {
+        if ($v -eq $Keep) { continue }
+        if ($v -notmatch "^sha256:[0-9a-f]{64}$") {
+            Write-CleanupWarning "skipped unexpected image version '$v'."
+            continue
+        }
+        try {
+            $null = Invoke-Gcloud @("artifacts", "docker", "images", "delete", "$Image@$v",
+                "--delete-tags", "--async", "--quiet")
+            $queued += 1
+        } catch {
+            Write-CleanupWarning "could not delete $Image@${v}: $($_.Exception.Message)"
+        }
+    }
+    Write-Host "Kept $Keep; delete requested for $queued older image(s). Deletion finishes in the background."
+}
+
 $script:RevisionBefore = ""
 $script:Deployed = $false
+$script:CleanupWarnings = @()
 
 try {
     # 1. Tools. Nothing runs before this check.
@@ -187,9 +263,11 @@ try {
         Write-Step "Dry run: every check passed. Nothing was built or deployed. Would run, in $($script:RepoRoot):"
         Write-Host "  gcloud $($submitArgs -join ' ')"
         Write-Host "  gcloud builds describe <BUILD_ID> --format=value(status)        (until done; must be SUCCESS)"
+        Write-Host "  gcloud storage rm gs://<BUCKET>/<OBJECT> --quiet                 (this build's source upload)"
         Write-Host "  gcloud builds describe <BUILD_ID> --format=json(results.images,substitutions)"
         Write-Host "  gcloud run deploy $Service --region $Region --image $Image@<DIGEST> --quiet"
         Write-Host "  then check: a new revision (not $($script:RevisionBefore)) serves 100%, and $url/health reports commit $head"
+        Write-Host "  then, for every other image: gcloud artifacts docker images delete $Image@<OLD_DIGEST> --delete-tags --async --quiet"
         exit 0
     }
 
@@ -219,6 +297,8 @@ try {
         }
         Start-Sleep -Seconds $PollSeconds
     }
+    # The build has ended, so its source upload is no longer needed (PER-58).
+    Remove-BuildSource $buildId
     if ($status -ne "SUCCESS") {
         Stop-Deploy "build $buildId ended with status $status. Nothing was deployed. Log: $logUrl"
     }
@@ -295,13 +375,23 @@ try {
     $topK = ""
     if ($null -ne $health.PSObject.Properties["retrieval"]) { $topK = [string]$health.retrieval.top_k }
 
+    # 8. Every check passed: keep only the live image (free tier, PER-58).
+    Write-Step "Deleting every image except $digest (free tier keeps one)"
+    Remove-OldImages $Image $digest
+
     Write-Step "Deployed"
     Write-Host "Commit:    $head"
     Write-Host "Build:     $buildId"
     Write-Host "Digest:    $digest"
     Write-Host "Revision:  $($script:RevisionBefore) -> $revision (100% of traffic)"
     Write-Host "/health:   commit $reported, retrieval.top_k $topK"
-    Write-Host "Rollback:  gcloud run services update-traffic $Service --region $Region --to-revisions=$($script:RevisionBefore)=100"
+    Write-Host "Rollback:  the previous image was deleted to stay in the free tier, so revision"
+    Write-Host "           $($script:RevisionBefore) cannot serve again. Revert the change on master and run this script again."
+    if ($script:CleanupWarnings.Count -gt 0) {
+        Write-Host ""
+        Write-Host "WARNING: the deploy succeeded, but $($script:CleanupWarnings.Count) cleanup step(s) failed (see above)."
+        Write-Host "         Storage may now be over the free tier; delete the leftovers by hand."
+    }
     exit 0
 } catch {
     [Console]::Error.WriteLine("")
