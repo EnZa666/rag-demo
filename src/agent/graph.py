@@ -96,7 +96,7 @@ async def ainvoke_graph(
     agent_input: AgentInput,
     app_config: AppConfig,
 ) -> AgentState:
-    """Async graph invocation — used by the WebSocket and HTTP /chat handlers."""
+    """Async graph invocation — used by the HTTP POST /chat handler."""
     langgraph_config = {"configurable": {"thread_id": agent_input.session_id}}
     result = await graph.ainvoke(_build_initial_state(agent_input), config=langgraph_config)  # type: ignore[union-attr]
     return result
@@ -107,7 +107,7 @@ async def astream_graph(
     agent_input: AgentInput,
     app_config: AppConfig,
 ) -> AsyncIterator[tuple[str, Any]]:
-    """Streamed graph run — used by /ws when the client sends `stream: true`.
+    """Streamed graph run — used by POST /chat/stream.
 
     Yields `("custom", event)` for each event a node emits (see
     src/agent/stream_events.py) and `("values", state)` after each step; the

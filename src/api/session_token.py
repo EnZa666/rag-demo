@@ -13,8 +13,8 @@ Only the stdlib is used (no JWT library).
 whose message is the reason, meant for server logs only. The reason never
 contains the token.
 
-`verify_token` returns the token's `exp`, so a caller that keeps a connection
-open (`WS /ws`) can check it again later with `is_expired(exp)`.
+`verify_token` returns the token's `exp`; `is_expired(exp)` is the expiry check
+it uses, on the same clock.
 
 `now()` is the only clock this module reads, so tests can move time forward by
 patching it instead of sleeping.

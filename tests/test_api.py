@@ -1,6 +1,6 @@
 """API hardening: /admin/upload corpus_id allow-list, /health pool reuse, /chat rate limit,
-/chat API-key auth, session tokens (POST /auth/session, token auth on /chat), and
-credentials and error text on WS /ws (PER-11), CORS and the /ws Origin check (PER-15)."""
+/chat API-key auth, session tokens (POST /auth/session, token auth on /chat), CORS
+(PER-15), and the removed /ws route (PER-63)."""
 from __future__ import annotations
 
 import base64
@@ -544,204 +544,17 @@ def test_session_token_never_logged(client, app_config, clock, caplog):
         assert secret not in caplog.text
 
 
-# ── WS /ws credentials (PER-11) ───────────────────────────────────────────────
-# Real subprotocols and real tokens; only the clock and ainvoke_graph are mocked.
-
-QUESTION = {"query": "hi", "corpus_id": "customer_support", "transcript": "User: hi\n"}
-
-
-def _ws_url(session_id: str = SID) -> str:
-    return f"/ws/{session_id}"
+# ── /ws is gone (PER-63) ──────────────────────────────────────────────────────
+# Chat is HTTP only (POST /chat and POST /chat/stream). A WebSocket handshake
+# to the old path finds no route and is closed before accept.
 
 
-def test_ws_with_session_token_answers(client, clock):
-    """AC-2: accepted with subprotocol "bearer" (never the token) and answered."""
-    token = _get_token(client)["token"]
-    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph:
-        with client.websocket_connect(_ws_url(), subprotocols=["bearer", token]) as ws:
-            assert ws.accepted_subprotocol == "bearer"
-            ws.send_json(QUESTION)
-            assert ws.receive_json()["answer"] == "a"
-            ws.send_json(QUESTION)  # the same connection keeps working
-            assert ws.receive_json()["answer"] == "a"
-    assert graph.await_count == 2
-    agent_input = graph.await_args.args[1]
-    assert agent_input.session_id == SID
-    assert agent_input.query == "hi"
-
-
-def test_ws_with_session_token_just_before_expiry(client, app_config, clock):
-    token = _get_token(client)["token"]
-    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)):
-        with client.websocket_connect(_ws_url(), subprotocols=["bearer", token]) as ws:
-            clock.t = T0 + app_config.auth.session_token_ttl_seconds - 1
-            ws.send_json(QUESTION)
-            assert ws.receive_json()["answer"] == "a"
-
-
-def test_ws_with_api_key_never_expires(client, app_config, clock):
-    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph:
-        with client.websocket_connect(
-            _ws_url("any-session"), subprotocols=["bearer", app_config.chat_api_key]
-        ) as ws:
-            assert ws.accepted_subprotocol == "bearer"
-            clock.t = T0 + 10 * app_config.auth.session_token_ttl_seconds
-            ws.send_json(QUESTION)
-            assert ws.receive_json()["answer"] == "a"
-    graph.assert_awaited_once()
-
-
-def _bad_ws_subprotocols(token: str, key: str, ttl: int) -> dict[str, tuple[list[str], int]]:
-    """case → (subprotocols offered, clock time)."""
-    return {
-        "no subprotocol": ([], T0),
-        "bearer without credential": (["bearer"], T0),
-        "token without bearer": ([token], T0),
-        "Bearer, capitalised": (["Bearer", token], T0),
-        "credential first": ([token, "bearer"], T0),
-        "extra subprotocol": (["bearer", token, "chat"], T0),
-        "malformed token": (["bearer", "not-a-token"], T0),
-        "tampered signature": (["bearer", _tamper_signature(token)], T0),
-        "tampered payload": (["bearer", _tamper_payload(token)], T0),
-        "expired token": (["bearer", token], T0 + ttl),
-        "long expired token": (["bearer", token], T0 + ttl + 3600),
-        "wrong key": (["bearer", "wrong-key"], T0),
-        "key prefix": (["bearer", key[:-1]], T0),
-        "admin key": (["bearer", ADMIN_KEY], T0),
-    }
-
-
-@pytest.mark.parametrize("case", list(_bad_ws_subprotocols("a.b", "k", 1)))
-def test_ws_rejects_bad_credential_at_handshake(client, app_config, clock, case):
-    """AC-9: closed before accept (Starlette answers 403), the graph is never called."""
-    token = _get_token(client)["token"]
-    subprotocols, t = _bad_ws_subprotocols(
-        token, app_config.chat_api_key, app_config.auth.session_token_ttl_seconds
-    )[case]
-    clock.t = t
-    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph:
-        with pytest.raises(WebSocketDisconnect) as exc_info:
-            with client.websocket_connect(_ws_url(), subprotocols=subprotocols) as ws:
-                ws.send_json(QUESTION)
-                ws.receive_json()
-    assert exc_info.value.code == app_module.WS_CLOSE_POLICY_VIOLATION
-    graph.assert_not_called()
-
-
-def test_ws_rejects_token_for_another_session(client, clock):
-    """AC-9: a valid token only opens the socket for its own session_id."""
-    token = _get_token(client, "widget-session-2")["token"]
-    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph:
-        with pytest.raises(WebSocketDisconnect) as exc_info:
-            with client.websocket_connect(_ws_url(SID), subprotocols=["bearer", token]):
-                pass
-    assert exc_info.value.code == app_module.WS_CLOSE_POLICY_VIOLATION
-    graph.assert_not_called()
-
-
-def test_ws_message_after_expiry_closes_4401(client, app_config, clock):
-    """AC-4: the next message after exp closes with 4401 and the graph is not called."""
-    token = _get_token(client)["token"]
-    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph:
-        with client.websocket_connect(_ws_url(), subprotocols=["bearer", token]) as ws:
-            ws.send_json(QUESTION)
-            assert ws.receive_json()["answer"] == "a"
-            clock.t = T0 + app_config.auth.session_token_ttl_seconds  # exp == now: expired
-            ws.send_json(QUESTION)
-            with pytest.raises(WebSocketDisconnect) as exc_info:
-                ws.receive_json()
-    assert exc_info.value.code == 4401
-    assert exc_info.value.reason == "token expired"
-    graph.assert_awaited_once()  # only the message sent before expiry
-
-
-def test_ws_reconnect_after_4401_answers_resent_message_once(client, app_config, clock):
-    """AC-5 (server half): the widget's resend after 4401 is answered exactly once."""
-    first = _get_token(client)["token"]
-    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph:
-        with client.websocket_connect(_ws_url(), subprotocols=["bearer", first]) as ws:
-            clock.t = T0 + app_config.auth.session_token_ttl_seconds + 5
-            ws.send_json(QUESTION)
-            with pytest.raises(WebSocketDisconnect) as exc_info:
-                ws.receive_json()
-        assert exc_info.value.code == 4401
-        graph.assert_not_called()  # so resending it cannot answer it twice
-
-        second = _get_token(client)["token"]
-        assert second != first
-        with client.websocket_connect(_ws_url(), subprotocols=["bearer", second]) as ws:
-            assert ws.accepted_subprotocol == "bearer"
-            ws.send_json(QUESTION)
-            assert ws.receive_json()["answer"] == "a"
-    graph.assert_awaited_once()
-    assert graph.await_args.args[1].query == QUESTION["query"]
-
-
-def test_ws_credentials_never_logged(client, app_config, clock, caplog):
-    """AC-14 (WebSocket part): no token, key or secret in the logs."""
-    caplog.set_level(logging.DEBUG)
-    token = _get_token(client)["token"]
-    tampered = _tamper_signature(token)
-    wrong_key = "wrong-key-that-must-not-be-logged"
-    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)):
-        with client.websocket_connect(_ws_url(), subprotocols=["bearer", token]) as ws:
-            ws.send_json(QUESTION)
-            ws.receive_json()
-        with client.websocket_connect(
-            _ws_url(), subprotocols=["bearer", app_config.chat_api_key]
-        ) as ws:
-            ws.send_json(QUESTION)
-            ws.receive_json()
-        for bad in (tampered, wrong_key):
-            with pytest.raises(WebSocketDisconnect):
-                with client.websocket_connect(_ws_url(), subprotocols=["bearer", bad]):
-                    pass
-        with client.websocket_connect(_ws_url(), subprotocols=["bearer", token]) as ws:
-            clock.t = T0 + app_config.auth.session_token_ttl_seconds
-            ws.send_json(QUESTION)
-            with pytest.raises(WebSocketDisconnect):
-                ws.receive_json()
-    assert "WS /ws rejected" in caplog.text
-    assert "WS /ws closed: token expired" in caplog.text
-    for secret in (
-        token,
-        tampered,
-        token.split(".")[1],
-        wrong_key,
-        app_config.chat_api_key,
-        app_config.session_token_secret,
-    ):
-        assert secret not in caplog.text
-
-
-# ── WS /ws error text ─────────────────────────────────────────────────────────
-
-def test_ws_graph_error_hides_details_but_is_logged(client, clock, caplog):
-    """The client gets a generic message; the full exception goes to the server log."""
-    token = _get_token(client)["token"]
-    detail = "connection to db-host.internal:5432 failed: password=hunter2"
-    failing = AsyncMock(side_effect=[RuntimeError(detail), GRAPH_STATE])
-    with caplog.at_level(logging.ERROR, logger=app_module.logger.name):
-        with patch.object(app_module, "ainvoke_graph", failing):
-            with client.websocket_connect(_ws_url(), subprotocols=["bearer", token]) as ws:
-                ws.send_json(QUESTION)
-                error = ws.receive_json()
-                ws.send_json(QUESTION)  # the socket stays usable after an error
-                assert ws.receive_json()["answer"] == "a"
-    assert error == {
-        "answer": app_module.CHAT_ERROR_ANSWER,
-        "citations": [],
-        "refusal": False,
-        "escalated": False,
-        "request_id": "",
-    }
-    for leak in ("hunter2", "db-host", "RuntimeError", "Error:"):
-        assert leak not in json.dumps(error)
-    records = [r for r in caplog.records if r.levelno == logging.ERROR]
-    assert len(records) == 1
-    assert detail in records[0].getMessage()
-    assert records[0].exc_info is not None  # full traceback logged
-    assert records[0].exc_info[0] is RuntimeError
+def test_ws_route_is_gone(client, app_config):
+    """AC-6: a WebSocket connect to /ws/abc fails, and no WebSocket route exists."""
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect("/ws/abc", subprotocols=["bearer", app_config.chat_api_key]):
+            pass
+    assert not [r for r in app_module.app.routes if getattr(r, "path", "").startswith("/ws")]
 
 
 # ── Sample page and widget bundle (PER-14) ────────────────────────────────────
@@ -777,8 +590,8 @@ def test_widget_bundle_and_sample_assets_are_served(client, path):
     assert expected in resp.headers["content-type"]
 
 
-# ── CORS and the /ws Origin check (PER-15) ───────────────────────────────────
-# The real CORSMiddleware and origin check run; nothing about them is mocked.
+# ── CORS (PER-15) ─────────────────────────────────────────────────────────────
+# The real CORSMiddleware runs; nothing about it is mocked.
 
 CLIENT_ORIGIN = "https://www.client.com"
 OTHER_ORIGIN = "https://evil.example"
@@ -864,83 +677,6 @@ def test_cors_actual_post_only_tagged_for_listed_origin(app_with_cors, clock):
 def test_bad_cors_value_fails_app_build(app_with_cors):
     with pytest.raises(ValueError, match="CORS_ALLOWED_ORIGINS"):
         app_with_cors("*")
-
-
-# TestClient's base URL is http://testserver, so the API's own origin there is
-# http://testserver (or https://testserver behind X-Forwarded-Proto: https).
-WS_ORIGIN_ACCEPTED = {
-    "no Origin": {},
-    "own origin": {"origin": "http://testserver"},
-    "own origin, different case": {"origin": "HTTP://TestServer"},
-    "listed origin": {"origin": CLIENT_ORIGIN},
-    "own https origin behind proxy": {
-        "origin": "https://testserver", "x-forwarded-proto": "https"
-    },
-    "own origin on default port": {"origin": "https://api.client.com",
-                                   "host": "api.client.com:443",
-                                   "x-forwarded-proto": "https"},
-}
-
-WS_ORIGIN_REFUSED = {
-    "other origin": {"origin": OTHER_ORIGIN},
-    "null origin": {"origin": "null"},
-    "own host, wrong scheme behind proxy": {
-        "origin": "http://testserver", "x-forwarded-proto": "https"
-    },
-    "own host, other port": {"origin": "http://testserver:8080"},
-    "listed origin's subdomain": {"origin": "https://evil.www.client.com"},
-    "listed origin with path-like suffix": {"origin": CLIENT_ORIGIN + ".evil.example"},
-}
-
-
-@pytest.mark.parametrize("case", list(WS_ORIGIN_ACCEPTED))
-def test_ws_accepts_allowed_origin(client, app_config, clock, case):
-    """AC-12: no Origin, the API's own origin, or a listed origin opens the socket."""
-    app_config.cors_allowed_origins = [CLIENT_ORIGIN]
-    token = _get_token(client)["token"]
-    with patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)):
-        with client.websocket_connect(
-            _ws_url(), subprotocols=["bearer", token], headers=WS_ORIGIN_ACCEPTED[case]
-        ) as ws:
-            assert ws.accepted_subprotocol == "bearer"
-            ws.send_json(QUESTION)
-            assert ws.receive_json()["answer"] == "a"
-
-
-@pytest.mark.parametrize("case", list(WS_ORIGIN_REFUSED))
-def test_ws_refuses_other_origin_before_accept(client, app_config, clock, caplog, case):
-    """AC-12: any other origin is closed before accept (403), even with a valid
-    token, and before the credential is checked."""
-    app_config.cors_allowed_origins = [CLIENT_ORIGIN]
-    token = _get_token(client)["token"]
-    with (
-        patch.object(app_module, "authenticate_websocket", wraps=app_module.authenticate_websocket)
-        as auth,
-        patch.object(app_module, "ainvoke_graph", AsyncMock(return_value=GRAPH_STATE)) as graph,
-        caplog.at_level(logging.INFO, logger=app_module.__name__),
-    ):
-        with pytest.raises(WebSocketDisconnect) as exc_info:
-            with client.websocket_connect(
-                _ws_url(), subprotocols=["bearer", token], headers=WS_ORIGIN_REFUSED[case]
-            ):
-                pass
-    assert exc_info.value.code == app_module.WS_CLOSE_POLICY_VIOLATION
-    auth.assert_not_called()
-    graph.assert_not_called()
-    assert "origin not allowed" in caplog.text
-    assert token not in caplog.text
-
-
-def test_ws_refuses_cross_origin_when_list_is_empty(client, app_config, clock):
-    """Same-origin only by default: a listed-looking origin is refused with no list."""
-    assert app_config.cors_allowed_origins == []
-    token = _get_token(client)["token"]
-    with pytest.raises(WebSocketDisconnect) as exc_info:
-        with client.websocket_connect(
-            _ws_url(), subprotocols=["bearer", token], headers={"origin": CLIENT_ORIGIN}
-        ):
-            pass
-    assert exc_info.value.code == app_module.WS_CLOSE_POLICY_VIOLATION
 
 
 # ── Rate-limit key behind a proxy (PER-22) ───────────────────────────────────

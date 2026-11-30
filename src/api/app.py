@@ -11,9 +11,6 @@ Routes:
   POST /chat/stream  → the same question and auth as /chat, answered as
                        Server-Sent Events: status, sources and token events,
                        then one `final`, then the response ends
-  WS   /ws/{session_id} → WebSocket chat; requires subprotocols
-                       ["bearer", <CHAT_API_KEY or session token>]; a browser
-                       Origin must be the API's own or in CORS_ALLOWED_ORIGINS
   GET  /health       → SELECT 1 via the shared pool (keeps Supabase warm), plus
                        the build commit and retrieval.top_k (no secrets)
   POST /admin/upload → corpus ingestion (admin key required)
@@ -34,7 +31,7 @@ from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -49,16 +46,9 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from src.agent.graph import ainvoke_graph, astream_graph, build_graph
 from src.agent.stream_events import STAGE_GENERATING, STAGE_RETRIEVING
 from src.api import session_token
-from src.api.auth import (
-    WS_BEARER_SUBPROTOCOL,
-    WebSocketNotAuthenticated,
-    authenticate_websocket,
-    require_chat_credential,
-    secrets_match,
-)
+from src.api.auth import require_chat_credential, secrets_match
 from src.api.models import ChatRequest, ChatResponse, SessionTokenRequest, SessionTokenResponse
 from src.channels.base import AgentInput
-from src.channels.web import WebChannelAdapter
 from src.config import load_config, parse_cors_allowed_origins, parse_trusted_proxy_hops
 from src.escalation.handler import build_escalation_handler
 from src.gateway.router import build_llm
@@ -72,13 +62,7 @@ logger = logging.getLogger(__name__)
 _ROOT = Path(__file__).parent.parent.parent
 _STATIC = _ROOT / "static"
 
-# WebSocket close codes. 1008 (policy violation) before accept() makes Starlette
-# answer the handshake with 403. 4401 tells the widget to get a new token,
-# reconnect and resend the message the server did not process.
-WS_CLOSE_POLICY_VIOLATION = 1008
-WS_CLOSE_TOKEN_EXPIRED = 4401
-
-# Sent to the client when the graph fails (/ws and /chat/stream). The exception
+# Sent to the client when the graph fails on /chat/stream. The exception
 # itself is only logged: its text can expose internals (hosts, SQL, provider errors).
 CHAT_ERROR_ANSWER = "Sorry, something went wrong. Please try again."
 
@@ -171,8 +155,7 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 # Middleware is fixed when the app is built, but config loads in lifespan, so
 # CORS_ALLOWED_ORIGINS is parsed here too, with the same parser as load_config.
-# An empty list adds no CORS headers at all (same-origin only). Browsers do not
-# apply CORS to WebSockets: /ws checks Origin itself (_ws_origin_allowed).
+# An empty list adds no CORS headers at all (same-origin only).
 _CORS_ALLOWED_ORIGINS = parse_cors_allowed_origins(os.getenv("CORS_ALLOWED_ORIGINS", ""))
 if _CORS_ALLOWED_ORIGINS:
     app.add_middleware(
@@ -307,83 +290,6 @@ async def chat(request: Request, body: ChatRequest):
     )
 
 
-def _ws_origin_allowed(websocket: WebSocket, allowed: list[str]) -> bool:
-    """Whether the handshake's `Origin` may open a chat socket.
-
-    No `Origin` (a non-browser client, which still needs a credential), the
-    API's own origin, or an origin in `allowed` is accepted. The own origin is
-    built from the scheme and `Host`; behind Cloud Run the scheme comes from
-    `X-Forwarded-Proto`, since TLS ends at Google's front end. A browser cannot
-    set either header on a WebSocket handshake.
-    """
-    origin = websocket.headers.get("origin")
-    if origin is None:
-        return True
-    origin = origin.strip().lower()
-    if origin in allowed:
-        return True
-    host = websocket.headers.get("host", "").strip().lower()
-    if not host:
-        return False
-    proto = websocket.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
-    if proto not in ("http", "https"):
-        proto = "https" if websocket.url.scheme == "wss" else "http"
-    own = f"{proto}://{host}"
-    default_port = ":443" if proto == "https" else ":80"
-    if own.endswith(default_port):
-        own = own[: -len(default_port)]
-    return origin == own
-
-
-@app.websocket("/ws/{session_id}")
-async def websocket_chat(websocket: WebSocket, session_id: str):
-    """Chat over WebSocket. Origin and credential are checked before `accept()`.
-
-    `expires_at` is the session token's expiry (`None` for the API key, which
-    never expires). It is checked before each message; once reached, the socket
-    closes with 4401 and the graph is not called, so the client can safely
-    resend that message on a new connection.
-    """
-    if not _ws_origin_allowed(websocket, _app_state["config"].cors_allowed_origins):
-        logger.info("WS /ws rejected: origin not allowed (%r)", websocket.headers.get("origin"))
-        await websocket.close(code=WS_CLOSE_POLICY_VIOLATION)
-        return
-
-    try:
-        expires_at = authenticate_websocket(websocket.scope.get("subprotocols", []), session_id)
-    except WebSocketNotAuthenticated:
-        await websocket.close(code=WS_CLOSE_POLICY_VIOLATION)
-        return
-
-    config = _app_state["config"]
-    graph = _app_state["graph"]
-    adapter = WebChannelAdapter(session_id=session_id)
-
-    # Echo only "bearer", never the credential.
-    await websocket.accept(subprotocol=WS_BEARER_SUBPROTOCOL)
-    try:
-        while True:
-            data = await websocket.receive_json()
-            if expires_at is not None and session_token.is_expired(expires_at):
-                logger.info("WS /ws closed: token expired")
-                await websocket.close(code=WS_CLOSE_TOKEN_EXPIRED, reason="token expired")
-                return
-            agent_input = adapter.normalise(data)
-            if isinstance(data, dict) and data.get("stream") is True:
-                await _ws_streamed_turn(websocket, graph, agent_input, config)
-                continue
-            try:
-                state = await ainvoke_graph(graph, agent_input, app_config=config)
-                await websocket.send_json(_turn_reply(state))
-            except Exception as exc:
-                # Log the full exception server-side only, as /health does: the
-                # error text can expose internals to an untrusted browser client.
-                logger.exception("WebSocket graph error: %s", exc)
-                await websocket.send_json(_error_reply())
-    except WebSocketDisconnect:
-        pass
-
-
 def _turn_reply(state: dict[str, Any]) -> dict[str, Any]:
     """The answer of one turn, built from the graph's final state (no `type`)."""
     return {
@@ -437,13 +343,6 @@ async def _stream_turn(graph: Any, agent_input: AgentInput, config: Any) -> Asyn
         logger.exception("Chat stream graph error: %s", exc)
         reply = _error_reply()
     yield {"type": "final", **reply}
-
-
-async def _ws_streamed_turn(websocket: WebSocket, graph: Any, agent_input: AgentInput, config: Any) -> None:
-    """One `stream: true` /ws turn: send each event of `_stream_turn`; the socket stays open."""
-    async with aclosing(_stream_turn(graph, agent_input, config)) as events:
-        async for event in events:
-            await websocket.send_json(event)
 
 
 # Server-Sent Events headers: no caching, and ask proxies (nginx and the like)

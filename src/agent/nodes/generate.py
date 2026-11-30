@@ -146,7 +146,7 @@ def make_generate_node(
     llm: BaseChatModel,
 ) -> Callable[[AgentState], Awaitable[dict]]:
     async def generate(state: AgentState) -> dict:
-        # Progress event for streamed /ws turns; dropped under ainvoke.
+        # Progress event for POST /chat/stream; dropped under ainvoke.
         emit({"stage": STAGE_GENERATING})
         chunks = state["retrieved_chunks"]
         context_parts = []

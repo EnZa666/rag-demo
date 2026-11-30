@@ -24,7 +24,7 @@ How it works:
 | LLM | DeepSeek v4.1-flash via BytePlus Ark (OpenAI-compatible) |
 | Embeddings | Skylark Embedding Vision, 1024 dimensions, via BytePlus Ark |
 | Vector store and checkpoints | Supabase pgvector (PostgreSQL) |
-| API server | FastAPI, HTTP and WebSocket |
+| API server | FastAPI, HTTP with Server-Sent Events |
 | Chat UI | Embeddable widget: React and TypeScript, built by Vite into one ES module; Shadow DOM, marked and DOMPurify |
 | Escalation | Slack incoming webhook |
 | Corpus | 45 Markdown documents |
@@ -119,7 +119,7 @@ Secrets and deployment settings come from environment variables, read by `load_c
 | `SUPABASE_SERVICE_ROLE_KEY` | Yes | — | Supabase service-role key. `scripts/ingest.py` uses it to write chunks. Never expose it to clients. |
 | `SUPABASE_DB_URL` | Yes | — | Direct PostgreSQL URI (`postgresql://…`), not the REST URL. Used for LangGraph's conversation checkpoints and `/health`. |
 | `ADMIN_API_KEY` | Yes | — | Secret for `POST /admin/upload`, sent as `X-Admin-Key`. |
-| `CHAT_API_KEY` | Yes | — | API key for `POST /chat` and `/ws` for machine clients, such as `scripts/eval.py`. |
+| `CHAT_API_KEY` | Yes | — | API key for `POST /chat` and `POST /chat/stream` for machine clients, such as `scripts/eval.py`. |
 | `SESSION_TOKEN_SECRET` | Yes | — | HMAC-SHA256 key that signs widget session tokens. At least 32 bytes. |
 | `ARK_API_KEY` | No | Empty | BytePlus Ark key for the LLM and embeddings. Not checked at startup, but every question fails without it. |
 | `SLACK_WEBHOOK_URL` | With `escalation.backend: "slack"` | Empty | Slack incoming webhook for escalations. `load_config()` doesn't require it, but the `slack` backend (the default) refuses to start without it. |
@@ -143,7 +143,7 @@ Everything that isn't secret is in [`config/config.yaml`](config/config.yaml): L
 | `GET /widget/…` | None | — | The widget bundle (`static/widget/`). |
 | `POST /auth/session` | None | 10/min (`auth.token_requests_per_minute`) | Issues a session token for one `session_id`. |
 | `POST /chat` | `Authorization: Bearer <CHAT_API_KEY or session token>` | 20/min (`rate_limit.requests_per_minute`) | Asks one question and returns the answer. |
-| `WS /ws/{session_id}` | Subprotocols `["bearer", <CHAT_API_KEY or session token>]` | None | Chat over a WebSocket. |
+| `POST /chat/stream` | `Authorization: Bearer <CHAT_API_KEY or session token>` | 20/min (`rate_limit.requests_per_minute`, counted apart from `POST /chat`) | Asks one question and streams the answer as Server-Sent Events. |
 | `GET /health` | None | — | Runs `SELECT 1` on the database; reports the build commit and `retrieval.top_k`. |
 | `POST /admin/upload?corpus_id=<id>` | `X-Admin-Key: <ADMIN_API_KEY>` | — | Saves a Markdown file to the corpus and ingests it. |
 
@@ -160,7 +160,14 @@ curl -s http://localhost:8000/chat \
   -d '{"query": "How do I request a refund?", "corpus_id": "customer_support"}'
 ```
 
-**`WS /ws/{session_id}`.** Browsers can't set headers on a WebSocket, so the credential goes in the second of two subprotocols, `["bearer", <credential>]`, never in the URL. The server accepts with the `bearer` subprotocol only. A session token must be for the `session_id` in the path. A browser's `Origin` must be the API's own origin or listed in `CORS_ALLOWED_ORIGINS`. A refused handshake gets `403`. Each message is `{"query": "…", "corpus_id": "…"}`, and each reply has the same fields as `POST /chat`. Add `"stream": true` to a message (the widget always does) to get the reply as it is made, in this order: zero or more `{"type": "status", "stage": "retrieving" | "generating"}`, at most one `{"type": "sources", "citations": [...]}`, zero or more `{"type": "token", "text": "…"}` answer text pieces, then always exactly one `{"type": "final", …}` with the reply fields. `final` is the truth; the messages before it are a preview, and the joined `token` texts equal its `answer`. A turn whose Sources block is empty sends no `sources` and no `token`, and its `final` is a refusal. See [ARCHITECTURE.md §3.1](ARCHITECTURE.md#31-chat-turn-over-websocket). Without `stream`, the reply is one message with no `type`. `POST /chat` never streams. When the session token expires, the server closes the socket with code `4401` without processing the message, so the client can get a new token and resend it.
+**`POST /chat/stream`.** The same body, credential and errors as `POST /chat`: a bad credential gets `401` and a bad body `422`, both without counting against the limit, and over the limit the response is `429`; none of them runs the graph. Otherwise the response is `200` with `Content-Type: text/event-stream`, and each event is one `data: <JSON>` line followed by a blank line, in this order: zero or more `{"type": "status", "stage": "retrieving" | "generating"}`, at most one `{"type": "sources", "citations": [...]}`, zero or more `{"type": "token", "text": "…"}` answer text pieces, then always exactly one `{"type": "final", …}` with the `POST /chat` reply fields. Then the response ends. `final` is the truth; the events before it are a preview, and the joined `token` texts equal its `answer`. A turn whose Sources block is empty sends no `sources` and no `token`, and its `final` is a refusal. If the graph fails, the status stays `200` and `final` carries a generic answer. See [ARCHITECTURE.md §3.1](ARCHITECTURE.md#31-chat-turn-over-streamed-http). `POST /chat` never streams.
+
+```bash
+curl -sN http://localhost:8000/chat/stream \
+  -H "Authorization: Bearer $CHAT_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"query": "How do I request a refund?", "corpus_id": "customer_support"}'
+```
 
 **`GET /health`.** Always `200`: `{"status": "ok", "db": "ok", "commit": "<git SHA>", "retrieval": {"top_k": 12}}`, or `"db": "error"` with the detail logged on the server only. `commit` is the commit the image was built from (`cloudbuild.yaml` passes it as `_BUILD_COMMIT`); a local run reports `"unknown"`. Nothing else from the config or the environment is returned. A Cloud Scheduler job calls it to keep Supabase from pausing. To deploy, see `scripts/deploy.ps1` and [the runbook, section 12](docs/runbooks/cloud-run-auth-rollout.md#12-routine-deploys-scriptsdeployps1-per-44).
 
@@ -209,7 +216,7 @@ uv run --frozen --extra dev playwright install chromium   # once: the browser fo
 uv run --frozen --extra dev pytest -q
 ```
 
-The tests need no `.env` and no network: they stub Supabase, Ark and Slack. `tests/test_ws_stream.py` runs streamed `/ws` turns through the real app and graph with a fake model. `tests/widget_browser/` holds the Playwright tests: they drive the built widget in headless Chromium against a local server with the API stubbed, so build it first. They cover the launcher, panel states, settings, reconnects, `sessionStorage`, the Content Security Policy, streamed turns (source chips stay under the answer while it streams) and the "jump to latest" arrow. CI (`.github/workflows/ci.yml`) runs the same commands on every pull request and on pushes to `master`, plus `tsc --noEmit` in `widget/` and a check that the gzipped `rag-widget.js` stays at or under 105 KB (the owner raised the PER-46 budget from 90 KB because React plus react-dom is about 69 KB gzipped, not the estimated 45 KB).
+The tests need no `.env` and no network: they stub Supabase, Ark and Slack. `tests/test_chat_stream.py` runs `POST /chat/stream` through the real app and graph with a fake model. `tests/widget_browser/` holds the Playwright tests: they drive the built widget in headless Chromium against a local server with the API stubbed, so build it first. They cover the launcher, panel states, settings, token requests and resends, `sessionStorage`, the Content Security Policy, streamed turns (source chips stay under the answer while it streams) and the "jump to latest" arrow. CI (`.github/workflows/ci.yml`) runs the same commands on every pull request and on pushes to `master`, plus `tsc --noEmit` in `widget/` and a check that the gzipped `rag-widget.js` stays at or under 105 KB (the owner raised the PER-46 budget from 90 KB because React plus react-dom is about 69 KB gzipped, not the estimated 45 KB).
 
 ### Eval
 
@@ -350,15 +357,15 @@ src/
 ├── agent/
 │   ├── graph.py              # LangGraph StateGraph assembly
 │   ├── state.py              # Agent state
-│   ├── stream_events.py      # Progress, sources and token events for streamed /ws turns
+│   ├── stream_events.py      # Progress, sources and token events for POST /chat/stream
 │   ├── nodes/                # generate, retrieve, refuse, escalate
 │   └── routing/              # grade_relevance, check_confidence, intent_router
 ├── api/
-│   ├── app.py                # FastAPI app: routes, WebSocket, CORS, rate limits
-│   ├── auth.py               # Credential checks for /chat and /ws
+│   ├── app.py                # FastAPI app: routes, streamed chat, CORS, rate limits
+│   ├── auth.py               # Credential checks for /chat and /chat/stream
 │   ├── session_token.py      # Signed session tokens for the widget
 │   └── models.py             # Request and response bodies
-├── channels/                 # Web (and email) channel adapters
+├── channels/                 # AgentInput, the ChannelAdapter protocol, an email stub
 ├── escalation/               # Slack and stub handlers
 ├── gateway/                  # LLM factory and cost tracker
 ├── ingestion/                # Markdown parser and chunker
