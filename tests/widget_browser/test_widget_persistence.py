@@ -12,7 +12,7 @@ import json
 import re
 from typing import Any
 
-from widget_helpers import ChatRoutes, final, shadow_eval, wait_for_widget
+from widget_helpers import TOKEN_EXPIRES_AT, ChatRoutes, final, shadow_eval, wait_for_widget
 
 SNIPPET = '<script type="module" src="/widget/rag-widget.js" data-rag-widget></script>'
 KEYS = ["session_id", "state", "corpus", "messages", "transcript", "unread"]
@@ -39,7 +39,7 @@ class Api:
     def _token(self, route: Any) -> None:
         self.token_bodies.append(json.loads(route.request.post_data or "{}"))
         route.fulfill(status=200, content_type="application/json",
-                      body=json.dumps({"token": "t", "expires_at": 0}))
+                      body=json.dumps({"token": "t", "expires_at": TOKEN_EXPIRES_AT}))
 
     def _auto_reply(self, body: dict[str, Any]) -> list[dict[str, Any]] | None:
         if not self.auto:

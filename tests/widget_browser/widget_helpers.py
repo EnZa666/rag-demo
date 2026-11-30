@@ -10,6 +10,10 @@ from typing import Any
 END = "<end>"   # write the last chunk: the body ends cleanly
 CUT = "<cut>"   # close the connection without it: a network error mid-stream
 
+# A token expiry (unix seconds, 2100-01-01) that no test reaches, so the widget
+# never refreshes a stubbed token before sending (PER-62).
+TOKEN_EXPIRES_AT = 4_102_444_800
+
 CORS = {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "POST",
@@ -140,7 +144,7 @@ class FakeApi:
         route.fulfill(
             status=200,
             content_type="application/json",
-            body=json.dumps({"token": "test-token", "expires_at": "2099-01-01T00:00:00Z"}),
+            body=json.dumps({"token": "test-token", "expires_at": TOKEN_EXPIRES_AT}),
         )
 
 

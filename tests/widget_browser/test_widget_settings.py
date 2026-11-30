@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 from test_widget_reconnect import MINUTE, World
-from widget_helpers import CORS, ChatRoutes, final, shadow_eval, wait_for_widget
+from widget_helpers import CORS, TOKEN_EXPIRES_AT, ChatRoutes, final, shadow_eval, wait_for_widget
 
 RETRYING = "Can’t reach support — retrying…"
 UNAVAILABLE = "Chat is unavailable on this site."
@@ -91,7 +91,7 @@ def stub_api(page: Any, api_base: str, answer: str = "ok") -> dict[str, Any]:
             return
         seen["token_urls"].append(route.request.url)
         route.fulfill(status=200, headers=CORS, content_type="application/json",
-                      body=json.dumps({"token": "t", "expires_at": 0}))
+                      body=json.dumps({"token": "t", "expires_at": TOKEN_EXPIRES_AT}))
 
     page.route(api_base + "/auth/session", token)
     seen["chat"] = ChatRoutes(page, lambda body: [final(answer)],
