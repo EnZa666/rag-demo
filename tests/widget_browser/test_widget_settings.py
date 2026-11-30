@@ -12,12 +12,11 @@ different origin, used as the "API on another origin".
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
 import pytest
 from test_widget_reconnect import MINUTE, World
-from widget_helpers import shadow_eval, wait_for_widget
+from widget_helpers import CORS, ChatRoutes, final, shadow_eval, wait_for_widget
 
 RETRYING = "Can’t reach support — retrying…"
 UNAVAILABLE = "Chat is unavailable on this site."
@@ -81,35 +80,22 @@ LOCKED = {"readOnly": True, "ariaDisabled": "true", "send": True}
 UNLOCKED = {"readOnly": False, "ariaDisabled": "false", "send": False}
 
 
-def stub_api(page: Any, api_base: str, answer: str = "ok") -> dict[str, list[Any]]:
-    """Stub token and WebSocket under `api_base`, with CORS headers for any origin
-    that asks (so a cross-origin API counts as "allowed")."""
-    seen: dict[str, list[Any]] = {"token_urls": [], "ws_urls": [], "sent": []}
-    cors = {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "POST",
-        "Access-Control-Allow-Headers": "Content-Type, Authorization",
-    }
+def stub_api(page: Any, api_base: str, answer: str = "ok") -> dict[str, Any]:
+    """Stub the token endpoint and chat stream under `api_base`, with CORS headers
+    for any origin that asks (so a cross-origin API counts as "allowed")."""
+    seen: dict[str, Any] = {"token_urls": []}
 
     def token(route: Any) -> None:
         if route.request.method == "OPTIONS":
-            route.fulfill(status=204, headers=cors)
+            route.fulfill(status=204, headers=CORS)
             return
         seen["token_urls"].append(route.request.url)
-        route.fulfill(status=200, headers=cors, content_type="application/json",
+        route.fulfill(status=200, headers=CORS, content_type="application/json",
                       body=json.dumps({"token": "t", "expires_at": 0}))
 
-    def socket(ws: Any) -> None:
-        seen["ws_urls"].append(ws.url)
-
-        def on_message(message: str | bytes) -> None:
-            seen["sent"].append(json.loads(message))
-            ws.send(json.dumps({"answer": answer, "citations": []}))
-
-        ws.on_message(on_message)
-
     page.route(api_base + "/auth/session", token)
-    page.route_web_socket(re.compile(re.escape(api_base.replace("http", "ws", 1)) + "/ws/"), socket)
+    seen["chat"] = ChatRoutes(page, lambda body: [final(answer)],
+                              url=api_base + "/chat/stream", cors=True)
     return seen
 
 
@@ -274,33 +260,38 @@ def test_settings_api_url_with_path_builds_every_api_url(page, server_url):
     wait_for_widget(page)
     page.locator("#rag-widget-root .launcher").click()
     wait_status(page, "Connected")
+    page.locator("#rag-widget-root .text-input").fill("q1")
+    page.locator("#rag-widget-root .text-input").press("Enter")
+    page.wait_for_function(
+        "() => [...document.getElementById('rag-widget-root').shadowRoot"
+        ".querySelectorAll('.message.assistant .bubble')].pop().textContent.trim() === 'ok'"
+    )
 
     assert seen["token_urls"] == [f"{api}/auth/session"]
-    assert len(seen["ws_urls"]) == 1
-    assert re.fullmatch(rf"ws://localhost:{port}/api/ws/[0-9a-f-]{{36}}", seen["ws_urls"][0])
+    assert [r["url"] for r in seen["chat"].requests] == [f"{api}/chat/stream"]
+    assert seen["chat"].requests[0]["authorization"] == "Bearer t"
 
 
 # ── AC-14: API unreachable ──────────────────────────────────────────────────
 
 
-def test_reachability_api_down_retries_then_connects(page, server_url, ws_server):
+def test_reachability_api_down_retries_then_connects(page, server_url):
     # Same origin, API failing (503) for the first two token requests.
-    w = World(page, server_url, ws_server, token_status=lambda n: 503 if n <= 2 else 200)
+    w = World(page, server_url, token_status=lambda n: 503 if n <= 2 else 200)
     w.start()
     assert status(page) == RETRYING
     assert input_lock(page) == LOCKED
-    assert w.sockets == []
 
     w.advance(3000)  # second attempt fails too: still retrying, backing off
     assert len(w.fetches) == 2 and status(page) == RETRYING
     assert input_lock(page) == LOCKED
 
     w.advance(6000)  # the stub has recovered
-    assert len(w.fetches) == 3 and len(w.sockets) == 1
+    assert len(w.fetches) == 3
     assert status(page) == "Connected"
     assert input_lock(page) == UNLOCKED
     w.submit("q1")
-    assert len(w.last().sent) == 1
+    assert len(w.chat.requests) == 1
 
 
 def test_reachability_same_origin_network_error_keeps_retrying(page, server_url):
@@ -316,7 +307,7 @@ def test_reachability_same_origin_network_error_keeps_retrying(page, server_url)
     assert len(attempts) == 1
 
 
-def test_reachability_input_locked_until_socket_opens(page, server_url):
+def test_reachability_input_locked_until_a_token_arrives(page, server_url):
     """Focus still lands in the input on open, before the connection is up."""
     page.route("**/auth/session", lambda r: None)  # never answers
     page.goto(server_url + "/")
@@ -365,23 +356,36 @@ def test_reachability_cross_origin_not_allowed_shows_unavailable(page, server_ur
 
 def test_reachability_cross_origin_failure_after_first_attempt_retries(page, server_url):
     """The "unavailable" verdict is for the first attempt only: a cross-origin API
-    that worked once and then drops out is an outage, so the widget retries."""
+    that answered once (here with a 503 that allows this site) and then drops
+    out is an outage, so the widget keeps retrying."""
     port = server_url.rsplit(":", 1)[1]
     api = f"http://localhost:{port}"
-    seen = stub_api(page, api)
-    routes: list[Any] = []
-    page.route_web_socket(re.compile(r"/ws/"), lambda ws: routes.append(ws))
+    attempts: list[str] = []
+
+    def token(route: Any) -> None:
+        if route.request.method == "OPTIONS":
+            route.fulfill(status=204, headers=CORS)
+            return
+        attempts.append(route.request.url)
+        if len(attempts) == 1:
+            route.fulfill(status=503, headers=CORS, content_type="application/json",
+                          body=json.dumps({"detail": "x"}))
+        else:
+            route.abort()  # now a network error
+
+    page.route(api + "/auth/session", token)
     page.clock.install()
     page.goto(serve_page(page, server_url, tag(api_url=api)))
     wait_for_widget(page)
     page.locator("#rag-widget-root .launcher").click()
-    wait_status(page, "Connected")
-    assert len(seen["token_urls"]) == 1
-
-    page.unroute(api + "/auth/session")
-    page.route(api + "/auth/session", lambda r: r.abort())  # now a network error
-    routes[-1].close(code=1001)
     wait_status(page, RETRYING)
+    assert len(attempts) == 1
+
     page.clock.run_for(3000)
-    page.wait_for_timeout(300)
+    for _ in range(50):
+        if len(attempts) >= 2:
+            break
+        page.wait_for_timeout(20)
+    assert len(attempts) == 2
+    page.wait_for_timeout(200)
     assert status(page) == RETRYING

@@ -24,7 +24,7 @@ HOST_BODY = """
 
 HOSTILE_CSS = "<style>* { color: red !important; font-size: 30px }</style>"
 
-API_PATHS = ("/auth/session", "/chat", "/ws/")
+API_PATHS = ("/auth/session", "/chat")
 
 
 def host_page(*, head: str = "", widget: bool = True) -> str:
@@ -175,17 +175,18 @@ def test_launcher_opens_compact_panel_and_question_gets_answer_with_citations(
     chips = page.locator("#rag-widget-root .message.assistant .citation-chip")
     assert chips.all_inner_texts() == ANSWER["citations"]
 
-    # One token for this session, sent before the WebSocket for the same session.
+    # One token for this session, then one streamed request for the same
+    # session, with the token as a bearer header and never in the URL.
     assert len(api.token_requests) == 1
     session_id = api.token_requests[0]["session_id"]
-    assert api.ws_urls == [f"{server_url.replace('http', 'ws')}/ws/{session_id}"]
-    assert "test-token" not in api.ws_urls[0]
+    assert [r["url"] for r in api.chat.requests] == [f"{server_url}/chat/stream"]
+    assert api.chat.requests[0]["authorization"] == "Bearer test-token"
     assert api.sent == [
         {
             "query": "What is the refund policy for annual subscriptions?",
             "corpus_id": "customer_support",
+            "session_id": session_id,
             "transcript": "User: What is the refund policy for annual subscriptions?\n",
-            "stream": True,
         }
     ]
 

@@ -6,7 +6,7 @@ bottom (smoothly, or instantly under prefers-reduced-motion) and it hides
 again; streaming auto-scroll then follows the text once more. It never shows
 on an empty chat or a list that does not overflow.
 
-The socket is the scripted fake from test_widget_stream.py. The widget's own
+The stream is the scripted one from test_widget_stream.py. The widget's own
 modules, React, marked, DOMPurify and sessionStorage are never stubbed.
 """
 from __future__ import annotations
@@ -14,9 +14,16 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-
 from test_widget_stream import (
-    COMPACT, FINAL, PHONE, SOURCES, _seed_long_history, ask, scroll_state, start, token,
+    COMPACT,
+    FINAL,
+    PHONE,
+    SOURCES,
+    _seed_long_history,
+    ask,
+    scroll_state,
+    start,
+    token,
     wait_for_text,
 )
 from widget_helpers import shadow_eval
@@ -46,17 +53,19 @@ def wait_at_bottom(page: Any) -> None:
     )
 
 
-def long_chat(page: Any, server_url: str) -> Any:
+def long_chat(page: Any, server_url: str, chat_stream: Any) -> Any:
     """A long restored chat, a question asked (the list is at the bottom)."""
     _seed_long_history(page)
-    api = start(page, server_url)
+    api = start(page, server_url, chat_stream)
     ask(page, api)
     page.wait_for_timeout(50)
     return api
 
 
-def test_never_shows_on_an_empty_chat_or_a_list_that_does_not_overflow(page, server_url):
-    api = start(page, server_url)
+def test_never_shows_on_an_empty_chat_or_a_list_that_does_not_overflow(
+    page, server_url, chat_stream
+):
+    api = start(page, server_url, chat_stream)
     assert button_hidden(page), "empty chat"
     shadow_eval(page, "s.querySelector('.messages').scrollTop = 10000")
     page.wait_for_timeout(50)
@@ -67,16 +76,16 @@ def test_never_shows_on_an_empty_chat_or_a_list_that_does_not_overflow(page, ser
     assert button_hidden(page), "one short question: the list does not overflow"
 
 
-def test_hidden_at_the_bottom_and_within_the_threshold(page, server_url):
-    long_chat(page, server_url)
+def test_hidden_at_the_bottom_and_within_the_threshold(page, server_url, chat_stream):
+    long_chat(page, server_url, chat_stream)
     assert scroll_state(page)["gap"] <= 4
     assert button_hidden(page), "at the bottom"
     scroll_up(page, 30)
     assert button_hidden(page), "within ~40 px of the bottom"
 
 
-def test_shown_after_scrolling_up_and_hidden_again_at_the_bottom(page, server_url):
-    long_chat(page, server_url)
+def test_shown_after_scrolling_up_and_hidden_again_at_the_bottom(page, server_url, chat_stream):
+    long_chat(page, server_url, chat_stream)
     scroll_up(page, 200)
     assert not button_hidden(page), "scrolled up past the threshold"
     assert page.locator(BUTTON).get_attribute("aria-label") == "Jump to latest message"
@@ -91,9 +100,11 @@ def test_shown_after_scrolling_up_and_hidden_again_at_the_bottom(page, server_ur
 
 
 @pytest.mark.parametrize("motion", ["no-preference", "reduce"])
-def test_click_reaches_the_bottom_hides_it_and_restores_auto_scroll(page, server_url, motion):
+def test_click_reaches_the_bottom_hides_it_and_restores_auto_scroll(
+    page, server_url, chat_stream, motion
+):
     page.emulate_media(reduced_motion=motion)
-    api = long_chat(page, server_url)
+    api = long_chat(page, server_url, chat_stream)
     api.send(page, SOURCES)
     scroll_up(page, 400)
     assert not button_hidden(page)
@@ -114,8 +125,8 @@ def test_click_reaches_the_bottom_hides_it_and_restores_auto_scroll(page, server
     assert button_hidden(page)
 
 
-def test_click_during_a_stream_follows_text_added_while_scrolling(page, server_url):
-    api = long_chat(page, server_url)
+def test_click_during_a_stream_follows_text_added_while_scrolling(page, server_url, chat_stream):
+    api = long_chat(page, server_url, chat_stream)
     api.send(page, SOURCES)
     scroll_up(page, 1500)
     page.locator(BUTTON).click()
@@ -126,8 +137,10 @@ def test_click_during_a_stream_follows_text_added_while_scrolling(page, server_u
     assert button_hidden(page)
 
 
-def test_shown_while_streaming_scrolled_up_and_the_list_does_not_jump(page, server_url):
-    api = long_chat(page, server_url)
+def test_shown_while_streaming_scrolled_up_and_the_list_does_not_jump(
+    page, server_url, chat_stream
+):
+    api = long_chat(page, server_url, chat_stream)
     api.send(page, SOURCES)
     scroll_up(page, 300)
     before = scroll_state(page)
@@ -141,8 +154,10 @@ def test_shown_while_streaming_scrolled_up_and_the_list_does_not_jump(page, serv
     assert not button_hidden(page), "the button stays while the answer streams"
 
 
-def test_keyboard_reaches_and_activates_it_with_a_visible_focus_style(page, server_url):
-    api = long_chat(page, server_url)
+def test_keyboard_reaches_and_activates_it_with_a_visible_focus_style(
+    page, server_url, chat_stream
+):
+    api = long_chat(page, server_url, chat_stream)
     api.send(page, FINAL)  # the answer is in: the input takes focus again
     scroll_up(page, 300)
     page.locator(INPUT).focus()
@@ -170,9 +185,9 @@ def test_keyboard_reaches_and_activates_it_with_a_visible_focus_style(page, serv
     [(COMPACT, False), (LARGE, True), (PHONE, False)],
     ids=["compact", "enlarged", "phone"],
 )
-def test_sits_above_the_input_at_every_panel_size(page, server_url, viewport, large):
+def test_sits_above_the_input_at_every_panel_size(page, server_url, chat_stream, viewport, large):
     page.set_viewport_size(viewport)
-    long_chat(page, server_url)
+    long_chat(page, server_url, chat_stream)
     if large:
         page.locator("#rag-widget-root .size-btn").click()
         page.wait_for_function(

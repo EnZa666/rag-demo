@@ -1,26 +1,26 @@
-"""Streamed turns in the widget (PER-51, PER-54; PER-47 AC-8).
+"""Streamed turns in the widget (PER-51, PER-54, PER-61; PER-47 AC-8).
 
-The widget sends `stream: true`; the server answers with progress events, then
-(for a sourced answer) one `sources` event and `token` events with the answer
-text, then one `final` message. The thinking bubble shows "Searching
-documents…" and then "Writing answer…"; on `sources` the chips appear, and the
-bubble grows with each token, rendered as sanitized Markdown. `final` (or a
-message with no `type`) is the answer: it replaces the streamed bubble and is
-the only thing stored.
+Each question is one `POST /chat/stream`. The server answers with progress
+events, then (for a sourced answer) one `sources` event and `token` events with
+the answer text, then one `final` event, as Server-Sent Events. The thinking
+bubble shows "Searching documents…" and then "Writing answer…"; on `sources`
+the chips appear, and the bubble grows with each token, rendered as sanitized
+Markdown. `final` (or an event with no `type`) is the answer: it replaces the
+streamed bubble and is the only thing stored. A stream that breaks before
+`final` hands the question back and is never resent.
 
-The socket is a scripted `page.route_web_socket` fake: each test sends the
-server's messages one by one and checks the page in between. The widget's own
+The stream comes from the test server's scripted `/chat/stream` handler
+(conftest `chat_stream`): each test writes the server's events (or raw chunks)
+one by one, with real flushes, and checks the page in between. The widget's own
 modules, React, marked, DOMPurify and sessionStorage are never stubbed.
 """
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
 import pytest
-
-from widget_helpers import shadow_eval, wait_for_widget
+from widget_helpers import shadow_eval, sse, wait_for_widget
 
 QUESTION = "What is the refund policy?"
 RETRIEVING = {"type": "status", "stage": "retrieving"}
@@ -39,28 +39,36 @@ INPUT = "#rag-widget-root .text-input"
 
 
 class ScriptedApi:
-    """Stubbed token endpoint and chat socket. Nothing is sent back until the
-    test calls `send()`, so the page can be checked after every message."""
+    """Stubbed token endpoint and the test server's scripted chat stream.
+    Nothing is written back until the test calls `send()` (or `chunk()`), so
+    the page can be checked after every event."""
 
-    def __init__(self, page: Any) -> None:
-        self.sockets: list[Any] = []
-        self.sent: list[dict[str, Any]] = []
+    def __init__(self, page: Any, server: Any) -> None:
+        self.server = server
         page.route("**/auth/session", lambda r: r.fulfill(
             status=200, content_type="application/json",
             body=json.dumps({"token": "t", "expires_at": 0})))
-        page.route_web_socket(re.compile(r"/ws/"), self._socket)
 
-    def _socket(self, ws: Any) -> None:
-        self.sockets.append(ws)
-        ws.on_message(lambda message: self.sent.append(json.loads(message)))
+    @property
+    def sent(self) -> list[dict[str, Any]]:
+        return [r.body for r in self.server.requests]
 
     def send(self, page: Any, message: dict[str, Any]) -> None:
-        self.sockets[-1].send(json.dumps(message))
+        self.chunk(page, sse(message))
+
+    def chunk(self, page: Any, text: str | bytes) -> None:
+        self.server.chunk(text)
         page.wait_for_timeout(50)  # let the page handle it
 
+    def end(self) -> None:
+        self.server.end()
 
-def start(page: Any, server_url: str) -> ScriptedApi:
-    api = ScriptedApi(page)
+    def cut(self) -> None:
+        self.server.cut()
+
+
+def start(page: Any, server_url: str, server: Any) -> ScriptedApi:
+    api = ScriptedApi(page, server)
     page.goto(server_url + "/")
     wait_for_widget(page)
     page.locator("#rag-widget-root .launcher").click()
@@ -103,13 +111,18 @@ def input_disabled(page: Any) -> bool:
     return page.locator(INPUT).is_disabled()
 
 
-def test_streamed_turn_shows_progress_then_final(page, server_url):
-    api = start(page, server_url)
+def test_streamed_turn_shows_progress_then_final(page, server_url, chat_stream):
+    api = start(page, server_url, chat_stream)
     ask(page, api)
+    session_id = page.evaluate("() => sessionStorage.getItem('rag_widget.session_id')")
     assert api.sent == [{
         "query": QUESTION, "corpus_id": "customer_support",
-        "transcript": f"User: {QUESTION}\n", "stream": True,
+        "session_id": session_id, "transcript": f"User: {QUESTION}\n",
     }]
+    request = api.server.requests[0]
+    assert request.path == "/chat/stream"
+    assert request.headers["authorization"] == "Bearer t"
+    assert request.headers["content-type"] == "application/json"
     assert thinking_text(page) == "Thinking"
 
     api.send(page, RETRIEVING)
@@ -139,8 +152,8 @@ def test_streamed_turn_shows_progress_then_final(page, server_url):
     assert transcript == f"User: {QUESTION}\nAssistant: {FINAL['answer']}\n"
 
 
-def test_next_turn_starts_with_thinking_again(page, server_url):
-    api = start(page, server_url)
+def test_next_turn_starts_with_thinking_again(page, server_url, chat_stream):
+    api = start(page, server_url, chat_stream)
     ask(page, api)
     api.send(page, RETRIEVING)
     api.send(page, GENERATING)
@@ -149,8 +162,8 @@ def test_next_turn_starts_with_thinking_again(page, server_url):
     assert thinking_text(page) == "Thinking"
 
 
-def test_message_without_type_renders_as_the_answer(page, server_url):
-    api = start(page, server_url)
+def test_message_without_type_renders_as_the_answer(page, server_url, chat_stream):
+    api = start(page, server_url, chat_stream)
     ask(page, api)
     api.send(page, RETRIEVING)
     untyped = {k: v for k, v in FINAL.items() if k not in ("type", "request_id")}
@@ -161,8 +174,8 @@ def test_message_without_type_renders_as_the_answer(page, server_url):
     assert stored_messages(page)[-1]["content"] == FINAL["answer"]
 
 
-def test_relevance_refusal_shows_searching_then_refusal(page, server_url):
-    api = start(page, server_url)
+def test_relevance_refusal_shows_searching_then_refusal(page, server_url, chat_stream):
+    api = start(page, server_url, chat_stream)
     ask(page, api)
     api.send(page, RETRIEVING)
     assert thinking_text(page) == "Searching documents…"
@@ -173,8 +186,8 @@ def test_relevance_refusal_shows_searching_then_refusal(page, server_url):
     assert shadow_eval(page, "s.querySelectorAll('.bubble.refusal').length") == 1
 
 
-def test_error_final_replaces_the_thinking_bubble(page, server_url):
-    api = start(page, server_url)
+def test_error_final_replaces_the_thinking_bubble(page, server_url, chat_stream):
+    api = start(page, server_url, chat_stream)
     ask(page, api)
     api.send(page, RETRIEVING)
     api.send(page, GENERATING)
@@ -185,18 +198,39 @@ def test_error_final_replaces_the_thinking_bubble(page, server_url):
     assert not input_disabled(page)
 
 
-def test_close_mid_stream_removes_the_bubble_and_returns_the_question(page, server_url):
-    api = start(page, server_url)
+def status(page: Any) -> dict[str, Any]:
+    return shadow_eval(
+        page, "({text: s.querySelector('.status').textContent,"
+              " error: s.querySelector('.status').classList.contains('error')})")
+
+
+def wait_returned(page: Any) -> None:
+    page.wait_for_function(
+        "(q) => document.getElementById('rag-widget-root').shadowRoot"
+        ".querySelector('.text-input').value === q",
+        arg=QUESTION,
+    )
+
+
+@pytest.mark.parametrize("ending", ["cut", "end"], ids=["connection-cut", "ends-without-final"])
+def test_broken_stream_removes_the_bubble_and_returns_the_question(
+    page, server_url, chat_stream, ending
+):
+    """AC-12: a stream that breaks before `final` (the connection is cut, or the
+    body ends cleanly without it) gives the question back. Nothing is resent."""
+    api = start(page, server_url, chat_stream)
     ask(page, api)
     api.send(page, RETRIEVING)
     api.send(page, GENERATING)
-    api.sockets[-1].close(code=4000, reason="gone")
-    page.wait_for_function(
-        "() => !document.getElementById('rag-widget-root').shadowRoot.querySelector('.bubble.thinking')"
-    )
+    api.cut() if ending == "cut" else api.end()
+    wait_returned(page)
+    assert thinking_text(page) is None
     assert assistant_bubbles(page) == []
-    assert page.locator(INPUT).input_value() == QUESTION
+    assert not input_disabled(page)
     assert [m["role"] for m in stored_messages(page)] == ["user"]
+    assert status(page)["error"] is True
+    page.wait_for_timeout(300)
+    assert len(api.sent) == 1, "never resent automatically"
 
 
 # ── Sources and answer text as it is written (PER-54) ───────────────────────
@@ -237,8 +271,8 @@ def wait_for_text(page: Any, text: str) -> None:
     )
 
 
-def test_chips_then_growing_text_then_final(page, server_url):
-    api = start(page, server_url)
+def test_chips_then_growing_text_then_final(page, server_url, chat_stream):
+    api = start(page, server_url, chat_stream)
     ask(page, api)
     api.send(page, RETRIEVING)
     api.send(page, GENERATING)
@@ -280,8 +314,8 @@ def test_chips_then_growing_text_then_final(page, server_url):
     assert transcript == f"User: {QUESTION}\nAssistant: {final['answer']}\n"
 
 
-def test_token_burst_renders_at_most_once_per_frame(page, server_url):
-    api = start(page, server_url)
+def test_token_burst_renders_at_most_once_per_frame(page, server_url, chat_stream):
+    api = start(page, server_url, chat_stream)
     ask(page, api)
     api.send(page, SOURCES)
     # Count animation frames, and renders of the message list's content.
@@ -296,15 +330,15 @@ def test_token_burst_renders_at_most_once_per_frame(page, server_url):
     }""")
     words = [f"w{i} " for i in range(40)]
     for w in words:
-        api.sockets[-1].send(json.dumps(token(w)))
+        api.server.chunk(sse(token(w)))  # no wait: they arrive as fast as they can
     wait_for_text(page, "".join(words).strip())
     frames, renders = page.evaluate("() => [window.__frames, window.__renders]")
     assert renders < len(words), "tokens that arrive within one frame are rendered together"
     assert renders <= frames + 1
 
 
-def test_empty_sources_turn_shows_only_the_refusal(page, server_url):
-    api = start(page, server_url)
+def test_empty_sources_turn_shows_only_the_refusal(page, server_url, chat_stream):
+    api = start(page, server_url, chat_stream)
     ask(page, api)
     api.send(page, RETRIEVING)
     api.send(page, GENERATING)
@@ -316,8 +350,10 @@ def test_empty_sources_turn_shows_only_the_refusal(page, server_url):
     assert shadow_eval(page, "s.querySelectorAll('.bubble.refusal').length") == 1
 
 
-def test_close_mid_stream_removes_the_partial_answer(page, server_url):
-    api = start(page, server_url)
+@pytest.mark.parametrize("ending", ["cut", "end"], ids=["connection-cut", "ends-without-final"])
+def test_broken_stream_removes_the_partial_answer(page, server_url, chat_stream, ending):
+    """AC-12: chips and text written so far go with the question handed back."""
+    api = start(page, server_url, chat_stream)
     ask(page, api)
     api.send(page, RETRIEVING)
     api.send(page, GENERATING)
@@ -325,52 +361,120 @@ def test_close_mid_stream_removes_the_partial_answer(page, server_url):
     api.send(page, token("Annual plans can be"))
     wait_for_text(page, "Annual plans can be")
 
-    api.sockets[-1].close(code=4000, reason="gone")
-    page.wait_for_function(
-        "() => !document.getElementById('rag-widget-root').shadowRoot"
-        ".querySelector('.message.assistant.streaming')"
-    )
+    api.cut() if ending == "cut" else api.end()
+    wait_returned(page)
+    assert streaming_bubble(page) is None
     assert thinking_text(page) is None
     assert chips(page) == []
     assert assistant_bubbles(page) == []
-    assert page.locator(INPUT).input_value() == QUESTION
     assert [m["role"] for m in stored_messages(page)] == ["user"]
     transcript = page.evaluate("() => sessionStorage.getItem('rag_widget.transcript')")
     assert "Annual plans" not in (transcript or "")
+    assert status(page)["error"] is True
+    page.wait_for_timeout(300)
+    assert len(api.sent) == 1, "never resent automatically"
 
-
-def test_4401_mid_stream_drops_the_partial_answer_and_resends_once(page, server_url):
-    api = start(page, server_url)
-    ask(page, api)
-    api.send(page, RETRIEVING)
-    api.send(page, GENERATING)
-    api.send(page, SOURCES)
-    api.send(page, token("Annual plans can be"))
-    wait_for_text(page, "Annual plans can be")
-    first = api.sent[0]
-
-    api.sockets[-1].close(code=4401, reason="token expired")
-    for _ in range(100):
-        if len(api.sent) >= 2:
-            break
-        page.wait_for_timeout(20)
-    assert len(api.sockets) == 2
-    assert api.sent == [first, first], "the question is resent exactly once"
-    assert streaming_bubble(page) is None
-    assert chips(page) == []
-    assert thinking_text(page) == "Thinking", "the resent turn starts over"
-    assert input_disabled(page)
-
-    api.send(page, RETRIEVING)
-    api.send(page, GENERATING)
-    api.send(page, SOURCES)
-    api.send(page, token("Annual plans"))
-    wait_for_text(page, "Annual plans")
+    # The visitor sends it again by hand, and that answer comes through.
+    page.locator(INPUT).press("Enter")
+    chat_stream.wait_for_requests(page, 2)
+    assert api.sent[1]["transcript"] == f"User: {QUESTION}\n", "no duplicate user line"
     api.send(page, FINAL)
     assert assistant_bubbles(page) == ["Annual plans can be refunded within 30 days."]
+    assert status(page) == {"text": "Connected", "error": False}
+
+
+def test_non_200_reply_returns_the_question(page, server_url, chat_stream):
+    """A whole error response (here a 500): no event arrived, the question comes
+    back with an error status, and nothing is resent."""
+    api = start(page, server_url, chat_stream)
+    replies: list[str] = []
+
+    def fail(route: Any) -> None:
+        replies.append(route.request.url)
+        route.fulfill(status=500, content_type="application/json", body='{"detail": "x"}')
+
+    page.route("**/chat/stream", fail)
+    page.locator(INPUT).fill(QUESTION)
+    page.locator(INPUT).press("Enter")
+    wait_returned(page)
+    assert thinking_text(page) is None
+    assert not input_disabled(page)
+    assert status(page)["error"] is True
+    page.wait_for_timeout(300)
+    assert len(replies) == 1 and api.sent == []
+
+
+def test_events_split_across_chunks_and_several_in_one_chunk(page, server_url, chat_stream):
+    """AC-9: an event shows only once its blank line has arrived, however the
+    body is cut into chunks; one chunk may carry several events. Unknown event
+    types are ignored, and only the final answer is stored."""
+    api = start(page, server_url, chat_stream)
+    ask(page, api)
+
+    first = sse(RETRIEVING)
+    api.chunk(page, first[:9])           # 'data: {"t' — mid-line
+    assert thinking_text(page) == "Thinking"
+    api.chunk(page, first[9:-1])         # all but the blank line's newline
+    assert thinking_text(page) == "Thinking", "an event ends at its blank line"
+    api.chunk(page, first[-1:])
+    assert thinking_text(page) == "Searching documents…"
+
+    # One chunk: GENERATING, an unknown event, and the first half of SOURCES
+    # cut inside the multi-byte "—" of the chip. (The server escapes non-ASCII
+    # today; the widget's reader must not depend on that.)
+    raw_sources = f"data: {json.dumps(SOURCES, ensure_ascii=False)}\n\n"
+    rest = sse(GENERATING, {"type": "heartbeat"}).encode() + raw_sources.encode()
+    cut_at = rest.index("—".encode()) + 1
+    api.chunk(page, rest[:cut_at])
+    assert thinking_text(page) == "Writing answer…"
+    assert chips(page) == []
+
+    # One chunk: the rest of SOURCES and two tokens.
+    api.chunk(page, rest[cut_at:] + sse(token("Annual plans "), token("can be")).encode())
+    wait_for_text(page, "Annual plans can be")
+    assert streaming_bubble(page)["chips"] == [CHIP], "the chip under the bubble, intact"
+
+    # The final event split across two chunks, then the body ends.
+    last = sse(token(" refunded."), FINAL)
+    api.chunk(page, last[:len(last) // 2])
+    assert stored_messages(page)[-1]["role"] == "user", "nothing streamed is stored"
+    api.chunk(page, last[len(last) // 2:])
+    api.end()
+    page.wait_for_function(
+        "() => !document.getElementById('rag-widget-root').shadowRoot"
+        ".querySelector('.message.streaming')"
+    )
+    assert assistant_bubbles(page) == ["Annual plans can be refunded within 30 days."]
     assert chips(page) == [CHIP]
-    assert len(api.sent) == 2
-    assert [m["role"] for m in stored_messages(page)] == ["user", "assistant"]
+    assert not input_disabled(page)
+    messages = stored_messages(page)
+    assert [m["role"] for m in messages] == ["user", "assistant"]
+    assert messages[1]["content"] == FINAL["answer"]
+    assert status(page) == {"text": "Connected", "error": False}
+
+
+def test_minimising_mid_stream_still_gets_the_answer(page, server_url, chat_stream):
+    """AC-14: the stream is not cancelled when the panel is minimised; the answer
+    arrives, is saved and shows the unread dot."""
+    api = start(page, server_url, chat_stream)
+    ask(page, api)
+    api.send(page, RETRIEVING)
+    api.send(page, SOURCES)
+    api.send(page, token("Annual plans"))
+    page.locator("#rag-widget-root .minimise-btn").click()
+    assert shadow_eval(page, "s.querySelector('[role=dialog]').hidden") is True
+
+    api.send(page, token(" can be refunded."))
+    api.send(page, FINAL)
+    api.end()
+    page.wait_for_function(
+        "() => !document.getElementById('rag-widget-root').shadowRoot"
+        ".querySelector('.unread-dot').hidden"
+    )
+    messages = stored_messages(page)
+    assert [m["role"] for m in messages] == ["user", "assistant"]
+    assert messages[1]["content"] == FINAL["answer"]
+    assert len(api.sent) == 1
 
 
 # Hostile HTML split across tokens, so some partial renders hold half a tag.
@@ -395,8 +499,8 @@ UNSAFE = r"""(() => {
 SAFE = {"elements": 0, "handlers": 0, "jsLinks": 0}
 
 
-def test_partial_markdown_with_hostile_html_stays_sanitized(page, server_url):
-    api = start(page, server_url)
+def test_partial_markdown_with_hostile_html_stays_sanitized(page, server_url, chat_stream):
+    api = start(page, server_url, chat_stream)
     ask(page, api)
     api.send(page, SOURCES)
     text = ""
@@ -435,9 +539,9 @@ def scroll_state(page: Any) -> dict[str, int]:
     })()""")
 
 
-def test_stream_follows_the_text_only_when_already_at_the_bottom(page, server_url):
+def test_stream_follows_the_text_only_when_already_at_the_bottom(page, server_url, chat_stream):
     _seed_long_history(page)
-    api = start(page, server_url)
+    api = start(page, server_url, chat_stream)
     ask(page, api)
     assert scroll_state(page)["gap"] <= 4, "asking scrolls to the newest message (as today)"
 
@@ -507,9 +611,11 @@ def assert_chips_under_bubble(layout: dict[str, Any]) -> None:
 
 
 @pytest.mark.parametrize("viewport", [COMPACT, PHONE], ids=["compact", "phone"])
-def test_chips_stay_under_the_growing_bubble_and_keep_their_place(page, server_url, viewport):
+def test_chips_stay_under_the_growing_bubble_and_keep_their_place(
+    page, server_url, chat_stream, viewport
+):
     page.set_viewport_size(viewport)
-    api = start(page, server_url)
+    api = start(page, server_url, chat_stream)
     ask(page, api)
     api.send(page, RETRIEVING)
     api.send(page, GENERATING)
@@ -556,8 +662,10 @@ def test_chips_stay_under_the_growing_bubble_and_keep_their_place(page, server_u
     assert final["chipBoxes"] == streamed["chipBoxes"]
 
 
-def test_fallback_turn_shows_chips_under_the_bubble_with_the_final_message(page, server_url):
-    api = start(page, server_url)
+def test_fallback_turn_shows_chips_under_the_bubble_with_the_final_message(
+    page, server_url, chat_stream
+):
+    api = start(page, server_url, chat_stream)
     ask(page, api)
     api.send(page, RETRIEVING)
     api.send(page, GENERATING)
@@ -571,8 +679,8 @@ def test_fallback_turn_shows_chips_under_the_bubble_with_the_final_message(page,
     assert_chips_under_bubble(layout)
 
 
-def test_empty_sources_refusal_never_shows_chips(page, server_url):
-    api = start(page, server_url)
+def test_empty_sources_refusal_never_shows_chips(page, server_url, chat_stream):
+    api = start(page, server_url, chat_stream)
     # Record every chips block ever added to the message list.
     page.evaluate("""() => {
         const s = document.getElementById('rag-widget-root').shadowRoot;

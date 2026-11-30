@@ -78,8 +78,8 @@ def test_panel_enlarge_and_shrink_keep_corner_and_messages(page, server_url):
     assert box(page, PANEL) == compact
     assert page.locator(SIZE_BTN).get_attribute("aria-label") == "Enlarge chat"
     assert messages_html(page) == before
-    # Resizing is a view change only: no reconnect, no new token.
-    assert len(api.token_requests) == 1 and len(api.ws_urls) == 1
+    # Resizing is a view change only: no new token, no new request.
+    assert len(api.token_requests) == 1 and len(api.chat.requests) == 1
 
 
 def test_panel_sizes_follow_a_short_viewport(page, server_url):

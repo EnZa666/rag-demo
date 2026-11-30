@@ -1,9 +1,9 @@
 """The widget under a strict Content Security Policy (docs/embedding.md "Content Security Policy").
 
 The test server sends the policy as a real response header (`/?csp=...`, see
-conftest), and the chat socket is not routed: the browser's own WebSocket opens
-a real handshake against the test server, so `connect-src` is really enforced.
-Only `POST /auth/session` is stubbed.
+conftest), and `POST /chat/stream` is not routed: the browser's own fetch
+reaches the test server's scripted stream, so `connect-src` is really enforced
+on it. Only `POST /auth/session` is stubbed. No `wss:` source is needed (PER-61).
 """
 from __future__ import annotations
 
@@ -12,7 +12,11 @@ from typing import Any
 from urllib.parse import quote
 
 import pytest
-from widget_helpers import shadow_eval, wait_for_widget
+from widget_helpers import END, shadow_eval, sse, wait_for_widget
+
+ANSWER = {"type": "final", "answer": "Refunds take **5 days**.",
+          "citations": ["refunds.md — Timing"],
+          "refusal": False, "escalated": False, "request_id": "r"}
 
 
 def open_under_policy(page: Any, server_url: str, policy: str) -> list[str]:
@@ -45,28 +49,50 @@ def wait_connected(page: Any) -> None:
 @pytest.mark.parametrize(
     "connect_src",
     [
-        "'self' {http} {ws}",  # the subdomain example in docs/embedding.md, with this server as the API
-        "'self'",              # the reverse-proxy case in docs/embedding.md: 'self' covers the wss: socket
+        "'self' https://api.client.com",  # the subdomain example in docs/embedding.md: no wss:
+        "'self'",                         # the reverse-proxy case in docs/embedding.md
     ],
 )
-def test_csp_readme_policies_let_the_widget_load_and_connect(
-    page, server_url, ws_server, connect_src
+def test_csp_readme_policies_let_the_widget_load_and_answer(
+    page, server_url, chat_stream, connect_src
 ):
-    ws_origin = server_url.replace("http", "ws", 1)
+    chat_stream.script = [sse({"type": "status", "stage": "retrieving"}), 0.05, sse(ANSWER), END]
     policy = (
-        "default-src 'none'; script-src 'self' {http}; style-src 'self' {http}; "
+        "default-src 'none'; script-src 'self'; style-src 'self'; "
         f"connect-src {connect_src}"
-    ).format(http=server_url, ws=ws_origin)
+    )
     violations = open_under_policy(page, server_url, policy)
     wait_for_widget(page)  # also waits for the widget stylesheet to apply
     wait_connected(page)
 
+    page.locator("#rag-widget-root .text-input").fill("How long do refunds take?")
+    page.locator("#rag-widget-root .text-input").press("Enter")
+    page.wait_for_function(
+        "() => [...document.getElementById('rag-widget-root').shadowRoot"
+        ".querySelectorAll('.message.assistant .bubble')].pop().textContent.trim()"
+        " === 'Refunds take 5 days.'"
+    )
     assert violations == []
-    assert len(ws_server.handshakes) == 1, "a real socket reached the server"
-    assert ws_server.handshakes[0]["protocols"] == ["bearer", "t"]
+    assert len(chat_stream.requests) == 1, "a real request reached the server"
+    assert chat_stream.requests[0].headers["authorization"] == "Bearer t"
+    assert shadow_eval(page, "s.querySelectorAll('.message.assistant .bubble strong').length") == 1
 
 
-def test_csp_is_enforced_control(page, server_url, ws_server):
+def test_csp_connect_src_is_enforced_control(page, server_url, chat_stream):
+    """Control: with this origin missing from `connect-src`, the widget's API
+    requests are blocked (the token request first, so no chat request is ever
+    made): the policy header really applies to the widget's fetches."""
+    policy = (
+        "default-src 'none'; script-src 'self'; style-src 'self'; "
+        "connect-src https://api.client.com"
+    )
+    violations = open_under_policy(page, server_url, policy)
+    page.wait_for_timeout(500)
+    assert any("connect-src" in v for v in violations)
+    assert chat_stream.requests == []
+
+
+def test_csp_is_enforced_control(page, server_url):
     """Control: without the widget's origin in style-src its stylesheet is blocked,
     so the header above is really applied (and style-src is needed)."""
     policy = "default-src 'none'; script-src 'self'; style-src 'none'; connect-src 'self'"
