@@ -185,7 +185,7 @@ def test_streamed_graph_error_sends_generic_final_and_socket_stays_open(make_cli
     assert failed == [
         RETRIEVING,
         GENERATING,
-        {"type": "final", "answer": app_module.WS_ERROR_ANSWER, "citations": [], "refusal": False,
+        {"type": "final", "answer": app_module.CHAT_ERROR_ANSWER, "citations": [], "refusal": False,
          "escalated": False, "request_id": ""},
     ]
     for leak in ("hunter2", "db-host", "RuntimeError", "Error:"):
@@ -309,6 +309,6 @@ def test_streamed_error_after_tokens_sends_generic_final(make_client):
         ws.send_json(STREAMED)
         messages = _turn(ws)
     assert _types(messages)[:4] == ["retrieving", "generating", "sources", "token"]
-    assert messages[-1] == {"type": "final", "answer": app_module.WS_ERROR_ANSWER, "citations": [],
+    assert messages[-1] == {"type": "final", "answer": app_module.CHAT_ERROR_ANSWER, "citations": [],
                             "refusal": False, "escalated": False, "request_id": ""}
     assert "secret-detail" not in json.dumps(messages)

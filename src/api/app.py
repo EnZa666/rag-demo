@@ -8,6 +8,9 @@ Routes:
                        credential; per-IP rate limit)
   POST /chat         → sync HTTP chat (used by eval.py and the widget); requires
                        Authorization: Bearer <CHAT_API_KEY or session token>
+  POST /chat/stream  → the same question and auth as /chat, answered as
+                       Server-Sent Events: status, sources and token events,
+                       then one `final`, then the response ends
   WS   /ws/{session_id} → WebSocket chat; requires subprotocols
                        ["bearer", <CHAT_API_KEY or session token>]; a browser
                        Origin must be the API's own or in CORS_ALLOWED_ORIGINS
@@ -21,17 +24,19 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import logging
 import os
 import re
 import uuid
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -73,9 +78,9 @@ _STATIC = _ROOT / "static"
 WS_CLOSE_POLICY_VIOLATION = 1008
 WS_CLOSE_TOKEN_EXPIRED = 4401
 
-# Sent to the client when the graph fails. The exception itself is only logged:
-# its text can expose internals (hosts, SQL, provider errors).
-WS_ERROR_ANSWER = "Sorry, something went wrong. Please try again."
+# Sent to the client when the graph fails (/ws and /chat/stream). The exception
+# itself is only logged: its text can expose internals (hosts, SQL, provider errors).
+CHAT_ERROR_ANSWER = "Sorry, something went wrong. Please try again."
 
 # ── Startup ──────────────────────────────────────────────────────────────────
 
@@ -369,18 +374,18 @@ async def websocket_chat(websocket: WebSocket, session_id: str):
                 continue
             try:
                 state = await ainvoke_graph(graph, agent_input, app_config=config)
-                await websocket.send_json(_ws_reply(state))
+                await websocket.send_json(_turn_reply(state))
             except Exception as exc:
                 # Log the full exception server-side only, as /health does: the
                 # error text can expose internals to an untrusted browser client.
                 logger.exception("WebSocket graph error: %s", exc)
-                await websocket.send_json(_ws_error_reply())
+                await websocket.send_json(_error_reply())
     except WebSocketDisconnect:
         pass
 
 
-def _ws_reply(state: dict[str, Any]) -> dict[str, Any]:
-    """The answer message for one turn: today's /ws shape, with no `type`."""
+def _turn_reply(state: dict[str, Any]) -> dict[str, Any]:
+    """The answer of one turn, built from the graph's final state (no `type`)."""
     return {
         "answer": state.get("answer") or "",
         "citations": state.get("citations", []),
@@ -390,12 +395,12 @@ def _ws_reply(state: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _ws_error_reply() -> dict[str, Any]:
-    return {"answer": WS_ERROR_ANSWER, "citations": [], "refusal": False, "escalated": False, "request_id": ""}
+def _error_reply() -> dict[str, Any]:
+    return {"answer": CHAT_ERROR_ANSWER, "citations": [], "refusal": False, "escalated": False, "request_id": ""}
 
 
-def _ws_stream_event(event: Any) -> dict[str, Any] | None:
-    """Map a node's custom stream event to a /ws message, or None to drop it."""
+def _stream_event(event: Any) -> dict[str, Any] | None:
+    """Map a node's custom stream event to a client event, or None to drop it."""
     if not isinstance(event, dict):
         return None
     if event.get("stage") in (STAGE_RETRIEVING, STAGE_GENERATING):
@@ -408,31 +413,81 @@ def _ws_stream_event(event: Any) -> dict[str, Any] | None:
     return None
 
 
-async def _ws_streamed_turn(websocket: WebSocket, graph: Any, agent_input: AgentInput, config: Any) -> None:
-    """One `stream: true` turn: forward status, sources and token events, then one `final`.
+async def _stream_turn(graph: Any, agent_input: AgentInput, config: Any) -> AsyncIterator[dict[str, Any]]:
+    """One streamed turn: status, sources and token events, then always one `final`.
 
     `final` is built from the last `values` state, as the non-stream reply is
-    built from the `ainvoke` result. A graph error ends the turn with a `final`
-    carrying the generic answer (never the exception text); the socket stays open.
+    built from the `ainvoke` result. A graph error is logged with its traceback
+    and ends the turn with a `final` carrying the generic answer, never the
+    exception text. Cancellation (a client that went away) is not caught.
     """
     final_state: dict[str, Any] | None = None
     try:
         async for mode, chunk in astream_graph(graph, agent_input, app_config=config):
             if mode == "custom":
-                message = _ws_stream_event(chunk)
+                message = _stream_event(chunk)
                 if message is not None:
-                    await websocket.send_json(message)
+                    yield message
             elif mode == "values":
                 final_state = chunk
         if final_state is None:
             raise RuntimeError("graph stream ended without a state")
-        reply = _ws_reply(final_state)
-    except WebSocketDisconnect:
-        raise
+        reply = _turn_reply(final_state)
     except Exception as exc:
-        logger.exception("WebSocket graph error: %s", exc)
-        reply = _ws_error_reply()
-    await websocket.send_json({"type": "final", **reply})
+        logger.exception("Chat stream graph error: %s", exc)
+        reply = _error_reply()
+    yield {"type": "final", **reply}
+
+
+async def _ws_streamed_turn(websocket: WebSocket, graph: Any, agent_input: AgentInput, config: Any) -> None:
+    """One `stream: true` /ws turn: send each event of `_stream_turn`; the socket stays open."""
+    async with aclosing(_stream_turn(graph, agent_input, config)) as events:
+        async for event in events:
+            await websocket.send_json(event)
+
+
+# Server-Sent Events headers: no caching, and ask proxies (nginx and the like)
+# not to buffer, so each token reaches the browser as it is written.
+SSE_HEADERS = {"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
+
+
+def _sse(event: dict[str, Any]) -> str:
+    """One Server-Sent Event: a single `data:` line, then a blank line."""
+    return f"data: {json.dumps(event)}\n\n"
+
+
+@app.post(
+    "/chat/stream",
+    # Auth is a dependency so it runs before the slowapi wrapper counts the request.
+    dependencies=[Depends(require_chat_credential)],
+)
+@limiter.limit(_chat_rate_limit)
+async def chat_stream(request: Request, body: ChatRequest):
+    """POST /chat's question and auth, answered as Server-Sent Events.
+
+    Errors before the stream starts (401, 422, 429) are normal JSON responses
+    and run no graph. Once streaming, the status stays 200: a graph error ends
+    the stream with the generic `final`. When the client disconnects, Starlette
+    cancels the generator and with it the graph run.
+    """
+    config = _app_state["config"]
+    graph = _app_state["graph"]
+
+    session_id = body.session_id or str(uuid.uuid4())
+    agent_input = AgentInput(
+        query=body.query,
+        session_id=session_id,
+        channel_id="web",
+        corpus_id=body.corpus_id,
+        raw_transcript=body.transcript,
+    )
+
+    async def events() -> AsyncIterator[str]:
+        async with aclosing(_stream_turn(graph, agent_input, config)) as turn:
+            async for event in turn:
+                yield _sse(event)
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers=SSE_HEADERS)
 
 
 @app.post("/admin/upload")

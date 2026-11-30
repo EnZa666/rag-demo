@@ -729,7 +729,7 @@ def test_ws_graph_error_hides_details_but_is_logged(client, clock, caplog):
                 ws.send_json(QUESTION)  # the socket stays usable after an error
                 assert ws.receive_json()["answer"] == "a"
     assert error == {
-        "answer": app_module.WS_ERROR_ANSWER,
+        "answer": app_module.CHAT_ERROR_ANSWER,
         "citations": [],
         "refusal": False,
         "escalated": False,
