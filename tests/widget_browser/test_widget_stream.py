@@ -1,8 +1,12 @@
-"""Streamed turns in the widget (PER-51, part of PER-47 AC-8).
+"""Streamed turns in the widget (PER-51, PER-54; PER-47 AC-8).
 
-The widget sends `stream: true`; the server answers with progress events and
-then one `final` message. The thinking bubble shows "Searching documents…" and
-then "Writing answer…"; `final` (or a message with no `type`) is the answer.
+The widget sends `stream: true`; the server answers with progress events, then
+(for a sourced answer) one `sources` event and `token` events with the answer
+text, then one `final` message. The thinking bubble shows "Searching
+documents…" and then "Writing answer…"; on `sources` the chips appear, and the
+bubble grows with each token, rendered as sanitized Markdown. `final` (or a
+message with no `type`) is the answer: it replaces the streamed bubble and is
+the only thing stored.
 
 The socket is a scripted `page.route_web_socket` fake: each test sends the
 server's messages one by one and checks the page in between. The widget's own
@@ -191,3 +195,261 @@ def test_close_mid_stream_removes_the_bubble_and_returns_the_question(page, serv
     assert assistant_bubbles(page) == []
     assert page.locator(INPUT).input_value() == QUESTION
     assert [m["role"] for m in stored_messages(page)] == ["user"]
+
+
+# ── Sources and answer text as it is written (PER-54) ───────────────────────
+
+CHIP = "refund_policy.md — Annual subscriptions"
+SOURCES = {"type": "sources", "citations": [CHIP]}
+
+
+def token(text: str) -> dict[str, Any]:
+    return {"type": "token", "text": text}
+
+
+def streaming_bubble(page: Any) -> dict[str, Any] | None:
+    """The answer being written: its bubble's text and HTML and its chips."""
+    return shadow_eval(page, """(() => {
+        const m = s.querySelector('.message.streaming');
+        if (!m) return null;
+        const b = m.querySelector('.bubble');
+        return {
+            thinking: b.classList.contains('thinking'),
+            text: b.textContent.trim(),
+            html: b.innerHTML,
+            chips: [...m.querySelectorAll('.citation-chip')].map(c => c.textContent),
+        };
+    })()""")
+
+
+def chips(page: Any) -> list[str]:
+    return shadow_eval(page, "[...s.querySelectorAll('.citation-chip')].map(c => c.textContent)")
+
+
+def wait_for_text(page: Any, text: str) -> None:
+    """Tokens are shown on the next animation frame."""
+    page.wait_for_function(
+        """(t) => document.getElementById('rag-widget-root').shadowRoot
+            .querySelector('.message.streaming .bubble:not(.thinking)')?.textContent.trim() === t""",
+        arg=text,
+    )
+
+
+def test_chips_then_growing_text_then_final(page, server_url):
+    api = start(page, server_url)
+    ask(page, api)
+    api.send(page, RETRIEVING)
+    api.send(page, GENERATING)
+
+    api.send(page, SOURCES)
+    assert streaming_bubble(page) == {
+        "thinking": True, "text": "Writing answer…",
+        "html": "Writing answer…", "chips": [CHIP],
+    }, "chips show before any text"
+    assert assistant_bubbles(page) == []
+
+    api.send(page, token("Annual plans "))
+    wait_for_text(page, "Annual plans")
+    api.send(page, token("can be refunded within **30"))
+    wait_for_text(page, "Annual plans can be refunded within **30")
+    api.send(page, token(" days**."))
+    wait_for_text(page, "Annual plans can be refunded within 30 days.")
+    bubble = streaming_bubble(page)
+    assert "<strong>30 days</strong>" in bubble["html"], "partial text is rendered as Markdown"
+    assert bubble["chips"] == [CHIP]
+    assert input_disabled(page), "tokens do not end the turn"
+    assert stored_messages(page)[-1]["role"] == "user", "nothing streamed is stored"
+
+    # The final message is the truth: it replaces the streamed text and chips.
+    final = {**FINAL, "answer": "Annual plans can be refunded within **30 days** of purchase.",
+             "citations": [CHIP, "sla.md — Uptime"]}
+    api.send(page, final)
+    assert streaming_bubble(page) is None
+    assert thinking_text(page) is None
+    assert assistant_bubbles(page) == ["Annual plans can be refunded within 30 days of purchase."]
+    assert chips(page) == [CHIP, "sla.md — Uptime"]
+    assert not input_disabled(page)
+
+    messages = stored_messages(page)
+    assert [m["role"] for m in messages] == ["user", "assistant"]
+    assert messages[1]["content"] == final["answer"]
+    assert messages[1]["citations"] == final["citations"]
+    transcript = page.evaluate("() => sessionStorage.getItem('rag_widget.transcript')")
+    assert transcript == f"User: {QUESTION}\nAssistant: {final['answer']}\n"
+
+
+def test_token_burst_renders_at_most_once_per_frame(page, server_url):
+    api = start(page, server_url)
+    ask(page, api)
+    api.send(page, SOURCES)
+    # Count animation frames, and renders of the message list's content.
+    page.evaluate("""() => {
+        const s = document.getElementById('rag-widget-root').shadowRoot;
+        window.__frames = 0;
+        window.__renders = 0;
+        const tick = () => { window.__frames += 1; requestAnimationFrame(tick); };
+        requestAnimationFrame(tick);
+        new MutationObserver(() => { window.__renders += 1; }).observe(
+            s.querySelector('.messages'), {childList: true, subtree: true, characterData: true});
+    }""")
+    words = [f"w{i} " for i in range(40)]
+    for w in words:
+        api.sockets[-1].send(json.dumps(token(w)))
+    wait_for_text(page, "".join(words).strip())
+    frames, renders = page.evaluate("() => [window.__frames, window.__renders]")
+    assert renders < len(words), "tokens that arrive within one frame are rendered together"
+    assert renders <= frames + 1
+
+
+def test_empty_sources_turn_shows_only_the_refusal(page, server_url):
+    api = start(page, server_url)
+    ask(page, api)
+    api.send(page, RETRIEVING)
+    api.send(page, GENERATING)
+    refusal = "I don't have a confident answer for that based on the available documents."
+    api.send(page, {**FINAL, "answer": refusal, "citations": [], "refusal": True})
+    assert streaming_bubble(page) is None
+    assert assistant_bubbles(page) == [refusal]
+    assert chips(page) == []
+    assert shadow_eval(page, "s.querySelectorAll('.bubble.refusal').length") == 1
+
+
+def test_close_mid_stream_removes_the_partial_answer(page, server_url):
+    api = start(page, server_url)
+    ask(page, api)
+    api.send(page, RETRIEVING)
+    api.send(page, GENERATING)
+    api.send(page, SOURCES)
+    api.send(page, token("Annual plans can be"))
+    wait_for_text(page, "Annual plans can be")
+
+    api.sockets[-1].close(code=4000, reason="gone")
+    page.wait_for_function(
+        "() => !document.getElementById('rag-widget-root').shadowRoot"
+        ".querySelector('.message.assistant.streaming')"
+    )
+    assert thinking_text(page) is None
+    assert chips(page) == []
+    assert assistant_bubbles(page) == []
+    assert page.locator(INPUT).input_value() == QUESTION
+    assert [m["role"] for m in stored_messages(page)] == ["user"]
+    transcript = page.evaluate("() => sessionStorage.getItem('rag_widget.transcript')")
+    assert "Annual plans" not in (transcript or "")
+
+
+def test_4401_mid_stream_drops_the_partial_answer_and_resends_once(page, server_url):
+    api = start(page, server_url)
+    ask(page, api)
+    api.send(page, RETRIEVING)
+    api.send(page, GENERATING)
+    api.send(page, SOURCES)
+    api.send(page, token("Annual plans can be"))
+    wait_for_text(page, "Annual plans can be")
+    first = api.sent[0]
+
+    api.sockets[-1].close(code=4401, reason="token expired")
+    for _ in range(100):
+        if len(api.sent) >= 2:
+            break
+        page.wait_for_timeout(20)
+    assert len(api.sockets) == 2
+    assert api.sent == [first, first], "the question is resent exactly once"
+    assert streaming_bubble(page) is None
+    assert chips(page) == []
+    assert thinking_text(page) == "Thinking", "the resent turn starts over"
+    assert input_disabled(page)
+
+    api.send(page, RETRIEVING)
+    api.send(page, GENERATING)
+    api.send(page, SOURCES)
+    api.send(page, token("Annual plans"))
+    wait_for_text(page, "Annual plans")
+    api.send(page, FINAL)
+    assert assistant_bubbles(page) == ["Annual plans can be refunded within 30 days."]
+    assert chips(page) == [CHIP]
+    assert len(api.sent) == 2
+    assert [m["role"] for m in stored_messages(page)] == ["user", "assistant"]
+
+
+# Hostile HTML split across tokens, so some partial renders hold half a tag.
+HOSTILE = [
+    "Hi <img src=x onerr",
+    'or="window.__xss=1"> and <scr',
+    "ipt>window.__xss=2</script> ",
+    '[click](javascript:window.__xss=3) <a href="javascript:window.__xss=4">x</a>',
+    ' <svg onload="window.__xss=5"></svg><iframe src="javascript:window.__xss=6">',
+]
+
+UNSAFE = r"""(() => {
+    const b = s.querySelector('.message.streaming .bubble:not(.thinking)')
+        || [...s.querySelectorAll('.message.assistant .bubble')].pop();
+    const all = [...b.querySelectorAll('*')];
+    return {
+        elements: b.querySelectorAll('script, iframe, object, embed').length,
+        handlers: all.filter(e => [...e.attributes].some(a => a.name.startsWith('on'))).length,
+        jsLinks: all.filter(e => /^\s*javascript:/i.test(e.getAttribute('href') || '')).length,
+    };
+})()"""
+SAFE = {"elements": 0, "handlers": 0, "jsLinks": 0}
+
+
+def test_partial_markdown_with_hostile_html_stays_sanitized(page, server_url):
+    api = start(page, server_url)
+    ask(page, api)
+    api.send(page, SOURCES)
+    text = ""
+    for piece in HOSTILE:
+        api.send(page, token(piece))
+        text += piece
+        page.wait_for_timeout(50)  # a few more frames: the render is done
+        assert streaming_bubble(page) is not None
+        assert shadow_eval(page, UNSAFE) == SAFE, text
+        assert page.evaluate("() => window.__xss") is None, text
+    api.send(page, {**FINAL, "answer": text})
+    assert streaming_bubble(page) is None
+    assert shadow_eval(page, UNSAFE) == SAFE
+    page.wait_for_timeout(200)  # an image error or load handler would have run by now
+    assert page.evaluate("() => window.__xss") is None
+
+
+def _seed_long_history(page: Any) -> None:
+    history = []
+    for i in range(12):
+        history.append({"role": "user", "content": f"Question {i}?", "citations": [],
+                        "refusal": False, "escalated": False})
+        history.append({"role": "assistant", "content": f"Answer {i}.\n\n" + "More text. " * 20,
+                        "citations": [], "refusal": False, "escalated": False})
+    page.add_init_script(
+        "if (!sessionStorage.getItem('rag_widget.messages')) "
+        f"sessionStorage.setItem('rag_widget.messages', {json.dumps(json.dumps(history))});"
+    )
+
+
+def scroll_state(page: Any) -> dict[str, int]:
+    return shadow_eval(page, """(() => {
+        const l = s.querySelector('.messages');
+        return {top: Math.round(l.scrollTop), height: l.scrollHeight,
+                gap: Math.round(l.scrollHeight - l.scrollTop - l.clientHeight)};
+    })()""")
+
+
+def test_stream_follows_the_text_only_when_already_at_the_bottom(page, server_url):
+    _seed_long_history(page)
+    api = start(page, server_url)
+    ask(page, api)
+    assert scroll_state(page)["gap"] <= 4, "asking scrolls to the newest message (as today)"
+
+    api.send(page, SOURCES)
+    assert scroll_state(page)["gap"] <= 4
+    api.send(page, token("".join(f"Line {i} of the answer.\n\n" for i in range(8))))
+    wait_for_text(page, "\n".join(f"Line {i} of the answer." for i in range(8)))
+    assert scroll_state(page)["gap"] <= 4, "at the bottom: the list follows the text"
+
+    # The reader scrolls up: more text no longer moves the list.
+    shadow_eval(page, "s.querySelector('.messages').scrollTop = 0")
+    before = scroll_state(page)
+    api.send(page, token("More lines.\n\n" * 8))
+    page.wait_for_timeout(100)
+    after = scroll_state(page)
+    assert after["height"] > before["height"], "the text grew"
+    assert after["top"] == 0, "scrolled up: the list stays where the reader left it"

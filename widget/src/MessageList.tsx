@@ -1,33 +1,48 @@
 // The message list: greeting, starter questions, the conversation and the
 // "Thinking" bubble while an answer is on its way (with the progress step's
-// text once a streamed turn reports one).
+// text once a streamed turn reports one). Once the sources of a streamed answer
+// arrive, that bubble becomes the answer being written: chips, then the text
+// as it grows (PER-54).
 import { useMemo, type RefObject } from 'react';
 import { renderAnswer } from './answer';
 import { STARTERS } from './starters';
 import type { CorpusId } from './store';
 import type { ProgressStage } from './connection';
-import { PROGRESS_TEXT, type ChatMessage } from './useChat';
+import { PROGRESS_TEXT, type ChatMessage, type StreamPreview } from './useChat';
+
+// An assistant answer, final or still being written (non-empty content).
+function AnswerBubble({ className, content }: { className: string; content: string }) {
+  const html = useMemo(() => renderAnswer(content), [content]);
+  // The only HTML from data: sanitized Markdown (answer.ts).
+  return <div className={className} dangerouslySetInnerHTML={{ __html: html }} />;
+}
+
+function Citations({ citations }: { citations: string[] }) {
+  if (citations.length === 0) return null;
+  return (
+    <div className="citations">
+      {citations.map((c, i) => <span key={i} className="citation-chip" title={c}>{c}</span>)}
+    </div>
+  );
+}
 
 function Message({ message }: { message: ChatMessage }) {
   const { role, content, citations, refusal, escalated } = message;
   const bubbleClass = 'bubble' + (refusal ? ' refusal' : '') + (escalated ? ' escalated' : '');
-  const html = useMemo(
-    () => (role === 'assistant' && content ? renderAnswer(content) : null),
-    [role, content],
-  );
   return (
     <div className={`message ${role}`}>
-      {html !== null
-        // The only HTML from data: sanitized Markdown (answer.ts).
-        ? <div className={bubbleClass} dangerouslySetInnerHTML={{ __html: html }} />
+      {role === 'assistant' && content
+        ? <AnswerBubble className={bubbleClass} content={content} />
         : <div className={bubbleClass}>{content}</div>}
-      {citations.length > 0 && (
-        <div className="citations">
-          {citations.map((c, i) => <span key={i} className="citation-chip" title={c}>{c}</span>)}
-        </div>
-      )}
+      <Citations citations={citations} />
     </div>
   );
+}
+
+function ThinkingBubble({ progress }: { progress: ProgressStage | null }) {
+  return progress === null
+    ? <div className="bubble thinking">Thinking</div>
+    : <div className="bubble thinking progress">{PROGRESS_TEXT[progress]}</div>;
 }
 
 function Starters({ corpus, hidden, onAsk }: {
@@ -46,7 +61,7 @@ function Starters({ corpus, hidden, onAsk }: {
 }
 
 export function MessageList({
-  listRef, greeting, corpus, startersHidden, messages, thinking, progress, onAsk,
+  listRef, greeting, corpus, startersHidden, messages, thinking, progress, stream, onAsk,
 }: {
   listRef: RefObject<HTMLDivElement | null>;
   greeting: string;
@@ -55,6 +70,7 @@ export function MessageList({
   messages: ChatMessage[];
   thinking: boolean;
   progress: ProgressStage | null;
+  stream: StreamPreview | null;
   onAsk(question: string): void;
 }) {
   return (
@@ -64,13 +80,19 @@ export function MessageList({
       </div>
       <Starters corpus={corpus} hidden={startersHidden} onAsk={onAsk} />
       {messages.map(m => <Message key={m.id} message={m} />)}
-      {thinking && (
-        <div className="message assistant">
-          {progress === null
-            ? <div className="bubble thinking">Thinking</div>
-            : <div className="bubble thinking progress">{PROGRESS_TEXT[progress]}</div>}
-        </div>
-      )}
+      {thinking && (stream === null
+        ? (
+          <div className="message assistant">
+            <ThinkingBubble progress={progress} />
+          </div>
+        ) : (
+          <div className="message assistant streaming">
+            {stream.content
+              ? <AnswerBubble className="bubble" content={stream.content} />
+              : <ThinkingBubble progress={progress} />}
+            <Citations citations={stream.citations} />
+          </div>
+        ))}
     </div>
   );
 }
