@@ -1,11 +1,12 @@
-"""Credential checks for the HTTP API and the WebSocket.
+"""Credential checks for the HTTP chat API.
 
-`require_chat_credential` is a FastAPI dependency for `POST /chat`. FastAPI
-resolves dependencies before it calls the endpoint, and the slowapi
-`@limiter.limit` wrapper only counts a request once the endpoint is called,
-so a request rejected here never uses up the caller's rate limit.
+`require_chat_credential` is a FastAPI dependency for `POST /chat` and
+`POST /chat/stream`. FastAPI resolves dependencies before it calls the
+endpoint, and the slowapi `@limiter.limit` wrapper only counts a request once
+the endpoint is called, so a request rejected here never uses up the caller's
+rate limit.
 
-`POST /chat` accepts two bearer credentials:
+Both routes accept two bearer credentials:
 
 * the API key (`CHAT_API_KEY`), for machine clients. An empty `session_id` is
   allowed; the endpoint creates one.
@@ -14,12 +15,6 @@ so a request rejected here never uses up the caller's rate limit.
   body must carry that `session_id`; an empty one is rejected.
 
 Every rejection is the same 401. The reason is logged at INFO.
-
-`authenticate_websocket` checks `WS /ws/{session_id}` the same way. Browsers
-cannot set headers on a WebSocket, so the credential arrives as the second of
-two subprotocols, `["bearer", <credential>]`, never in the URL. The caller
-accepts with subprotocol `bearer` only (never the credential), and closes
-before `accept()` on failure.
 
 Secrets and tokens are compared with `hmac.compare_digest` only, and are never logged.
 """
@@ -36,11 +31,6 @@ from src.api.models import ChatRequest
 logger = logging.getLogger(__name__)
 
 _BEARER_PREFIX = "bearer "
-
-# The subprotocol a WebSocket client offers first, and the only one the server
-# echoes back. Browsers fail the handshake unless the echoed value is one they
-# offered, so it is matched exactly (not case-insensitively).
-WS_BEARER_SUBPROTOCOL = "bearer"
 
 
 def _unauthorized() -> HTTPException:
@@ -94,39 +84,3 @@ async def require_chat_credential(
     except session_token.InvalidToken as exc:
         logger.info("POST /chat rejected: invalid credential (%s)", exc)
         raise _unauthorized() from None
-
-
-class WebSocketNotAuthenticated(Exception):
-    """The WebSocket handshake must be refused. The message is for logs only."""
-
-
-def parse_ws_bearer(subprotocols: list[str]) -> str | None:
-    """Return the credential from the subprotocols `["bearer", <credential>]`."""
-    if len(subprotocols) != 2 or subprotocols[0] != WS_BEARER_SUBPROTOCOL:
-        return None
-    credential = subprotocols[1].strip()
-    return credential or None
-
-
-def authenticate_websocket(subprotocols: list[str], session_id: str) -> int | None:
-    """Check the credential offered when opening `/ws/{session_id}`.
-
-    Returns the session token's `exp`, so the caller can check expiry before
-    each message, or `None` for the API key, which never expires. Raises
-    `WebSocketNotAuthenticated` otherwise; the reason is logged at INFO
-    without the credential.
-    """
-    from src.api.app import _app_state
-
-    config = _app_state["config"]
-    credential = parse_ws_bearer(subprotocols)
-    if credential is None:
-        logger.info("WS /ws rejected: missing or malformed bearer subprotocol")
-        raise WebSocketNotAuthenticated("missing credential")
-    if secrets_match(credential, config.chat_api_key):
-        return None
-    try:
-        return session_token.verify_token(credential, config.session_token_secret, session_id)
-    except session_token.InvalidToken as exc:
-        logger.info("WS /ws rejected: invalid credential (%s)", exc)
-        raise WebSocketNotAuthenticated(str(exc)) from None
