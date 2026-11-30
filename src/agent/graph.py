@@ -91,17 +91,6 @@ def _build_initial_state(agent_input: AgentInput) -> AgentState:
     }
 
 
-def invoke_graph(
-    graph: object,
-    agent_input: AgentInput,
-    app_config: AppConfig,  # named app_config to avoid collision with LangGraph's config: RunnableConfig
-) -> AgentState:
-    """Synchronous graph invocation — used by eval.py via the HTTP /chat endpoint."""
-    langgraph_config = {"configurable": {"thread_id": agent_input.session_id}}
-    result = graph.invoke(_build_initial_state(agent_input), config=langgraph_config)  # type: ignore[union-attr]
-    return result
-
-
 async def ainvoke_graph(
     graph: object,
     agent_input: AgentInput,

@@ -41,7 +41,7 @@ from starlette.requests import Request
 from psycopg_pool import AsyncConnectionPool
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
-from src.agent.graph import ainvoke_graph, astream_graph, build_graph, invoke_graph
+from src.agent.graph import ainvoke_graph, astream_graph, build_graph
 from src.agent.stream_events import STAGE_GENERATING, STAGE_RETRIEVING
 from src.api import session_token
 from src.api.auth import (
@@ -396,13 +396,20 @@ def _ws_error_reply() -> dict[str, Any]:
 
 def _ws_stream_event(event: Any) -> dict[str, Any] | None:
     """Map a node's custom stream event to a /ws message, or None to drop it."""
-    if isinstance(event, dict) and event.get("stage") in (STAGE_RETRIEVING, STAGE_GENERATING):
+    if not isinstance(event, dict):
+        return None
+    if event.get("stage") in (STAGE_RETRIEVING, STAGE_GENERATING):
         return {"type": "status", "stage": event["stage"]}
+    # PER-53: the generate node's preview of the answer (see _StreamReader).
+    if event.get("type") == "sources" and isinstance(event.get("citations"), list):
+        return {"type": "sources", "citations": event["citations"]}
+    if event.get("type") == "token" and isinstance(event.get("text"), str):
+        return {"type": "token", "text": event["text"]}
     return None
 
 
 async def _ws_streamed_turn(websocket: WebSocket, graph: Any, agent_input: AgentInput, config: Any) -> None:
-    """One `stream: true` turn: forward progress events, then exactly one `final`.
+    """One `stream: true` turn: forward status, sources and token events, then one `final`.
 
     `final` is built from the last `values` state, as the non-stream reply is
     built from the `ainvoke` result. A graph error ends the turn with a `final`

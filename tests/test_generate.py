@@ -31,37 +31,37 @@ def _state_with_chunks() -> AgentState:
     }
 
 
-def test_generate_node_returns_answer(app_config, mock_llm):
+async def test_generate_node_returns_answer(app_config, mock_llm):
     node = make_generate_node(app_config, llm=mock_llm)
     state = _state_with_chunks()
-    result = node(state)
+    result = await node(state)
     assert result["answer"] is not None
     assert len(result["answer"]) > 0
 
 
-def test_generate_node_parses_citations(app_config, mock_llm):
+async def test_generate_node_parses_citations(app_config, mock_llm):
     node = make_generate_node(app_config, llm=mock_llm)
     state = _state_with_chunks()
-    result = node(state)
+    result = await node(state)
     assert isinstance(result["citations"], list)
     assert len(result["citations"]) > 0
 
 
-def test_generate_node_strips_sources_from_answer(app_config, mock_llm):
+async def test_generate_node_strips_sources_from_answer(app_config, mock_llm):
     node = make_generate_node(app_config, llm=mock_llm)
     state = _state_with_chunks()
-    result = node(state)
+    result = await node(state)
     # The answer text should not contain the raw "Sources:" suffix
     assert "Sources:" not in result["answer"]
 
 
-def test_generate_node_llm_invoked(app_config, mock_llm):
+async def test_generate_node_llm_invoked(app_config, mock_llm):
     node = make_generate_node(app_config, llm=mock_llm)
     state = _state_with_chunks()
-    node(state)
-    mock_llm.invoke.assert_called_once()
+    await node(state)
+    mock_llm.astream.assert_called_once()
     # The retrieved chunk must reach the LLM as context.
-    messages = mock_llm.invoke.call_args.args[0]
+    messages = mock_llm.astream.call_args.args[0]
     system_prompt = messages[0].content
     assert "Returns are accepted within 30 days." in system_prompt
     assert "[policy — Returns]" in system_prompt
@@ -175,12 +175,12 @@ def test_undocumented_action_rule_comes_before_the_decline_rule():
 
 
 @pytest.mark.parametrize("corpus_id", sorted(_SYSTEM_TEMPLATES))
-def test_every_corpus_prompt_carries_the_undocumented_action_rule(corpus_id, app_config, mock_llm):
+async def test_every_corpus_prompt_carries_the_undocumented_action_rule(corpus_id, app_config, mock_llm):
     node = make_generate_node(app_config, llm=mock_llm)
     state = _state_with_chunks()
     state["corpus_id"] = corpus_id
-    node(state)
-    system_prompt = mock_llm.invoke.call_args.args[0][0].content
+    await node(state)
+    system_prompt = mock_llm.astream.call_args.args[0][0].content
     assert "Actions the passages don't cover" in system_prompt
     assert "Never present a different action" in system_prompt
 
@@ -459,16 +459,16 @@ def test_parse_response_returns_answer_and_citations_only():
         ("Sources:", "empty_sources"),
     ],
 )
-def test_generate_node_logs_format_once(app_config, mock_llm, caplog, content, fmt):
-    mock_llm.invoke.return_value.content = content
+async def test_generate_node_logs_format_once(app_config, mock_llm, caplog, content, fmt):
+    mock_llm.response.content = content
     node = make_generate_node(app_config, llm=mock_llm)
     with caplog.at_level(logging.INFO, logger="src.agent.nodes.generate"):
-        node(_state_with_chunks())
+        await node(_state_with_chunks())
     lines = [r.getMessage() for r in caplog.records if r.name == "src.agent.nodes.generate"]
     assert lines == [f"generate format={fmt}"]
 
 
-def test_generate_node_empty_sources_gives_no_citations(app_config, mock_llm):
-    mock_llm.invoke.return_value.content = "Sources:"
+async def test_generate_node_empty_sources_gives_no_citations(app_config, mock_llm):
+    mock_llm.response.content = "Sources:"
     node = make_generate_node(app_config, llm=mock_llm)
-    assert node(_state_with_chunks()) == {"answer": "", "citations": []}
+    assert await node(_state_with_chunks()) == {"answer": "", "citations": []}
