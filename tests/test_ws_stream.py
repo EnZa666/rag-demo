@@ -270,6 +270,24 @@ def test_streamed_empty_sources_refuses_and_closes_the_model_stream(make_client)
     assert llm.sent < len(chunks)
 
 
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        ["Sources: [Returns", " Policy — Returns]", "\n", "\n"],
+        ["Sources: [Returns Policy — Returns]"],
+        ["Sources: [Returns Policy — Returns]\n", "\nSources: [Returns Policy — Returns]"],
+    ],
+)
+def test_streamed_cited_sources_without_answer_sends_no_sources(make_client, chunks):
+    """Citations but no answer text end as a refusal, so no chips are sent first."""
+    client = make_client(_ChunkedChatModel(replies=[chunks]))
+    with client.websocket_connect("/ws/s1", subprotocols=SUBPROTOCOLS) as ws:
+        ws.send_json(STREAMED)
+        messages = _turn(ws)
+    assert _types(messages) == ["retrieving", "generating", "final"]
+    assert _without_request_id(messages[-1]) == _final(_REFUSAL_MESSAGE, [], refusal=True)
+
+
 def test_streamed_sources_last_reply_sends_no_tokens(make_client):
     """AC-3: sources written last → fallback: no tokens, `final` equals today's parse."""
     chunks = ["You can return", " products within", " 30 days.\nSour", "ces: [Returns Policy", " — Returns]"]

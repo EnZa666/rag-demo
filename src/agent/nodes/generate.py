@@ -210,9 +210,10 @@ class _StreamReader:
        start with 'Sources:'. If it cannot, switch to fallback.
     2. Sources: buffer until the Sources block ends (the same rule as
        _split_sources_block: the first blank line or other non-citation line,
-       once that line is complete). If it has no citations, stop reading;
-       otherwise emit the `sources` event.
-    3. Answer: emit answer text as `token` events, without leading or
+       once that line is complete). If it has no citations, stop reading.
+    3. Answer: emit the `sources` event just before the first token (an
+       empty answer gives a refusal, so it never sends chips), then the
+       answer text as `token` events, without leading or
        trailing whitespace, and hold back a last line that could still start
        a later 'Sources:' line; stop emitting once one appears.
     4. Fallback: emit nothing; the reply is parsed at the end.
@@ -224,6 +225,7 @@ class _StreamReader:
         self.raw = ""
         self.empty_sources = False  # stopped reading at an empty Sources block
         self._state = _PREFIX
+        self._citations: list[str] = []  # Sources block citations, sent with the first token
         self._answer_start = 0  # index in raw where the answer region starts
         self._emitted = 0  # characters of the (stripped) answer already sent
 
@@ -261,7 +263,9 @@ class _StreamReader:
             self.empty_sources = True
             self._state = _DONE
             return True
-        emit({"type": "sources", "citations": citations})
+        # Sent with the first token: an empty answer clears the citations
+        # (_parse_with_format), so chips must not be shown before text exists.
+        self._citations = citations
         self._answer_start = block_end
         self._state = _ANSWER
         return False
@@ -294,6 +298,8 @@ class _StreamReader:
             limit = last_line if _SOURCES_MARKER.startswith(core) else len(text)
         answer = text[:limit].strip()
         if len(answer) > self._emitted:
+            if self._emitted == 0:
+                emit({"type": "sources", "citations": self._citations})
             emit({"type": "token", "text": answer[self._emitted:]})
             self._emitted = len(answer)
         if trailing:
