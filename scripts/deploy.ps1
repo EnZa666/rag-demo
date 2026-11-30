@@ -146,12 +146,19 @@ function Remove-BuildSource([string]$BuildId) {
 function Remove-OldImages([string]$Image, [string]$Keep) {
     <#
       Delete every image in the repository except $Keep, the digest that now
-      serves 100% (PER-58). Deletes are sent with --async: waiting on them made
+      serves 100% (PER-58). Uses 'gcloud artifacts versions delete', which waits
+      and reports "Deleted version". On 2026-11-30 'docker images delete' made
       gcloud report PERMISSION_DENIED on the operation even for a project Owner,
-      while the delete itself went through. Never throws.
+      and its --async requests sat for minutes. The registry's listings lag
+      behind deletes, so a version listed but already deleted answers "not
+      found": that counts as deleted. Never throws.
     #>
+    # $Image is <location>-docker.pkg.dev/<project>/<repository>/<package>.
+    $parts = $Image.Split("/")
+    $location = $parts[0] -replace "-docker\.pkg\.dev$", ""
+    $repoArgs = @("--package=$($parts[3])", "--repository=$($parts[2])", "--location=$location")
     try {
-        $versions = @(Invoke-Gcloud @("artifacts", "docker", "images", "list", $Image, "--format=value(version)") |
+        $versions = @(Invoke-Gcloud (@("artifacts", "versions", "list") + $repoArgs + @("--format=value(name.basename())")) |
             ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
     } catch {
         Write-CleanupWarning "could not list the images in ${Image}: $($_.Exception.Message)"
@@ -162,22 +169,30 @@ function Remove-OldImages([string]$Image, [string]$Keep) {
         Write-CleanupWarning "$Keep is not listed in $Image; no image was deleted."
         return
     }
-    $queued = 0
+    $deleted = 0
     foreach ($v in $versions) {
         if ($v -eq $Keep) { continue }
         if ($v -notmatch "^sha256:[0-9a-f]{64}$") {
             Write-CleanupWarning "skipped unexpected image version '$v'."
             continue
         }
+        $previous = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
         try {
-            $null = Invoke-Gcloud @("artifacts", "docker", "images", "delete", "$Image@$v",
-                "--delete-tags", "--async", "--quiet")
-            $queued += 1
-        } catch {
-            Write-CleanupWarning "could not delete $Image@${v}: $($_.Exception.Message)"
+            $text = (& $script:Gcloud (@("artifacts", "versions", "delete", $v) + $repoArgs +
+                @("--delete-tags", "--quiet")) 2>&1 | ForEach-Object { $_.ToString() }) -join "`n"
+            $code = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $previous
+        }
+        if ($code -eq 0 -or $text -match "was not found") {
+            $deleted += 1
+        } else {
+            $last = ($text -split "`n" | Where-Object { $_.Trim() -ne "" } | Select-Object -Last 1)
+            Write-CleanupWarning "could not delete $Image@${v}: $last"
         }
     }
-    Write-Host "Kept $Keep; delete requested for $queued older image(s). Deletion finishes in the background."
+    Write-Host "Kept $Keep; deleted $deleted older image(s)."
 }
 
 $script:RevisionBefore = ""
@@ -267,7 +282,7 @@ try {
         Write-Host "  gcloud builds describe <BUILD_ID> --format=json(results.images,substitutions)"
         Write-Host "  gcloud run deploy $Service --region $Region --image $Image@<DIGEST> --quiet"
         Write-Host "  then check: a new revision (not $($script:RevisionBefore)) serves 100%, and $url/health reports commit $head"
-        Write-Host "  then, for every other image: gcloud artifacts docker images delete $Image@<OLD_DIGEST> --delete-tags --async --quiet"
+        Write-Host "  then, for every other image: gcloud artifacts versions delete <OLD_DIGEST> --package=app --repository=rag-demo --location=us-central1 --delete-tags --quiet"
         exit 0
     }
 
