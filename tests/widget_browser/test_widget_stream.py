@@ -20,7 +20,7 @@ import json
 from typing import Any
 
 import pytest
-from widget_helpers import shadow_eval, sse, wait_for_widget
+from widget_helpers import TOKEN_EXPIRES_AT, shadow_eval, sse, wait_for_widget
 
 QUESTION = "What is the refund policy?"
 RETRIEVING = {"type": "status", "stage": "retrieving"}
@@ -47,7 +47,7 @@ class ScriptedApi:
         self.server = server
         page.route("**/auth/session", lambda r: r.fulfill(
             status=200, content_type="application/json",
-            body=json.dumps({"token": "t", "expires_at": 0})))
+            body=json.dumps({"token": "t", "expires_at": TOKEN_EXPIRES_AT})))
 
     @property
     def sent(self) -> list[dict[str, Any]]:

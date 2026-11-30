@@ -10,9 +10,15 @@ bearer header. The rules covered here:
   60 s), which stays under the POST /auth/session limit (10/min per IP);
 * retries happen only while the panel is open and the tab visible, and
   reopening never skips a running backoff;
-* closing the panel or hiding the tab never cancels a pending answer.
+* closing the panel or hiding the tab never cancels a pending answer;
+* a token that expires within 60 s is replaced before a question is sent
+  (PER-62, AC-10);
+* a `401` gets one new token and one resend; a second `401` in a row hands the
+  question back with an error status (AC-10);
+* a `429` hands the question back with "Too many messages…" (AC-13), and no
+  other failure is resent.
 
-PER-62 adds the expired-token, 401 and 429 cases. Fake time comes from
+Fake time comes from
 `page.clock` (paused, advanced by `World.advance`). `POST /auth/session` and
 whole `POST /chat/stream` responses are stubbed with `page.route`; the widget's
 modules are real.
@@ -29,6 +35,8 @@ from widget_helpers import ChatRoutes, final
 MINUTE = 60_000
 T0 = 1_800_000_000_000  # fake epoch (ms) the page clock starts from
 RETRYING = "Can’t reach support — retrying…"
+RATE_LIMITED = "Too many messages. Wait a minute and try again."
+TOKEN_TTL_S = 1800  # auth.session_token_ttl_seconds
 
 # After a step in which no request was seen, wait this long for a late one
 # before moving the clock on. Every timer the widget sets starts a token request
@@ -62,7 +70,9 @@ class World:
         self.server_url = server_url
         self.token_status = token_status
         self.now = 0  # ms since the widget was opened, in page-clock time
+        self.page_t0: int | None = None  # the page's Date.now() when `now` was 0
         self.fetches: list[dict[str, Any]] = []
+        self.order: list[str] = []  # "token" / "chat", in the order requests were made
         self.websockets: list[str] = []
         self._events = 0  # bumps on every observed network event, for settle()
 
@@ -81,11 +91,18 @@ class World:
         )
         n = len(self.fetches)
         status = self.token_status(n)
-        body = {"token": f"tok-{n}", "expires_at": 0} if status == 200 else {"detail": "x"}
+        # Valid for the token lifetime from the page's (fake) now, in unix seconds.
+        assert self.page_t0 is not None, "token requested before the clock was paused"
+        expires_at = (self.page_t0 + self.now) // 1000 + TOKEN_TTL_S
+        body = {"token": f"tok-{n}", "expires_at": expires_at} if status == 200 else {"detail": "x"}
         route.fulfill(status=status, content_type="application/json", body=json.dumps(body))
 
     def _request(self, req: Any) -> None:
         self._events += 1
+        if req.method == "POST" and req.url.endswith("/auth/session"):
+            self.order.append("token")
+        elif req.method == "POST" and req.url.endswith("/chat/stream"):
+            self.order.append("chat")
 
     # ── Driving the page ─────────────────────────────────────────────────────
 
@@ -98,6 +115,7 @@ class World:
             "?.shadowRoot?.querySelector('.launcher')"
         )
         self.page.clock.pause_at(T0 + MINUTE)
+        self.page_t0 = self.page.evaluate("() => Date.now()")
         self.settle()
         self._events = 0
 
@@ -159,6 +177,11 @@ class World:
         self.chat.abort()
         self.settle()
 
+    def fail(self, status: int) -> None:
+        """Answer the held chat stream with a whole HTTP error reply."""
+        self.chat.fail(status)
+        self.settle()
+
     def minimise(self) -> None:
         self.page.locator("#rag-widget-root .minimise-btn").click()
         self.settle()
@@ -183,6 +206,14 @@ class World:
 
     def status(self) -> str:
         return self.shadow("s.querySelector('.status').textContent")
+
+    def status_is_error(self) -> bool:
+        return self.shadow("s.querySelector('.status').classList.contains('error')")
+
+    def saved(self) -> list[str]:
+        """The contents of the messages saved in sessionStorage."""
+        raw = self.page.evaluate("() => sessionStorage.getItem('rag_widget.messages')")
+        return [m["content"] for m in json.loads(raw or "[]")]
 
     def input_state(self) -> dict[str, Any]:
         return self.shadow(
@@ -315,6 +346,8 @@ def test_failing_token_requests_back_off_under_the_limit(page, server_url, statu
     gaps = [b["t"] - a["t"] for a, b in zip(w.fetches, w.fetches[1:])]
     assert gaps[:5] == [3000, 6000, 12000, 24000, 48000]
     assert max(gaps) <= 60_000, "backoff is capped at 60 s"
+    assert gaps[5:] and all(g == 60_000 for g in gaps[5:]), "then every 60 s"
+    assert w.status() == RETRYING and w.status_is_error()
     assert w.chat.requests == []
 
 
@@ -382,6 +415,134 @@ def test_hidden_tab_keeps_a_pending_answer(page, server_url):
     w.advance(MINUTE)
     w.reply("a1")
     assert w.shadow("!s.querySelector('.unread-dot').hidden") is True
-    messages = json.loads(page.evaluate("() => sessionStorage.getItem('rag_widget.messages')"))
-    assert [m["content"] for m in messages] == ["q1", "a1"]
+    assert w.saved() == ["q1", "a1"]
     assert len(w.chat.requests) == 1 and len(w.fetches) == 1
+
+
+# ── Expired tokens, 401 and 429 (PER-62) ─────────────────────────────────────
+
+
+def test_token_valid_for_more_than_a_minute_is_reused(page, server_url):
+    w = World(page, server_url)
+    w.start()
+    w.advance(28 * MINUTE, step=MINUTE)  # two minutes left
+    w.submit("q1")
+    assert len(w.fetches) == 1
+    assert w.chat.requests[0]["authorization"] == "Bearer tok-1"
+
+
+@pytest.mark.parametrize("idle_ms", [TOKEN_TTL_S * 1000 - 30_000, TOKEN_TTL_S * 1000 + 5 * MINUTE])
+def test_send_with_an_expiring_token_gets_a_new_token_first(page, server_url, idle_ms):
+    """AC-10: a token that expires within 60 s (or has expired) is replaced
+    before the question is sent, and the visitor gets a normal answer."""
+    w = World(page, server_url)
+    w.start()
+    w.advance(idle_ms, step=MINUTE // 2)
+    assert len(w.fetches) == 1, "no refresh while idle"
+
+    w.submit("q1")
+    assert len(w.fetches) == 2
+    assert w.order == ["token", "token", "chat"], "the new token comes before the question"
+    assert len(w.chat.requests) == 1
+    assert w.chat.requests[0]["authorization"] == "Bearer tok-2"
+
+    w.reply("a1")
+    assert w.saved() == ["q1", "a1"]
+    assert w.status() == "Connected" and not w.status_is_error()
+    assert w.input_state() == {"value": "", "disabled": False}
+
+
+def test_one_401_gets_a_new_token_and_resends_once(page, server_url):
+    """AC-10: the server ran no graph for a 401, so the question is resent once
+    with a new token, and the answer is shown."""
+    w = World(page, server_url)
+    w.start()
+    w.submit("q1")
+    w.fail(401)
+
+    assert len(w.fetches) == 2, "one new token"
+    assert len(w.chat.requests) == 2, "one resend"
+    assert [r["authorization"] for r in w.chat.requests] == ["Bearer tok-1", "Bearer tok-2"]
+    assert w.chat.sent[1] == w.chat.sent[0], "the same question"
+    assert w.order == ["token", "chat", "token", "chat"]
+    assert w.input_state()["disabled"] is True, "still pending"
+
+    w.reply("a1")
+    assert w.saved() == ["q1", "a1"]
+    assert w.status() == "Connected" and not w.status_is_error()
+    assert w.input_state() == {"value": "", "disabled": False}
+
+    w.submit("q2")
+    assert w.chat.requests[2]["authorization"] == "Bearer tok-2", "the new token is kept"
+    assert len(w.fetches) == 2
+
+
+def test_two_401_in_a_row_return_the_question(page, server_url):
+    """AC-10: a second 401 in a row hands the question back with an error."""
+    w = World(page, server_url)
+    w.start()
+    w.submit("q1")
+    w.fail(401)
+    w.fail(401)
+
+    assert len(w.fetches) == 2 and len(w.chat.requests) == 2
+    assert w.input_state() == {"value": "q1", "disabled": False}
+    assert w.status_is_error()
+    assert "a1" not in w.saved()
+
+    w.advance(10 * MINUTE, step=3000)
+    assert len(w.fetches) == 2 and len(w.chat.requests) == 2, "nothing resent by itself"
+
+    # Sending again by hand starts over with a new token (the rejected one is dropped).
+    w.submit("q1")
+    assert len(w.fetches) == 3
+    assert w.chat.requests[2]["authorization"] == "Bearer tok-3"
+    assert w.chat.sent[2]["transcript"] == "User: q1\n", "no duplicate user line"
+    w.reply("a1")
+    assert w.saved()[-1] == "a1"
+
+
+def test_429_returns_the_question_with_a_rate_limit_message(page, server_url):
+    """AC-13: the server ran no graph; the visitor is told to wait."""
+    w = World(page, server_url)
+    w.start()
+    w.submit("q1")
+    w.fail(429)
+
+    assert w.input_state() == {"value": "q1", "disabled": False}
+    assert w.status() == RATE_LIMITED and w.status_is_error()
+    w.advance(10 * MINUTE, step=3000)
+    assert len(w.chat.requests) == 1 and len(w.fetches) == 1, "not resent, no new token"
+
+    w.submit("q1")
+    assert w.chat.requests[1]["authorization"] == "Bearer tok-1"
+    assert w.chat.sent[1]["transcript"] == "User: q1\n", "no duplicate user line"
+    w.reply("a1")
+    assert w.saved()[-1] == "a1"
+    assert w.status() == "Connected"
+
+
+@pytest.mark.parametrize("status", [403, 500, 503])
+def test_other_http_errors_are_not_resent(page, server_url, status):
+    w = World(page, server_url)
+    w.start()
+    w.submit("q1")
+    w.fail(status)
+
+    assert w.input_state() == {"value": "q1", "disabled": False}
+    assert w.status() == "Connection error" and w.status_is_error()
+    w.advance(5 * MINUTE, step=3000)
+    assert len(w.chat.requests) == 1 and len(w.fetches) == 1
+
+
+def test_failed_refresh_before_send_returns_the_question(page, server_url):
+    """A token that cannot be renewed at send time: the question goes back and
+    nothing is sent with the stale token."""
+    w = World(page, server_url, token_status=lambda n: 200 if n == 1 else 503)
+    w.start()
+    w.advance(TOKEN_TTL_S * 1000, step=MINUTE)
+    w.submit("q1")
+
+    assert len(w.fetches) == 2 and w.chat.requests == []
+    assert w.input_state() == {"value": "q1", "disabled": False}
+    assert w.status() == "Connection error" and w.status_is_error()

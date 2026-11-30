@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import quote
 
 import pytest
-from widget_helpers import END, shadow_eval, sse, wait_for_widget
+from widget_helpers import END, TOKEN_EXPIRES_AT, shadow_eval, sse, wait_for_widget
 
 ANSWER = {"type": "final", "answer": "Refunds take **5 days**.",
           "citations": ["refunds.md — Timing"],
@@ -26,7 +26,7 @@ def open_under_policy(page: Any, server_url: str, policy: str) -> list[str]:
             if "Content Security Policy" in m.text else None)
     page.route("**/auth/session", lambda r: r.fulfill(
         status=200, content_type="application/json",
-        body=json.dumps({"token": "t", "expires_at": 0})))
+        body=json.dumps({"token": "t", "expires_at": TOKEN_EXPIRES_AT})))
     page.goto(server_url + "/?csp=" + quote(policy))
     wait_for_widget_or_unstyled(page)
     page.locator("#rag-widget-root .launcher").click()
