@@ -4,7 +4,7 @@ How a site owner adds the chat widget to their pages, how to host the backend fo
 
 ## The script tag
 
-The chat is a floating widget that a site owner adds to any page with one script tag. A launcher button sits in a corner; clicking it opens the chat panel, which can be enlarged or minimised and fills the screen on phones. The widget renders in a Shadow DOM, so the page's CSS and the widget's CSS cannot affect each other.
+The chat is a floating widget that a site owner adds to any page with one script tag. A launcher button sits in a corner; clicking it opens the chat panel, which can be enlarged or minimised and fills the screen on phones. The widget renders in a Shadow DOM, so the page's CSS and the widget's CSS cannot affect each other. While an answer is on its way, the panel shows "Searching documents…" and "Writing answer…", then the source chips, then the answer text as it is written; a "jump to latest" arrow appears when the visitor has scrolled up from the newest message.
 
 ```html
 <script type="module"
@@ -36,7 +36,7 @@ The widget holds its chat connection only while the panel is open and the tab is
 
 The widget needs no secret. Each time it connects, it first asks `POST /auth/session` for a short-lived session token and opens the chat socket with it.
 
-The backend serves the widget at `/widget/` (the files in `static/widget/`), and you can also copy that folder to any static host or CDN.
+The widget is a React app in TypeScript, in `widget/`. `cd widget && npm ci && npm run build` (Node 26) builds it with Vite into `static/widget/`: two files with fixed names, `rag-widget.js` (one ES module with React, marked and DOMPurify bundled in; CI keeps it at or under 105 KB gzipped) and `rag-widget.css`. That folder is not committed, so build it before serving; the Docker image builds it for you. The backend serves it at `/widget/`, and you can also copy the two files to any static host or CDN, side by side.
 
 ## Hosting setups
 
@@ -62,4 +62,4 @@ If your pages send a `Content-Security-Policy` header, allow the widget's origin
 Content-Security-Policy: script-src 'self' https://api.client.com; style-src 'self' https://api.client.com; connect-src 'self' https://api.client.com wss://api.client.com
 ```
 
-With the reverse-proxy setup, `'self'` already covers the widget, its stylesheet and the API, including the `wss:` chat socket: CSP Level 3 defines `'self'` to match `ws:`/`wss:` URLs on the page's own host. `tests/widget_browser/test_widget_csp.py` checks both the example policy above and `'self'` alone in Chromium: the server sends the policy header and the widget opens a real chat socket. The widget needs no `'unsafe-inline'`: it sets its positioning through the CSSOM, which CSP does not block.
+With the reverse-proxy setup, `'self'` already covers the widget, its stylesheet and the API, including the `wss:` chat socket: CSP Level 3 defines `'self'` to match `ws:`/`wss:` URLs on the page's own host. `tests/widget_browser/test_widget_csp.py` checks both the example policy above and `'self'` alone in Chromium: the server sends the policy header and the widget opens a real chat socket. The widget needs no `'unsafe-inline'`: it has no inline `<style>` and no `style` attributes; it sets its positioning and colours as CSS custom properties through the CSSOM, which CSP does not block, and its stylesheet is a separate file, not a `data:` URL. The only HTML built from server data is an answer, always rendered as `DOMPurify.sanitize(marked.parse(answer))`; every other text is escaped by React.
