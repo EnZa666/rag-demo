@@ -110,6 +110,9 @@ if args[:3] == ["artifacts", "versions", "delete"]:
         sys.stderr.write('ERROR: (gcloud.artifacts.versions.delete) {"code": 5, '
                          '"message": "Version x was not found."}\n')
         sys.exit(1)
+    if scenario["repo_missing"]:
+        sys.stderr.write("ERROR: (gcloud.artifacts.versions.delete) Repository rag-demo was not found.\n")
+        sys.exit(1)
     if scenario["image_delete_exit"]:
         sys.stderr.write("ERROR: (gcloud.artifacts.versions.delete) boom\n")
     else:
@@ -191,7 +194,7 @@ class Env:
             "head": self.head, "built_commit": None,
             "source_bucket": SOURCE_BUCKET, "source_object": SOURCE_OBJECT, "storage_rm_exit": 0,
             "registry": [STALE_DIGESTS[0], NEW_DIGEST, STALE_DIGESTS[1]], "image_delete_exit": 0,
-            "already_deleted": [],
+            "already_deleted": [], "repo_missing": False,
         }
 
     def install_fake_gcloud(self) -> None:
@@ -469,8 +472,8 @@ def test_full_run_keeps_only_the_deployed_image(env):
     assert proc.returncode == 0, _output(proc)
     deletes = _image_deletes(env)
     assert sorted(c[3] for c in deletes) == sorted(STALE_DIGESTS)
-    assert all(c[4:] == REPO_ARGS + ["--delete-tags", "--quiet"] for c in deletes)
-    assert "deleted 2 older image(s)" in proc.stdout
+    assert all(c[4:] == REPO_ARGS + ["--delete-tags", "--quiet", "--async"] for c in deletes)
+    assert "requested deletion of 2 older image(s)" in proc.stdout
     assert not any(NEW_DIGEST in a for c in deletes for a in c)  # never the live image
     # Old images go only after the deploy and every check on it.
     calls = env.calls()
@@ -495,6 +498,26 @@ def test_failed_build_deletes_its_upload_but_no_image(env):
     assert proc.returncode != 0
     assert env.called("storage", "rm")
     assert _image_deletes(env) == []
+
+
+def test_build_timeout_still_deletes_its_upload(env):
+    env.scenario["statuses"] = ["WORKING"]  # never ends
+    proc = env.run("-BuildTimeoutMinutes", "0")
+    assert proc.returncode != 0
+    assert "still 'WORKING'" in _output(proc)
+    assert [c for c in env.calls() if c[:2] == ["storage", "rm"]] == [
+        ["storage", "rm", f"gs://{SOURCE_BUCKET}/{SOURCE_OBJECT}", "--quiet"]]
+    assert not env.called("run", "deploy")
+    assert _image_deletes(env) == []
+
+
+def test_missing_repository_is_a_warning_not_a_delete(env):
+    env.health.commit = env.head
+    env.scenario["repo_missing"] = True
+    proc = env.run()
+    assert proc.returncode == 0, _output(proc)
+    assert f"could not delete {IMAGE}@{STALE_DIGESTS[0]}" in proc.stdout
+    assert "requested deletion of 0 older image(s)" in proc.stdout
 
 
 def test_failed_checks_delete_no_image(env):
@@ -525,7 +548,7 @@ def test_listed_but_already_deleted_image_counts_as_deleted(env):
     proc = env.run()
     assert proc.returncode == 0, _output(proc)
     assert "WARNING" not in proc.stdout
-    assert "deleted 2 older image(s)" in proc.stdout
+    assert "requested deletion of 2 older image(s)" in proc.stdout
 
 
 def test_registry_without_the_live_digest_deletes_nothing(env):

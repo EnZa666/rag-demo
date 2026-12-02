@@ -146,8 +146,8 @@ function Remove-BuildSource([string]$BuildId) {
 function Remove-OldImages([string]$Image, [string]$Keep) {
     <#
       Delete every image in the repository except $Keep, the digest that now
-      serves 100% (PER-58). Uses 'gcloud artifacts versions delete', which waits
-      and reports "Deleted version". On 2026-11-30 'docker images delete' made
+      serves 100% (PER-58). Uses 'gcloud artifacts versions delete --async' and
+      never waits for it. On 2026-11-30 'docker images delete' made
       gcloud report PERMISSION_DENIED on the operation even for a project Owner,
       and its --async requests sat for minutes. The registry's listings lag
       behind deletes, so a version listed but already deleted answers "not
@@ -180,19 +180,19 @@ function Remove-OldImages([string]$Image, [string]$Keep) {
         $ErrorActionPreference = "Continue"
         try {
             $text = (& $script:Gcloud (@("artifacts", "versions", "delete", $v) + $repoArgs +
-                @("--delete-tags", "--quiet")) 2>&1 | ForEach-Object { $_.ToString() }) -join "`n"
+                @("--delete-tags", "--quiet", "--async")) 2>&1 | ForEach-Object { $_.ToString() }) -join "`n"
             $code = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $previous
         }
-        if ($code -eq 0 -or $text -match "was not found") {
+        if ($code -eq 0 -or $text -match "\bversion\b.*was not found") {
             $deleted += 1
         } else {
             $last = ($text -split "`n" | Where-Object { $_.Trim() -ne "" } | Select-Object -Last 1)
             Write-CleanupWarning "could not delete $Image@${v}: $last"
         }
     }
-    Write-Host "Kept $Keep; deleted $deleted older image(s)."
+    Write-Host "Kept $Keep; requested deletion of $deleted older image(s)."
 }
 
 $script:RevisionBefore = ""
@@ -282,7 +282,7 @@ try {
         Write-Host "  gcloud builds describe <BUILD_ID> --format=json(results.images,substitutions)"
         Write-Host "  gcloud run deploy $Service --region $Region --image $Image@<DIGEST> --quiet"
         Write-Host "  then check: a new revision (not $($script:RevisionBefore)) serves 100%, and $url/health reports commit $head"
-        Write-Host "  then, for every other image: gcloud artifacts versions delete <OLD_DIGEST> --package=app --repository=rag-demo --location=us-central1 --delete-tags --quiet"
+        Write-Host "  then, for every other image: gcloud artifacts versions delete <OLD_DIGEST> --package=app --repository=rag-demo --location=us-central1 --delete-tags --quiet --async"
         exit 0
     }
 
@@ -298,24 +298,29 @@ try {
         Stop-Deploy "gcloud builds submit did not return a build ID (got '$buildId')."
     }
     Write-Host "Build ID: $buildId"
-    $logUrl = Get-OneLine (Invoke-Gcloud @("builds", "describe", $buildId, "--format=value(logUrl)"))
-    if ($logUrl -ne "") { Write-Host "Build log: $logUrl" }
+    $logUrl = ""
+    try {
+        $logUrl = Get-OneLine (Invoke-Gcloud @("builds", "describe", $buildId, "--format=value(logUrl)"))
+        if ($logUrl -ne "") { Write-Host "Build log: $logUrl" }
 
-    $deadline = (Get-Date).AddMinutes($BuildTimeoutMinutes)
-    $status = ""
-    while ($true) {
-        $status = Get-OneLine (Invoke-Gcloud @("builds", "describe", $buildId, "--format=value(status)"))
-        Write-Host "  build status: $status"
-        if ($TerminalBuildStatuses -contains $status) { break }
-        if ((Get-Date) -gt $deadline) {
-            Stop-Deploy "build $buildId still '$status' after $BuildTimeoutMinutes minutes. Nothing was deployed."
+        $deadline = (Get-Date).AddMinutes($BuildTimeoutMinutes)
+        $status = ""
+        while ($true) {
+            $status = Get-OneLine (Invoke-Gcloud @("builds", "describe", $buildId, "--format=value(status)"))
+            Write-Host "  build status: $status"
+            if ($TerminalBuildStatuses -contains $status) { break }
+            if ((Get-Date) -gt $deadline) {
+                Stop-Deploy "build $buildId still '$status' after $BuildTimeoutMinutes minutes. Nothing was deployed."
+            }
+            Start-Sleep -Seconds $PollSeconds
         }
-        Start-Sleep -Seconds $PollSeconds
-    }
-    # The build has ended, so its source upload is no longer needed (PER-58).
-    Remove-BuildSource $buildId
-    if ($status -ne "SUCCESS") {
-        Stop-Deploy "build $buildId ended with status $status. Nothing was deployed. Log: $logUrl"
+        if ($status -ne "SUCCESS") {
+            Stop-Deploy "build $buildId ended with status $status. Nothing was deployed. Log: $logUrl"
+        }
+    } finally {
+        # Whatever happened to the build (ended, timed out, a poll failed), its
+        # source upload is no longer needed (PER-58). Never throws.
+        Remove-BuildSource $buildId
     }
 
     # 5. The digest of THIS build's image.
