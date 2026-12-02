@@ -32,6 +32,10 @@ BUILD_ID = "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b"
 NEW_DIGEST = "sha256:" + "a" * 64
 OLD_DIGEST = "sha256:" + "b" * 64  # what `builds list --limit=1` would wrongly give
 OLD_REV, NEW_REV = "rag-demo-00013-gm2", "rag-demo-00014-new"
+# Older images left in the registry by earlier deploys (PER-58 cleanup).
+STALE_DIGESTS = ["sha256:" + "c" * 64, "sha256:" + "d" * 64]
+SOURCE_BUCKET = f"{PROJECT}_cloudbuild"
+SOURCE_OBJECT = "source/1796030148.144197-80ba8fb15e174157898e529c133bbe2e.tgz"
 SECRET = "ENV-VALUE-THAT-MUST-NEVER-BE-PRINTED"
 
 # The fake gcloud. Scenario and call log are files named by env vars; the
@@ -90,10 +94,30 @@ if args[:2] == ["builds", "describe"]:
             "results": {"images": [{"name": scenario["image"] + ":latest", "digest": scenario["digest"]}]},
             "substitutions": {"_BUILD_COMMIT": scenario["built_commit"] or scenario["head"]},
         }))
+    if fmt == "json(source.storageSource)":
+        out(json.dumps({"source": {"storageSource": {
+            "bucket": scenario["source_bucket"], "object": scenario["source_object"]}}}))
 if args[:2] == ["builds", "list"]:
     out(scenario["old_digest"])  # the trap the script must never use
 if args[:2] == ["run", "deploy"]:
     sys.exit(scenario["deploy_exit"])
+if args[:2] == ["storage", "rm"]:
+    sys.exit(scenario["storage_rm_exit"])
+if args[:3] == ["artifacts", "versions", "list"]:
+    out("\n".join(scenario["registry"]))
+if args[:3] == ["artifacts", "versions", "delete"]:
+    if args[3] in scenario["already_deleted"]:
+        sys.stderr.write('ERROR: (gcloud.artifacts.versions.delete) {"code": 5, '
+                         '"message": "Version x was not found."}\n')
+        sys.exit(1)
+    if scenario["repo_missing"]:
+        sys.stderr.write("ERROR: (gcloud.artifacts.versions.delete) Repository rag-demo was not found.\n")
+        sys.exit(1)
+    if scenario["image_delete_exit"]:
+        sys.stderr.write("ERROR: (gcloud.artifacts.versions.delete) boom\n")
+    else:
+        sys.stderr.write("Deleted version [%s].\n" % args[3])
+    sys.exit(scenario["image_delete_exit"])
 sys.stderr.write("fake gcloud: unexpected call %r\n" % (args,))
 sys.exit(3)
 '''
@@ -168,6 +192,9 @@ class Env:
             "new_revision": True, "traffic_rev": None, "url": health.url, "secret": SECRET,
             "statuses": ["QUEUED", "WORKING", "SUCCESS"], "submit_exit": 0, "deploy_exit": 0,
             "head": self.head, "built_commit": None,
+            "source_bucket": SOURCE_BUCKET, "source_object": SOURCE_OBJECT, "storage_rm_exit": 0,
+            "registry": [STALE_DIGESTS[0], NEW_DIGEST, STALE_DIGESTS[1]], "image_delete_exit": 0,
+            "already_deleted": [], "repo_missing": False,
         }
 
     def install_fake_gcloud(self) -> None:
@@ -243,6 +270,19 @@ def _output(proc) -> str:
 def _assert_nothing_built(env: Env) -> None:
     assert not env.called("builds", "submit")
     assert not env.called("run", "deploy")
+    _assert_nothing_deleted(env)
+
+
+def _assert_nothing_deleted(env: Env) -> None:
+    assert not env.called("storage", "rm")
+    assert not env.called("artifacts", "versions", "delete")
+
+
+REPO_ARGS = ["--package=app", "--repository=rag-demo", "--location=us-central1"]
+
+
+def _image_deletes(env: Env) -> list[list[str]]:
+    return [c for c in env.calls() if c[:3] == ["artifacts", "versions", "delete"]]
 
 
 def _assert_never_unsafe(env: Env, proc) -> None:
@@ -421,6 +461,112 @@ def test_other_region_still_finds_this_builds_image(env):
     deploys = [c for c in env.calls() if c[:2] == ["run", "deploy"]]
     assert deploys == [["run", "deploy", "rag-demo", "--region", "europe-west1",
                         "--image", f"{IMAGE}@{NEW_DIGEST}", "--quiet"]]
+
+
+# ── Free-tier cleanup (PER-58) ───────────────────────────────────────────────
+
+
+def test_full_run_keeps_only_the_deployed_image(env):
+    env.health.commit = env.head
+    proc = env.run()
+    assert proc.returncode == 0, _output(proc)
+    deletes = _image_deletes(env)
+    assert sorted(c[3] for c in deletes) == sorted(STALE_DIGESTS)
+    assert all(c[4:] == REPO_ARGS + ["--delete-tags", "--quiet", "--async"] for c in deletes)
+    assert "requested deletion of 2 older image(s)" in proc.stdout
+    assert not any(NEW_DIGEST in a for c in deletes for a in c)  # never the live image
+    # Old images go only after the deploy and every check on it.
+    calls = env.calls()
+    first_delete = calls.index(deletes[0])
+    assert first_delete > max(i for i, c in enumerate(calls) if c[:2] == ["run", "deploy"])
+    assert "WARNING" not in _output(proc)
+    assert "previous image was deleted to stay in the free tier" in proc.stdout
+    assert "update-traffic" not in proc.stdout  # that rollback can no longer work
+
+
+def test_build_source_upload_is_deleted(env):
+    env.health.commit = env.head
+    proc = env.run()
+    assert proc.returncode == 0, _output(proc)
+    rms = [c for c in env.calls() if c[:2] == ["storage", "rm"]]
+    assert rms == [["storage", "rm", f"gs://{SOURCE_BUCKET}/{SOURCE_OBJECT}", "--quiet"]]
+
+
+def test_failed_build_deletes_its_upload_but_no_image(env):
+    env.scenario["statuses"] = ["WORKING", "FAILURE"]
+    proc = env.run()
+    assert proc.returncode != 0
+    assert env.called("storage", "rm")
+    assert _image_deletes(env) == []
+
+
+def test_build_timeout_still_deletes_its_upload(env):
+    env.scenario["statuses"] = ["WORKING"]  # never ends
+    proc = env.run("-BuildTimeoutMinutes", "0")
+    assert proc.returncode != 0
+    assert "still 'WORKING'" in _output(proc)
+    assert [c for c in env.calls() if c[:2] == ["storage", "rm"]] == [
+        ["storage", "rm", f"gs://{SOURCE_BUCKET}/{SOURCE_OBJECT}", "--quiet"]]
+    assert not env.called("run", "deploy")
+    assert _image_deletes(env) == []
+
+
+def test_missing_repository_is_a_warning_not_a_delete(env):
+    env.health.commit = env.head
+    env.scenario["repo_missing"] = True
+    proc = env.run()
+    assert proc.returncode == 0, _output(proc)
+    assert f"could not delete {IMAGE}@{STALE_DIGESTS[0]}" in proc.stdout
+    assert "requested deletion of 0 older image(s)" in proc.stdout
+
+
+def test_failed_checks_delete_no_image(env):
+    env.health.commit = "1" * 40  # /health reports another commit
+    proc = env.run()
+    assert proc.returncode != 0
+    assert _image_deletes(env) == []
+    assert f"--to-revisions={OLD_REV}=100" in _output(proc)  # rollback still possible
+
+
+def test_failed_cleanup_warns_but_the_deploy_succeeds(env):
+    env.health.commit = env.head
+    env.scenario["image_delete_exit"] = 1
+    env.scenario["storage_rm_exit"] = 1
+    proc = env.run()
+    assert proc.returncode == 0, _output(proc)
+    out = _output(proc)
+    assert "==> Deployed" in proc.stdout
+    assert "could not delete the source upload" in out
+    assert f"could not delete {IMAGE}@{STALE_DIGESTS[0]}" in out
+    assert "cleanup step(s) failed" in proc.stdout
+
+
+def test_listed_but_already_deleted_image_counts_as_deleted(env):
+    """The registry's listings lag behind deletes; "not found" is not a failure."""
+    env.health.commit = env.head
+    env.scenario["already_deleted"] = [STALE_DIGESTS[0]]
+    proc = env.run()
+    assert proc.returncode == 0, _output(proc)
+    assert "WARNING" not in proc.stdout
+    assert "requested deletion of 2 older image(s)" in proc.stdout
+
+
+def test_registry_without_the_live_digest_deletes_nothing(env):
+    env.health.commit = env.head
+    env.scenario["registry"] = list(STALE_DIGESTS)  # not the repo we think it is
+    proc = env.run()
+    assert proc.returncode == 0, _output(proc)
+    assert _image_deletes(env) == []
+    assert f"{NEW_DIGEST} is not listed" in proc.stdout
+
+
+def test_dry_run_prints_the_cleanup_and_deletes_nothing(env):
+    proc = env.run("-DryRun")
+    assert proc.returncode == 0, _output(proc)
+    assert "gcloud storage rm" in proc.stdout
+    assert "artifacts versions delete" in proc.stdout
+    _assert_nothing_deleted(env)
+    assert not env.called("artifacts", "versions", "list")
 
 
 def test_script_and_cloudbuild_name_the_same_image():
