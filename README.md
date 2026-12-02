@@ -131,7 +131,7 @@ Secrets and deployment settings come from environment variables, read by `load_c
 
 The server fails at startup, naming the variable, if a required one is missing, `SESSION_TOKEN_SECRET` is too short, or `CORS_ALLOWED_ORIGINS` or `TRUSTED_PROXY_HOPS` is invalid.
 
-Everything that isn't secret is in [`config/config.yaml`](config/config.yaml): LLM and embedding providers and models, the escalation backend, retrieval thresholds, the corpora, upload limits, the `/chat` rate limit (`rate_limit.requests_per_minute`), and the session token lifetime and `/auth/session` rate limit (`auth`). [ARCHITECTURE.md](ARCHITECTURE.md#5-configuration-and-runtime-environment) describes each setting.
+Everything that isn't secret is in [`config/config.yaml`](config/config.yaml): LLM and embedding providers and models, the escalation backend, retrieval thresholds, the corpora, upload limits, the per-IP limit on `/chat` and `/chat/stream` (`rate_limit.requests_per_minute`), and the session token lifetime and `/auth/session` rate limit (`auth`). [ARCHITECTURE.md](ARCHITECTURE.md#5-configuration-and-runtime-environment) describes each setting.
 
 ---
 
@@ -148,6 +148,8 @@ Everything that isn't secret is in [`config/config.yaml`](config/config.yaml): L
 | `POST /admin/upload?corpus_id=<id>` | `X-Admin-Key: <ADMIN_API_KEY>` | — | Saves a Markdown file to the corpus and ingests it. |
 
 **Two kinds of credential.** Machine clients, such as the eval script, send `CHAT_API_KEY`, which never expires. The browser widget can't hold a secret, so it asks `POST /auth/session` for a token instead. A token is valid for one `session_id` and expires after `auth.session_token_ttl_seconds` (30 minutes). Anyone can request a token; the rate limit bounds abuse.
+
+The widget replaces a token that expires within 60 seconds before it sends a question. If the server answers `401` (no graph ran), it gets a new token and sends the same question once more; a second `401`, a `429` or any other failure hands the question back to the user, with "Too many messages. Wait a minute and try again." for a `429`. It keeps no connection open between answers.
 
 **`POST /auth/session`.** The body is `{"session_id": "<1–128 characters from A-Z a-z 0-9 ->"}`. The response is `{"token": "…", "expires_at": <unix seconds>}`.
 
@@ -173,7 +175,7 @@ curl -sN http://localhost:8000/chat/stream \
 
 **`POST /admin/upload`.** A multipart `file` upload. `corpus_id` must be one of `corpus.ids`, the file must be `.md` and at most 10 MB. A wrong key gets `403`.
 
-Browsers get CORS headers on `POST /auth/session` and `POST /chat` only from origins in `CORS_ALLOWED_ORIGINS`. The full design is in [docs/api-auth/spec.md](docs/api-auth/spec.md).
+Browsers get CORS headers on `POST /auth/session`, `POST /chat` and `POST /chat/stream` only from origins in `CORS_ALLOWED_ORIGINS`. The full design is in [docs/api-auth/spec.md](docs/api-auth/spec.md).
 
 ---
 
@@ -200,9 +202,10 @@ The live demo runs on Google Cloud Run:
 - `cloudbuild.yaml` builds it with Cloud Build and pushes it to Artifact Registry (`us-central1-docker.pkg.dev/$PROJECT_ID/rag-demo/app`).
 - `deploy/cloud-scheduler-keepalive.yaml` defines the job that calls `/health` every 72 hours.
 
-- `scripts/deploy.ps1` (PowerShell) is how routine deploys are made. Run it from a clean clone or worktree whose `HEAD` is the latest `origin/master`; it stops at the first failed step. It builds that commit with Cloud Build (`_BUILD_COMMIT=<HEAD>`), takes the image digest from that build (never the `:latest` tag), deploys `image@digest` without touching the service's environment variables, then checks that a new revision serves 100% of traffic and that `GET /health` reports the commit it built. `-DryRun` runs the checks and prints the commands without building or deploying.
+- `scripts/deploy.ps1` (PowerShell) is how routine deploys are made. Run it from a clean clone or worktree whose `HEAD` is the latest `origin/master`; it stops at the first failed step. It builds that commit with Cloud Build (`_BUILD_COMMIT=<HEAD>`), deletes that build's source upload from Cloud Storage whatever the build's outcome, takes the image digest from that build (never the `:latest` tag), deploys `image@digest` without touching the service's environment variables, then checks that a new revision serves 100% of traffic and that `GET /health` reports the commit it built. Only after those checks pass does it delete every other image in the Artifact Registry repository, with asynchronous deletes it does not wait for, so the free 0.5 GB of storage holds only the live image. A failed cleanup is a warning; the deploy still counts. `-DryRun` runs the checks and prints the commands without building, deploying or deleting.
+- **Rollback.** After a successful deploy the previous image is gone, so the old revision cannot serve again. Revert the change on `master` and deploy again. If a check after the deploy fails, nothing is deleted yet, and the script prints a `gcloud run services update-traffic` command that goes back to the previous revision.
 
-Set the environment variables from [Configuration](#configuration) on the service, with `TRUSTED_PROXY_HOPS=1`. To see which build is live, read `GET /health`: it reports the commit and `retrieval.top_k`. How to run `deploy.ps1` and what success looks like are in [section 12 of the runbook](docs/runbooks/cloud-run-auth-rollout.md#12-routine-deploys-scriptsdeployps1-per-44); the rest of the runbook covers the first auth rollout, its checks and rollback: **[docs/runbooks/cloud-run-auth-rollout.md](docs/runbooks/cloud-run-auth-rollout.md)**.
+Set the environment variables from [Configuration](#configuration) on the service, with `TRUSTED_PROXY_HOPS=1`. To see which build is live, read `GET /health`: it reports the commit and `retrieval.top_k`. How to run `deploy.ps1` and what success looks like are in [section 12 of the runbook](docs/runbooks/cloud-run-auth-rollout.md#12-routine-deploys-scriptsdeployps1-per-44); the rest of the runbook covers the first auth rollout and its checks: **[docs/runbooks/cloud-run-auth-rollout.md](docs/runbooks/cloud-run-auth-rollout.md)**. It is a record of that rollout: its rollback by revision no longer works, because the old image is deleted (see Rollback above).
 
 ---
 
@@ -216,7 +219,7 @@ uv run --frozen --extra dev playwright install chromium   # once: the browser fo
 uv run --frozen --extra dev pytest -q
 ```
 
-The tests need no `.env` and no network: they stub Supabase, Ark and Slack. `tests/test_chat_stream.py` runs `POST /chat/stream` through the real app and graph with a fake model. `tests/widget_browser/` holds the Playwright tests: they drive the built widget in headless Chromium against a local server with the API stubbed, so build it first. They cover the launcher, panel states, settings, token requests and resends, `sessionStorage`, the Content Security Policy, streamed turns (source chips stay under the answer while it streams) and the "jump to latest" arrow. CI (`.github/workflows/ci.yml`) runs the same commands on every pull request and on pushes to `master`, plus `tsc --noEmit` in `widget/` and a check that the gzipped `rag-widget.js` stays at or under 105 KB (the owner raised the PER-46 budget from 90 KB because React plus react-dom is about 69 KB gzipped, not the estimated 45 KB).
+The tests need no `.env` and no network: they stub Supabase, Ark and Slack. `tests/test_deploy_script.py` runs the real `scripts/deploy.ps1` against a throwaway git origin and a fake `gcloud`, including the registry and storage cleanup. `tests/test_chat_stream.py` runs `POST /chat/stream` through the real app and graph with a fake model. `tests/widget_browser/` holds the Playwright tests: they drive the built widget in headless Chromium against a local server with the API stubbed, so build it first. They cover the launcher, panel states, settings, token requests, refresh before a send, the one resend after a `401`, the `429` message, `sessionStorage`, the Content Security Policy, streamed turns (source chips stay under the answer while it streams) and the "jump to latest" arrow. CI (`.github/workflows/ci.yml`) runs the same commands on every pull request and on pushes to `master`, plus `tsc --noEmit` in `widget/` (on Ubuntu with Node 26; the whole job is limited to 15 minutes) and a check that the gzipped `rag-widget.js` stays at or under 105 KB (the owner raised the PER-46 budget from 90 KB because React plus react-dom is about 69 KB gzipped, not the estimated 45 KB).
 
 ### Eval
 
@@ -384,7 +387,7 @@ scripts/
 ├── ingest.py                 # Corpus ingestion
 ├── eval.py                   # Evaluation harness
 ├── retrieval_eval.py         # Retrieval-only eval: where the expected sections rank, per K
-├── deploy.ps1                # Routine Cloud Run deploy of origin/master, by image digest
+├── deploy.ps1                # Routine Cloud Run deploy of origin/master, by image digest; keeps only the live image
 └── serve_local.py            # Local server that also works on Windows (no reload)
 
 data/
@@ -402,7 +405,7 @@ docs/
 ├── embedding.md              # Embedding and hosting the widget
 ├── api-auth/spec.md          # API auth design
 ├── floating-widget/spec.md   # Widget design
-├── runbooks/                 # Cloud Run deployment runbook
+├── runbooks/                 # Cloud Run auth rollout runbook (section 12: routine deploys)
 ├── designs/                  # Original product design
 └── design-feedback/          # Design review reports
 
