@@ -22,6 +22,7 @@ export function InputArea({
         <input
           ref={inputRef}
           className="text-input"
+          name="question"
           type="text"
           placeholder="Ask a question…"
           maxLength={500}
