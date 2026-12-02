@@ -218,3 +218,11 @@ def test_panel_is_a_labelled_dialog_with_labelled_buttons(page, server_url):
         ".map(b => b.className)",
     )
     assert unnamed == []
+
+
+def test_question_input_has_a_name(page, server_url):
+    """PER-64: Chrome warns about a form field with neither id nor name."""
+    load(page, server_url)
+    page.locator(LAUNCHER).click()
+    name = page.locator("#rag-widget-root .text-input").get_attribute("name")
+    assert name == "question"
