@@ -566,11 +566,9 @@ def test_root_serves_sample_page_with_widget_snippet(client):
     assert resp.headers["content-type"].startswith("text/html")
     assert "Meridian Labs" in resp.text
     assert '<script type="module" src="/widget/rag-widget.js" data-rag-widget' in resp.text
-    # PER-28: the demo page shows the "Join demo Slack workspace" footer link.
-    assert (
-        'data-slack-join-url="https://join.slack.com/t/aiincubationlabs/shared_invite/'
-        in resp.text
-    )
+    # Escalations hold visitors' conversations, so the public page must not
+    # invite people into the Slack workspace that receives them.
+    assert "slack" not in resp.text.lower()
     # Nothing is loaded from a CDN.
     assert "cdnjs" not in resp.text
 

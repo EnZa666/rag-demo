@@ -171,8 +171,8 @@ sequenceDiagram
     G->>G: route_intent(query, transcript)
     alt escalation intent
         G->>S: send(EscalationPayload)
-        S-->>G: EscalationResult (errors are logged and ignored)
-        G-->>API: answer = escalation confirmation, escalation_flag = true
+        S-->>G: EscalationResult (or an error, which is logged)
+        G-->>API: answer = confirmation, escalation_flag = true (or a failure message and false)
     else retrieve
         G-->>API: custom {stage: retrieving} (retrieve node starts)
         API-->>W: {type: status, stage: retrieving}
@@ -246,7 +246,7 @@ Nothing stays open between answers. The widget asks for a token only while someo
 ```mermaid
 stateDiagram-v2
     [*] --> RouteIntent
-    RouteIntent --> Escalate: strong escalation phrase,<br/>or "yes"/"ok" after a refusal offer
+    RouteIntent --> Escalate: request for a human,<br/>or "yes"/"ok" right after a refusal offer
     RouteIntent --> Retrieve: otherwise
     Retrieve --> GradeRelevance
     GradeRelevance --> Generate: best score ≥ threshold,<br/>or ≥ 3 chunks ≥ 0.6 × threshold
@@ -328,13 +328,13 @@ Chunk metadata written to `chunks.metadata`: `doc_id`, `corpus_id`, `source_file
 | `graph.py` | `build_graph()` wires the nodes and edges and compiles them with the checkpointer. `ainvoke_graph` / `astream_graph` build the initial state (there is no sync entry point: the generate node is async, so the graph cannot run under `graph.invoke`) and use `session_id` as the LangGraph `thread_id`; `astream_graph` yields `(mode, chunk)` pairs from `astream(stream_mode=["custom", "values"])` for `POST /chat/stream`. | deps → compiled graph; `AgentInput` → `AgentState` |
 | `stream_events.py` | `emit(payload)`: sends a custom stream event through LangGraph's `get_stream_writer()`; does nothing outside a graph run. Defines the progress stages `retrieving` and `generating`. | payload → custom stream event |
 | `state.py` | `AgentState` TypedDict. The comment marks it as a locked schema. | — |
-| `routing/intent_router.py` | `route_intent`: a regex for strong escalation phrases (for example "human agent", "speak to a person", "talk to HR directly"), plus a short "yes"/"ok" reply when the transcript holds the refusal offer. | state → `"escalate"` \| `"retrieve"` |
+| `routing/intent_router.py` | `route_intent`: regexes for requests for a human (for example "speak to a person", "connect me with an agent", "I need to talk to HR directly"), not for questions that only mention one, plus a short "yes"/"ok" reply when the last assistant message is the refusal offer. | state → `"escalate"` \| `"retrieve"` |
 | `nodes/retrieve.py` | `make_retrieve_node`: emits the `retrieving` progress event, then runs a top-k similarity search filtered by `corpus_id` (`k = retrieval.top_k`). | `query`, `corpus_id` → `retrieved_chunks` |
 | `routing/grade_relevance.py` | `make_grade_relevance`: returns `sufficient` if `max(score) ≥ confidence_threshold`, or if 3 or more chunks score `≥ 0.6 × threshold` (the distributed-fact fallback). | `retrieved_chunks` → `"sufficient"` \| `"insufficient"` |
 | `nodes/generate.py` | `make_generate_node`: emits the `generating` progress event, builds `[doc_id — section]` context blocks and picks a system prompt for the corpus (Meridian Labs persona). The node is async: it reads the model with `llm.astream`, joins list-style content parts, and runs `_StreamReader` over the text, which emits the `sources` and `token` events of a streamed turn and closes the model stream early on an empty Sources block (see the `POST /chat/stream` event protocol in §3.1). It returns `_parse_response` of the full text read, which parses the `Sources:` block into citations. | chunks + query → `answer`, `citations` |
 | `routing/check_confidence.py` | `check_confidence_node` writes `confidence = max(similarity_score)`. `make_route_confidence` routes only on whether citations exist; the confidence value is recorded but not used for routing. | state → `confidence`; state → `"confident"` \| `"uncertain"` |
 | `nodes/refuse.py` | Terminal node. Returns a fixed refusal that offers a support agent and adds the turn to the transcript. | state → `answer`, `refusal_triggered=True` |
-| `nodes/escalate.py` | Terminal node. Builds an `EscalationPayload` (transcript capped at the last 3000 characters) and calls `handler.send()`. Failures are logged and do not reach the user. | state → `answer`, `escalation_flag=True` |
+| `nodes/escalate.py` | Terminal node. Builds an `EscalationPayload` (transcript capped at the last 3000 characters) and calls `handler.send()`. If sending fails, the error is logged, the user is told it was not sent, and `escalation_flag` is false. | state → `answer`, `escalation_flag` |
 
 ### Supporting packages
 

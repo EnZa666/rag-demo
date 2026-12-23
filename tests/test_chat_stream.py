@@ -22,7 +22,7 @@ from langchain_core.outputs import ChatGenerationChunk
 from langgraph.checkpoint.memory import InMemorySaver
 
 from src.agent.graph import build_graph
-from src.agent.nodes.escalate import _ESCALATION_CONFIRMATION
+from src.agent.nodes.escalate import _ESCALATION_CONFIRMATION, _ESCALATION_FAILED
 from src.agent.nodes.generate import _parse_response
 from src.agent.nodes.refuse import _REFUSAL_MESSAGE
 from src.api import app as app_module
@@ -217,6 +217,16 @@ def test_escalation_sends_only_final(make_client):
     messages = _stream(make_client(_fake_llm()), ESCALATE)
     assert len(messages) == 1
     assert _without_request_id(messages[0]) == _final(_ESCALATION_CONFIRMATION, [], escalated=True)
+
+
+def test_failed_escalation_tells_the_visitor(make_client, monkeypatch):
+    def fail(self, payload):
+        raise RuntimeError("Slack is down")
+
+    monkeypatch.setattr(StubEscalationHandler, "send", fail)
+    messages = _stream(make_client(_fake_llm()), ESCALATE)
+    assert len(messages) == 1
+    assert _without_request_id(messages[0]) == _final(_ESCALATION_FAILED, [], escalated=False)
 
 
 def test_relevance_refusal_sends_retrieving_then_final(make_client):
