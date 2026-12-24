@@ -13,6 +13,8 @@ Routes:
                        then one `final`, then the response ends
   GET  /health       → SELECT 1 via the shared pool (keeps Supabase warm), plus
                        the build commit and retrieval.top_k (no secrets)
+  GET  /corpora      → each configured corpus_id and how many Markdown files
+                       its folder holds on disk (no credential)
   POST /admin/upload → corpus ingestion (admin key required)
 
 CORS headers are sent only to origins in CORS_ALLOWED_ORIGINS (none if empty).
@@ -47,7 +49,14 @@ from src.agent.graph import ainvoke_graph, astream_graph, build_graph
 from src.agent.stream_events import STAGE_GENERATING, STAGE_RETRIEVING
 from src.api import session_token
 from src.api.auth import require_chat_credential, secrets_match
-from src.api.models import ChatRequest, ChatResponse, SessionTokenRequest, SessionTokenResponse
+from src.api.models import (
+    ChatRequest,
+    ChatResponse,
+    CorporaResponse,
+    CorpusInfo,
+    SessionTokenRequest,
+    SessionTokenResponse,
+)
 from src.channels.base import AgentInput
 from src.config import load_config, parse_cors_allowed_origins, parse_trusted_proxy_hops
 from src.escalation.handler import build_escalation_handler
@@ -191,6 +200,13 @@ def _token_rate_limit() -> str:
     return f"{_app_state['config'].auth.token_requests_per_minute}/minute"
 
 
+# ── Corpus files ──────────────────────────────────────────────────────────────
+
+def _corpus_dir(corpus_id: str) -> Path:
+    """The folder holding a corpus's files. Pass only ids from config.corpus.ids."""
+    return _ROOT / "data" / "corpus" / corpus_id
+
+
 # ── Routes ────────────────────────────────────────────────────────────────────
 
 @app.get("/")
@@ -245,6 +261,20 @@ async def health(request: Request):
         # connection details, and /health is unauthenticated (keep-alive job).
         logger.error("Health check DB error: %s", exc)
         return JSONResponse({"status": "ok", "db": "error", **_build_info()}, status_code=200)
+
+
+@app.get("/corpora", response_model=CorporaResponse)
+def list_corpora():
+    """Each configured corpus_id and the number of Markdown files in its folder."""
+    return CorporaResponse(
+        corpora=[
+            CorpusInfo(
+                corpus_id=corpus_id,
+                document_count=len(list(_corpus_dir(corpus_id).glob("*.md"))),
+            )
+            for corpus_id in _app_state["config"].corpus.ids
+        ]
+    )
 
 
 @app.post("/auth/session", response_model=SessionTokenResponse)
@@ -416,7 +446,7 @@ async def admin_upload(
     if len(content) > config.admin.max_upload_bytes:
         raise HTTPException(status_code=413, detail="File exceeds 10 MB limit.")
 
-    dest_dir = _ROOT / "data" / "corpus" / corpus_id
+    dest_dir = _corpus_dir(corpus_id)
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / (Path(file.filename or "upload.md").name)
     await asyncio.to_thread(dest.write_bytes, content)
