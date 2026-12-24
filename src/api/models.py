@@ -26,6 +26,15 @@ class ChatResponse(BaseModel):
     request_id: str
 
 
+class CorpusInfo(BaseModel):
+    corpus_id: str
+    document_count: int
+
+
+class CorporaResponse(BaseModel):
+    corpora: list[CorpusInfo]
+
+
 class SessionTokenRequest(BaseModel):
     session_id: str = Field(pattern=SESSION_ID_PATTERN)
 

@@ -145,6 +145,7 @@ Everything that isn't secret is in [`config/config.yaml`](config/config.yaml): L
 | `POST /chat` | `Authorization: Bearer <CHAT_API_KEY or session token>` | 20/min (`rate_limit.requests_per_minute`) | Asks one question and returns the answer. |
 | `POST /chat/stream` | `Authorization: Bearer <CHAT_API_KEY or session token>` | 20/min (`rate_limit.requests_per_minute`, counted apart from `POST /chat`) | Asks one question and streams the answer as Server-Sent Events. |
 | `GET /health` | None | — | Runs `SELECT 1` on the database; reports the build commit and `retrieval.top_k`. |
+| `GET /corpora` | None | — | Lists each configured `corpus_id` with its `document_count`: the Markdown files in `data/corpus/<id>` on the server's disk, not the documents ingested in the database. |
 | `POST /admin/upload?corpus_id=<id>` | `X-Admin-Key: <ADMIN_API_KEY>` | — | Saves a Markdown file to the corpus and ingests it. |
 
 **Two kinds of credential.** Machine clients, such as the eval script, send `CHAT_API_KEY`, which never expires. The browser widget can't hold a secret, so it asks `POST /auth/session` for a token instead. A token is valid for one `session_id` and expires after `auth.session_token_ttl_seconds` (30 minutes). Anyone can request a token; the rate limit bounds abuse.
