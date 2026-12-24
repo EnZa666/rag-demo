@@ -1,0 +1,3 @@
+settings:
+  land_policy: .archon/factory/policy/land.md
+  land_gate: shadow
