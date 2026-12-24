@@ -2,7 +2,7 @@
 
 ### 1. Strict Scope & Output Discipline
 - **Zero unsolicited suggestions:** After completing a ticket, reviewing a PR, or draining a queue, NEVER suggest follow-up features, "nice-to-have" enhancements, refactors, or new Linear tickets unless the user explicitly asks for ideas.
-- **Reviewer scope lock:** The Reviewer must ONLY flag actual bugs, broken tests, security flaws, or missed acceptance criteria from the current Linear ticket. Do not request stylistic nitpicks or out-of-scope improvements.
+- **Reviewer scope lock:** The Reviewer must ONLY flag actual bugs, broken tests, security flaws, or missed acceptance criteria from the current Linear ticket or GitHub issue. Do not request stylistic nitpicks or out-of-scope improvements.
 - **Concise completion report:** When finished, report only: (1) Ticket ID & PR status, (2) Verification commands run & result, and (3) Any blocked tickets—then stop immediately.
 
 ### 2. Zero-Question Autonomy & Self-Verification
@@ -16,5 +16,5 @@
 - **Verify before opening a PR:** Always run the repo's relevant test suite or verification commands (e.g., `pytest`, `--help` checks, or smoke tests) inside the worktree before opening a PR, and include the verification result in the PR body.
 
 ### 3. Git, PR & Merge Rules
-- **Branch & PR naming:** Include the Linear ticket ID (team prefix `PER`) in both the branch name (e.g., `per-12-short-slug`) and PR title (e.g., `PER-12: Short description`) so Linear syncs status automatically.
+- **Branch & PR naming:** Software factory work comes from GitHub issues and needs no Linear ID. For work that has a Linear ticket, include the Linear ticket ID (team prefix `PER`) in both the branch name (e.g., `per-12-short-slug`) and PR title (e.g., `PER-12: Short description`) so Linear syncs status automatically.
 - **Merging:** Only the software factory's land stage merges. No other session or agent merges a pull request.
