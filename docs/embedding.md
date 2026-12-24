@@ -28,7 +28,7 @@ The chat is a floating widget that a site owner adds to any page with one script
 | `data-title` | No | `Support` | Plain text, never HTML. Also the panel's accessible name. |
 | `data-primary-color` | No | `#1a1a2e` | `#rgb` or `#rrggbb`. Used for the launcher, header, user bubbles and Send button. |
 | `data-greeting` | No | Built-in greeting | Plain text, never HTML. |
-| `data-slack-join-url` | No | None (link hidden) | `https` URL for the "Join demo Slack workspace" footer link. |
+| `data-slack-join-url` | No | None (link hidden) | `https` URL for the "Join demo Slack workspace" footer link. Do not link to a workspace that receives escalations: they contain visitors' conversations. |
 
 An invalid value falls back to its default and logs one console warning.
 

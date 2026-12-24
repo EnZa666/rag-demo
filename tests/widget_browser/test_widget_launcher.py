@@ -65,31 +65,15 @@ def test_sample_page_shows_round_launcher_20px_from_bottom_right(page, server_ur
     )
 
 
-DEMO_SLACK_JOIN_URL = (
-    "https://join.slack.com/t/aiincubationlabs/shared_invite/zt-4hvqt35n4-Dr_eL6douLfOqgwKRwgwnA"
-)
-
-
-def test_sample_page_widget_footer_links_to_demo_slack_workspace(page, server_url):
-    """PER-28: the demo page sets data-slack-join-url, so clients can join Slack."""
+def test_sample_page_widget_has_no_slack_link(page, server_url):
+    """The public page must not link to the workspace that receives escalations."""
     page.goto(server_url + "/")
     wait_for_widget(page)
     page.locator("#rag-widget-root .launcher").click()
 
-    link = shadow_eval(
-        page,
-        "(() => { const a = s.querySelector('.footer-note a');"
-        " return a && {href: a.href, text: a.textContent, target: a.target, rel: a.rel,"
-        " note: a.parentElement.textContent, visible: a.offsetParent !== null}; })()",
-    )
-    assert link == {
-        "href": DEMO_SLACK_JOIN_URL,
-        "text": "Join demo Slack workspace",
-        "target": "_blank",
-        "rel": "noopener",
-        "note": "Watch escalations arrive in real time → Join demo Slack workspace",
-        "visible": True,
-    }
+    assert shadow_eval(page, "s.querySelector('.input-area') !== null")
+    assert shadow_eval(page, "s.querySelector('.footer-note') === null")
+
 
 WIDGET_STYLE_PROBE = """
 [...s.querySelectorAll('.launcher, .title, .text-input, .corpus-btn, .bubble')].map(e => {
